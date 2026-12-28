@@ -4,10 +4,11 @@
 *.db
 *.db-*
 *.db.*
-/blood/bloodbox
-/bloodbox-server
-/bloodbox-agent
+/smortbox-server
+/smortbox-agent
 venv/
 *.o
 /rust/target/
+/rust/*/target/
 .vercel/
+third_party/BloodUI/.blood/

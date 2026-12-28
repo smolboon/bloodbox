@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sends the same requests to a bloodbox server and checks every answer.
-# Both versions must pass. Usage: scripts/contract.sh path/to/bloodbox
+# Sends the same requests to a smortbox server and checks every answer.
+# Both versions must pass. Usage: scripts/contract.sh path/to/smortbox
 # Needs curl, jq and sqlite3, and port 8080 must be free, or set PORT to another one.
 set -euo pipefail
 
@@ -11,8 +11,8 @@ failed=0
 port=${PORT:-8080}
 url=http://127.0.0.1:$port
 key=0123456789abcdef0123456789abcdef01234567
-export BLOODBOX_API_KEY=$key BLOODBOX_DB=$work/test.db BLOODBOX_PORT=$port BLOODBOX_BACKEND=fake
-export BLOODBOX_CPUS=4 BLOODBOX_MEMORY_MB=4096 BLOODBOX_MIN_FREE_MEMORY_MB=0 BLOODBOX_MAX_SAVED=2
+export SMORTBOX_API_KEY=$key SMORTBOX_DB=$work/test.db SMORTBOX_PORT=$port SMORTBOX_BACKEND=fake
+export SMORTBOX_CPUS=4 SMORTBOX_MEMORY_MB=4096 SMORTBOX_MIN_FREE_MEMORY_MB=0 SMORTBOX_MAX_SAVED=2
 
 stop() {
   if [ -n "$pid" ]; then
@@ -46,7 +46,7 @@ call() { # method, path, body
   curl "${args[@]}" "$url$2"
 }
 
-state() { sqlite3 "$BLOODBOX_DB" "SELECT state FROM sandboxes WHERE id = '$1'"; }
+state() { sqlite3 "$SMORTBOX_DB" "SELECT state FROM sandboxes WHERE id = '$1'"; }
 
 start
 check "health needs no key" 200 "$(curl -s -w ' %{http_code}' "$url/healthz")"
@@ -73,7 +73,7 @@ check "the limit is 5" limit_reached "$(call POST /v1/sandboxes)"
 check "delete" 204 "$(call DELETE "/v1/sandboxes/$id")"
 check "a deleted sandbox is gone" 404 "$(call GET "/v1/sandboxes/$id")"
 
-sqlite3 "$BLOODBOX_DB" "INSERT INTO sandboxes(id, name, state, created_at) VALUES ('crash', '', 'starting', '2026-01-01T00:00:00Z')"
+sqlite3 "$SMORTBOX_DB" "INSERT INTO sandboxes(id, name, state, created_at) VALUES ('crash', '', 'starting', '2026-01-01T00:00:00Z')"
 check "a starting sandbox can't be deleted" still_starting "$(call DELETE /v1/sandboxes/crash)"
 "$server" >"$work/second" 2>&1 &
 second=$!
@@ -155,7 +155,8 @@ same "snapshots are listed" "[$saved]" "$(json GET /v1/snapshots)"
 snapshot=$(jq -r .id <<<"$saved")
 copy=$(box "{\"snapshot\":\"$snapshot\"}")
 check "a sandbox starts from it" hello "$(call GET "/v1/sandboxes/$copy/files?path=/work/a%20b/c.txt")"
-check "a snapshot decides the size" invalid_snapshot "$(call POST /v1/sandboxes "{\"snapshot\":\"$snapshot\",\"cpus\":1}")"
+bad_snap_body="{\"snapshot\":\"$snapshot\",\"cpus\":1}"
+check "a snapshot decides the size" invalid_snapshot "$(call POST /v1/sandboxes "$bad_snap_body")"
 call POST "$one/pause" >/dev/null
 check "only so much can be saved" save_limit_reached "$(call POST "/v1/sandboxes/$copy/snapshot")"
 check "a snapshot can be deleted" 204 "$(call DELETE "/v1/snapshots/$snapshot")"

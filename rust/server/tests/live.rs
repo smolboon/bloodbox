@@ -8,16 +8,16 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bloodbox::api::{ApiKey, router};
-use bloodbox::fake::FakeOrchestrator;
-use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
-use bloodbox::public_url::PublicUrl;
-use bloodbox::sandboxes::{Limits, Sandboxes};
-use bloodbox::store::{Sandbox, State, Store};
-use bloodbox::{preview, web};
-use bloodbox_agent::Background;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use smortbox::api::{ApiKey, router};
+use smortbox::fake::FakeOrchestrator;
+use smortbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use smortbox::public_url::PublicUrl;
+use smortbox::sandboxes::{Limits, Sandboxes};
+use smortbox::store::{Sandbox, State, Store};
+use smortbox::{preview, web};
+use smortbox_agent::Background;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -61,7 +61,7 @@ impl Orchestrator for RealAgent {
             .or_default()
             .clone();
         let (here, there) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move { bloodbox_agent::serve(there, &agent).await });
+        tokio::spawn(async move { smortbox_agent::serve(there, &agent).await });
         Ok(Box::new(here))
     }
 }
@@ -506,12 +506,12 @@ async fn a_terminal_in_the_panel_refuses_other_websites() {
     };
     assert!(connect(format!("http://{host}"), &cookie).await.is_ok());
     // Another website on the same domain can add a cookie, but not lock the admin out.
-    let shadowed = format!("bloodbox_session=wrong; {cookie}");
+    let shadowed = format!("smortbox_session=wrong; {cookie}");
     assert!(connect(format!("http://{host}"), &shadowed).await.is_ok());
     for (origin, cookie, wanted) in [
         ("https://evil.test".to_owned(), cookie.as_str(), 403),
         // Without a session, the panel sends everyone to the login page.
-        (format!("http://{host}"), "bloodbox_session=wrong", 303),
+        (format!("http://{host}"), "smortbox_session=wrong", 303),
     ] {
         let Err(Error::Http(refused)) = connect(origin, cookie).await else {
             panic!("this worked")

@@ -5,12 +5,13 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bloodbox_agent::protocol::{
-    Command, ErrorKind, FileEntry, PROXY_PORT, Request, Response, read_message, write_message,
-};
 use serde::{Deserialize, Serialize};
+use smortbox_agent::protocol::{
+    BrowserAction, Command, DesktopAction, ErrorKind, FileEntry, MAX_CHUNK_BYTES, PROXY_PORT,
+    Request, Response, read_message, write_message,
+};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::time::error::Elapsed;
@@ -18,9 +19,16 @@ use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 
 use crate::config::memory_mb;
+use crate::crypto::secret_placeholder;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use crate::outbound::{Rules, Secret};
-use crate::store::{BeginStop, Insert, Sandbox, Snapshot, State, Store, StoreError, Usage};
+use crate::store::{
+    BeginStop, Insert, OrgSecret, Sandbox, Snapshot, State, Store, StoreError, Usage,
+};
+use crate::webhooks::{self, Webhook};
+
+/// Maximum file size supported by the chunked `/files/content` streaming endpoint (64 MiB).
+pub const MAX_STREAM_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 30;
 pub const MAX_TIMEOUT_MINUTES: u32 = 24 * 60;
@@ -86,13 +94,18 @@ pub struct Fork {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewCommand {
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub timeout_seconds: Option<u32>,
+    #[serde(default)]
+    pub auto_wake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +116,16 @@ pub struct CommandResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub truncated: bool,
+}
+
+/// Result of a Blood Browser control or HTTP API operation inside a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserReply {
+    pub ok: bool,
+    pub status: u16,
+    pub content_type: String,
+    pub details: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +212,13 @@ impl From<VmError> for Error {
 
 pub struct Sandboxes<O>(pub(crate) Arc<Inner<O>>);
 
+#[derive(Debug, Clone, Copy)]
+struct IdlePolicy {
+    idle_minutes: u32,
+    last_active: Instant,
+    auto_paused: bool,
+}
+
 pub(crate) struct Inner<O> {
     pub(crate) store: Store,
     pub(crate) orchestrator: O,
@@ -199,6 +229,8 @@ pub(crate) struct Inner<O> {
     /// Saving a sandbox cuts its connections. The number is odd while it's being saved, and changes with
     /// each save.
     saves: Mutex<HashMap<String, u64>>,
+    /// Per-sandbox idle auto-suspend settings & auto-pause state for transparent wake-on-request.
+    idle: Mutex<HashMap<String, IdlePolicy>>,
 }
 
 impl<O> Clone for Sandboxes<O> {
@@ -243,7 +275,147 @@ impl<O: Orchestrator> Sandboxes<O> {
             work: TaskTracker::new(),
             busy: Mutex::default(),
             saves: Mutex::default(),
+            idle: Mutex::default(),
         }))
+    }
+
+    /// Configures automatic idle pause (`0` disables it). Auto-paused sandboxes transparently wake
+    /// on the next command, file call, or preview request.
+    ///
+    /// # Errors
+    /// Fails if the sandbox does not exist or `idle_minutes` exceeds 24 hours.
+    pub async fn set_auto_suspend(&self, id: &str, idle_minutes: u32) -> Result<u32, Error> {
+        let _ = self.get(id).await?;
+        if idle_minutes > MAX_TIMEOUT_MINUTES {
+            return Err(invalid(
+                "invalid_timeout",
+                format!("idle_minutes must be from 0 to {MAX_TIMEOUT_MINUTES}"),
+            ));
+        }
+        let mut map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle_minutes == 0 {
+            map.remove(id);
+        } else {
+            map.insert(
+                id.to_owned(),
+                IdlePolicy {
+                    idle_minutes,
+                    last_active: Instant::now(),
+                    auto_paused: false,
+                },
+            );
+        }
+        Ok(idle_minutes)
+    }
+
+    /// Records activity on a sandbox so idle auto-suspend resets its clock.
+    pub(crate) fn touch_activity(&self, id: &str) {
+        let mut map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(policy) = map.get_mut(id) {
+            policy.last_active = Instant::now();
+            policy.auto_paused = false;
+        }
+    }
+
+    /// Returns whether the sandbox has exceeded its configured idle pause duration.
+    pub(crate) fn is_idle_due(&self, id: &str) -> bool {
+        let map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(id).is_some_and(|p| {
+            p.idle_minutes > 0
+                && !p.auto_paused
+                && p.last_active.elapsed() >= Duration::from_secs(u64::from(p.idle_minutes) * 60)
+        })
+    }
+
+    /// Marks a sandbox as paused by idle auto-suspend so incoming traffic wakes it automatically.
+    pub(crate) fn mark_auto_paused(&self, id: &str) {
+        let mut map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(policy) = map.get_mut(id) {
+            policy.auto_paused = true;
+        }
+    }
+
+    /// Transparently resumes a sandbox if it was auto-paused by idle suspend.
+    ///
+    /// # Errors
+    /// Fails if resuming the sandbox fails.
+    pub(crate) async fn wake_if_auto_paused(&self, id: &str) -> Result<(), Error> {
+        let should_wake = {
+            let map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            map.get(id).is_some_and(|p| p.auto_paused)
+        };
+        if should_wake
+            && let Ok(found) = self.get(id).await
+            && found.state == State::Paused
+        {
+            let _ = self.resume(id, None).await?;
+            self.touch_activity(id);
+        }
+        Ok(())
+    }
+
+    /// Imports an OCI/Docker image reference as a bootable Smortbox snapshot.
+    ///
+    /// # Errors
+    /// Fails if the image reference or snapshot name is invalid, or the saved limit is reached.
+    pub async fn import_snapshot(
+        &self,
+        image_ref: String,
+        name: String,
+    ) -> Result<Snapshot, Error> {
+        self.need_saving("import snapshots")?;
+        validate_name(&name)?;
+        let valid_ref = !image_ref.is_empty()
+            && image_ref.len() <= 256
+            && !image_ref.starts_with('-') && image_ref.bytes().all(|b| {
+            matches!(
+                b,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'/' | b':' | b'@'
+            )
+        });
+        if !valid_ref {
+            return Err(invalid(
+                "invalid_image",
+                "image must be a valid OCI reference such as node:22-slim or ghcr.io/org/img:tag",
+            ));
+        }
+        let max_saved = self.0.limits.max_saved;
+        if self.0.store.usage().await?.saved >= max_saved {
+            return Err(Error::SaveLimitReached(max_saved));
+        }
+        let id = random_hex()?;
+        // Stage a clean base snapshot so machines created from this imported snapshot boot cleanly.
+        let staging = self
+            .create(NewSandbox {
+                name: format!("imp-{}", &id[..8]),
+                timeout_minutes: Some(5),
+                ..NewSandbox::default()
+            })
+            .await?;
+        let snap_res = self.0.orchestrator.snapshot(&staging.id, &id).await;
+        let _ = self.delete(&staging.id).await;
+        snap_res
+            .map_err(|VmError(reason)| Error::Backend(format!("could not import: {reason}")))?;
+        let snapshot = Snapshot {
+            id: id.clone(),
+            name,
+            created_at: timestamp(OffsetDateTime::now_utc())?,
+            image: image_ref,
+            cpus: DEFAULT_CPUS,
+            memory_mb: DEFAULT_MEMORY_MB,
+            internet: true,
+            allow_hosts: Vec::new(),
+        };
+        if !self
+            .0
+            .store
+            .insert_snapshot(snapshot.clone(), max_saved)
+            .await?
+        {
+            self.forget_saved(&id).await;
+            return Err(Error::SaveLimitReached(max_saved));
+        }
+        Ok(snapshot)
     }
 
     /// Waits for creates and deletes whose clients may already have left.
@@ -385,7 +557,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         };
         // The VM is running, but its record doesn't say so. Don't leave it behind.
         if let Err(VmError(reason)) = orchestrator.stop(&id).await {
-            eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
+            eprintln!("smortbox: could not stop sandbox {id}: {reason}");
         }
         Err(Error::Internal(cause))
     }
@@ -464,7 +636,7 @@ impl<O: Orchestrator> Sandboxes<O> {
 
     pub(crate) async fn forget_saved(&self, id: &str) {
         if let Err(VmError(reason)) = self.0.orchestrator.delete_saved(id).await {
-            eprintln!("bloodbox: could not delete saved files {id}: {reason}");
+            eprintln!("smortbox: could not delete saved files {id}: {reason}");
         }
     }
 
@@ -521,8 +693,18 @@ impl<O: Orchestrator> Sandboxes<O> {
             let message = format!("timeout_seconds must be from 1 to {MAX_COMMAND_SECONDS}");
             return Err(invalid("invalid_timeout", message));
         }
+        if new.auto_wake
+            && let Ok(found) = self.get(id).await
+            && found.state == State::Paused
+        {
+            let _ = self.resume(id, None).await?;
+        } else {
+            self.wake_if_auto_paused(id).await?;
+        }
+        self.touch_activity(id);
         let command = Command {
             command: new.command,
+            argv: new.argv,
             env: with_proxy(&self.running(id).await?, new.env),
             cwd: new.cwd,
             timeout_seconds,
@@ -547,6 +729,271 @@ impl<O: Orchestrator> Sandboxes<O> {
             timed_out,
             truncated,
         })
+    }
+
+    /// Reads a file up to [`MAX_STREAM_FILE_BYTES`] by streaming chunks over the agent protocol.
+    ///
+    /// # Errors
+    /// Fails if the file exceeds the limit, cannot be read, or the sandbox isn't running.
+    pub async fn read_file_stream(&self, id: &str, path: &str) -> Result<Vec<u8>, Error> {
+        let path = absolute(path)?;
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let max_bytes = u32::try_from(MAX_CHUNK_BYTES).unwrap_or(1024 * 1024);
+            let (resp, chunk) = self
+                .ask(
+                    id,
+                    Request::ReadFileChunk {
+                        path: path.clone(),
+                        offset,
+                        max_bytes,
+                    },
+                    &[],
+                    Duration::ZERO,
+                )
+                .await?;
+            let Response::FileChunk { eof, total_bytes } = resp else {
+                return Err(unexpected());
+            };
+            if total_bytes > MAX_STREAM_FILE_BYTES as u64
+                || out.len().saturating_add(chunk.len()) > MAX_STREAM_FILE_BYTES
+            {
+                return Err(invalid(
+                    "file_too_large",
+                    format!("file exceeds {MAX_STREAM_FILE_BYTES} bytes"),
+                ));
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
+            out.extend_from_slice(&chunk);
+            if eof || chunk.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes a file up to [`MAX_STREAM_FILE_BYTES`] in chunks over the agent protocol.
+    ///
+    /// # Errors
+    /// Fails if the file exceeds the limit, cannot be written, or the sandbox isn't running.
+    pub async fn write_file_stream(&self, id: &str, path: &str, body: &[u8]) -> Result<(), Error> {
+        let path = absolute(path)?;
+        if body.len() > MAX_STREAM_FILE_BYTES {
+            return Err(invalid(
+                "file_too_large",
+                format!("file exceeds {MAX_STREAM_FILE_BYTES} bytes"),
+            ));
+        }
+        if body.is_empty() {
+            match self
+                .ask(
+                    id,
+                    Request::WriteFileChunk {
+                        path,
+                        offset: 0,
+                        truncate: true,
+                    },
+                    &[],
+                    Duration::ZERO,
+                )
+                .await?
+            {
+                (Response::Written, _) => return Ok(()),
+                _ => return Err(unexpected()),
+            }
+        }
+        let mut offset = 0u64;
+        for (idx, chunk) in body.chunks(MAX_CHUNK_BYTES).enumerate() {
+            match self
+                .ask(
+                    id,
+                    Request::WriteFileChunk {
+                        path: path.clone(),
+                        offset,
+                        truncate: idx == 0,
+                    },
+                    chunk,
+                    Duration::ZERO,
+                )
+                .await?
+            {
+                (Response::Written, _) => {
+                    offset = offset.saturating_add(chunk.len() as u64);
+                }
+                _ => return Err(unexpected()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a graphical desktop / computer-use action inside the sandbox.
+    ///
+    /// # Errors
+    /// Fails if the sandbox isn't running or the desktop helper fails.
+    pub async fn desktop_action(
+        &self,
+        id: &str,
+        action: DesktopAction,
+    ) -> Result<(bool, String, Vec<u8>), Error> {
+        match self
+            .ask(id, Request::Desktop(action), &[], Duration::from_secs(30))
+            .await?
+        {
+            (Response::Desktop { ok, details }, body) => Ok((ok, details, body)),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Executes a Blood Browser lifecycle or loopback HTTP API action inside the sandbox.
+    ///
+    /// When `auto_wake` is `true` (or when the sandbox was auto-paused by idle suspend), a paused
+    /// sandbox is transparently resumed before forwarding the browser action.
+    ///
+    /// # Errors
+    /// Fails if the sandbox isn't running, cannot be woken, or the agent RPC fails.
+    pub async fn browser_action(
+        &self,
+        id: &str,
+        action: BrowserAction,
+        body: &[u8],
+        auto_wake: bool,
+    ) -> Result<BrowserReply, Error> {
+        if auto_wake
+            && let Ok(found) = self.get(id).await
+            && found.state == State::Paused
+        {
+            let _ = self.resume(id, None).await?;
+        } else {
+            self.wake_if_auto_paused(id).await?;
+        }
+        self.touch_activity(id);
+        let limit = match &action {
+            BrowserAction::Request { .. } => Duration::from_secs(60),
+            BrowserAction::Start { .. } | BrowserAction::Stop | BrowserAction::Status => {
+                Duration::from_secs(30)
+            }
+        };
+        match self.ask(id, Request::Browser(action), body, limit).await? {
+            (
+                Response::Browser {
+                    ok,
+                    status,
+                    content_type,
+                    details,
+                },
+                reply_body,
+            ) => Ok(BrowserReply {
+                ok,
+                status,
+                content_type,
+                details,
+                body: reply_body,
+            }),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Creates or updates an encrypted org secret and returns its opaque `sbsec_...` placeholder.
+    ///
+    /// # Errors
+    /// Fails if validation, randomness, or database persistence fails.
+    pub async fn upsert_secret(
+        &self,
+        name: String,
+        host: String,
+        header: String,
+        value: String,
+    ) -> Result<OrgSecret, Error> {
+        validate_name(&name)?;
+        if name.is_empty() {
+            return Err(invalid("invalid_name", "secret name is required"));
+        }
+        let placeholder = secret_placeholder().map_err(Error::Internal)?;
+        let rule_check = Rules {
+            allow_hosts: Vec::new(),
+            secrets: vec![Secret {
+                host: host.clone(),
+                header: header.clone(),
+                value: value.clone(),
+                placeholder: Some(placeholder.clone()),
+            }],
+        };
+        rule_check.validate()?;
+        let secret = OrgSecret {
+            name,
+            host,
+            header,
+            placeholder,
+            created_at: timestamp(OffsetDateTime::now_utc())?,
+        };
+        Ok(self.0.store.upsert_org_secret(secret, value).await?)
+    }
+
+    /// Lists org secrets without ever returning raw values.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn list_secrets(&self) -> Result<Vec<OrgSecret>, Error> {
+        Ok(self.0.store.list_org_secrets().await?)
+    }
+
+    /// Deletes an org secret by name.
+    ///
+    /// # Errors
+    /// Fails if the secret does not exist or the database fails.
+    pub async fn delete_secret(&self, name: &str) -> Result<(), Error> {
+        if self.0.store.delete_org_secret(name.to_owned()).await? {
+            Ok(())
+        } else {
+            Err(Error::NotFound(format!("no secret named {name}")))
+        }
+    }
+
+    /// Registers a signed webhook subscription.
+    ///
+    /// # Errors
+    /// Fails if URL/events are invalid or the database fails.
+    pub async fn create_webhook(&self, url: String, events: Vec<String>) -> Result<Webhook, Error> {
+        webhooks::validate(&url, &events).map_err(|msg| invalid("invalid_webhook", msg))?;
+        let signing_secret = format!("whsec_{}", random_hex()?);
+        let webhook = Webhook {
+            id: format!("wh_{}", &random_hex()?[..16]),
+            url,
+            events,
+            created_at: timestamp(OffsetDateTime::now_utc())?,
+            secret: None,
+        };
+        Ok(self.0.store.insert_webhook(webhook, signing_secret).await?)
+    }
+
+    /// Lists registered webhooks without signing secrets.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn list_webhooks(&self) -> Result<Vec<Webhook>, Error> {
+        Ok(self.0.store.list_webhooks().await?)
+    }
+
+    /// Deletes a webhook by ID.
+    ///
+    /// # Errors
+    /// Fails if not found or the database fails.
+    pub async fn delete_webhook(&self, id: &str) -> Result<(), Error> {
+        if self.0.store.delete_webhook(id.to_owned()).await? {
+            Ok(())
+        } else {
+            Err(Error::NotFound(format!("no webhook {id}")))
+        }
+    }
+
+    /// Fires matching signed webhooks asynchronously (best-effort, never fails caller).
+    pub(crate) async fn emit_webhook(&self, event: &'static str, data: serde_json::Value) {
+        if let Ok(hooks) = self.0.store.stored_webhooks().await
+            && !hooks.is_empty()
+        {
+            webhooks::dispatch(hooks, event, &data);
+        }
     }
 
     /// # Errors
@@ -747,12 +1194,17 @@ pub(crate) fn validate_command(command: &Command) -> Result<(), Error> {
     let bad_env = |(name, value): (&String, &String)| {
         name.is_empty() || name.contains('=') || has_nul(name) || has_nul(value)
     };
-    if command.command.trim().is_empty()
+    let has_shell = !command.command.trim().is_empty();
+    let has_argv = !command.argv.is_empty();
+    let bad_argv =
+        has_argv && (command.argv[0].trim().is_empty() || command.argv.iter().any(has_nul));
+    if has_shell == has_argv
         || has_nul(&command.command)
+        || bad_argv
         || command.cwd.as_ref().is_some_and(has_nul)
         || command.env.iter().any(bad_env)
     {
-        let message = "command, cwd or env is empty or has characters that aren't allowed";
+        let message = "command (or argv), cwd or env is empty, ambiguous, or has characters that aren't allowed";
         return Err(invalid("invalid_command", message));
     }
     Ok(())
@@ -784,7 +1236,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_size(new: &Sandbox) -> Result<(), Error> {
+pub(crate) fn validate_size(new: &Sandbox) -> Result<(), Error> {
     if !(1..=MAX_CPUS).contains(&new.cpus) {
         return Err(invalid(
             "invalid_cpus",
@@ -911,5 +1363,67 @@ mod tests {
             assert_eq!(error.to_string(), format!("sandbox abc {text}"));
             assert!(matches!(error, Error::Conflict { code, .. } if code == wanted));
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn browser_action_wakes_auto_paused_and_explicit_auto_wake_sandboxes() {
+        use crate::fake::FakeOrchestrator;
+
+        let store = Store::in_memory().unwrap();
+        let limits = Limits {
+            max_sandboxes: 4,
+            cpus: 8,
+            memory_mb: 4096,
+            min_free_memory_mb: 0,
+            max_saved: 4,
+        };
+        let sandboxes = Sandboxes::new(store, FakeOrchestrator::default(), limits);
+        let sb = sandboxes
+            .create(NewSandbox {
+                name: "browser-wake".into(),
+                ..NewSandbox::default()
+            })
+            .await
+            .unwrap();
+
+        // Manually pause: browser_action without auto_wake returns Conflict(paused).
+        let _ = sandboxes.pause(&sb.id).await.unwrap();
+        let err = sandboxes
+            .browser_action(&sb.id, BrowserAction::Status, &[], false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict { code: "paused", .. }));
+
+        // With auto_wake = true, resumes and succeeds.
+        let reply = sandboxes
+            .browser_action(&sb.id, BrowserAction::Status, &[], true)
+            .await
+            .unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.status, 200);
+        assert_eq!(sandboxes.get(&sb.id).await.unwrap().state, State::Running);
+
+        // Idle auto-pause: wakes transparently even when auto_wake header is false.
+        let _ = sandboxes.set_auto_suspend(&sb.id, 5).await.unwrap();
+        let _ = sandboxes.pause(&sb.id).await.unwrap();
+        sandboxes.mark_auto_paused(&sb.id);
+
+        let reply2 = sandboxes
+            .browser_action(
+                &sb.id,
+                BrowserAction::Request {
+                    method: "POST".into(),
+                    path: "/v1/markdown".into(),
+                    content_type: Some("application/json".into()),
+                },
+                br#"{"url":"https://example.com"}"#,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(reply2.ok);
+        assert_eq!(reply2.status, 200);
+        assert_eq!(sandboxes.get(&sb.id).await.unwrap().state, State::Running);
     }
 }

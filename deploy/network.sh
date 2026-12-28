@@ -6,16 +6,16 @@
 # sandboxes, private networks or cloud metadata.
 set -euo pipefail
 
-user=${BLOODBOX_USER:-bloodbox}
-slots=${BLOODBOX_MAX_SANDBOXES:-5}
+user=${SMORTBOX_USER:-smortbox}
+slots=${SMORTBOX_MAX_SANDBOXES:-5}
 if ! [[ $slots =~ ^[0-9]{1,5}$ ]] || ((10#$slots < 1 || 10#$slots > 16384)); then
-  echo "BLOODBOX_MAX_SANDBOXES must be from 1 to 16384" >&2
+  echo "SMORTBOX_MAX_SANDBOXES must be from 1 to 16384" >&2
   exit 1
 fi
 slots=$((10#$slots)) # Otherwise, a leading zero would mean octal.
 
 for ((slot = 0; slot < slots; slot++)); do
-  device=bloodbox$slot
+  device=smortbox$slot
   first=$((slot * 4))
   if [ ! -e "/sys/class/net/$device" ]; then ip tuntap add dev "$device" mode tap user "$user"; fi
   sysctl -q -w "net.ipv6.conf.$device.disable_ipv6=1"
@@ -25,17 +25,17 @@ done
 sysctl -q -w net.ipv4.ip_forward=1
 
 nft -f - <<'RULES'
-table inet bloodbox
-delete table inet bloodbox
-table inet bloodbox {
+table inet smortbox
+delete table inet smortbox
+table inet smortbox {
   chain input {
     type filter hook input priority filter - 10;
-    iifname "bloodbox*" drop
+    iifname "smortbox*" drop
   }
   chain forward {
     type filter hook forward priority filter - 10;
-    iifname "bloodbox*" jump from_sandbox
-    oifname "bloodbox*" ct state != { established, related } drop
+    iifname "smortbox*" jump from_sandbox
+    oifname "smortbox*" ct state != { established, related } drop
   }
   set connections {
     type ipv4_addr
@@ -45,7 +45,7 @@ table inet bloodbox {
   chain from_sandbox {
     # A sandbox can't pretend to have another address.
     fib saddr . iif oif missing drop
-    oifname "bloodbox*" drop
+    oifname "smortbox*" drop
     ip daddr {
       0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
       192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4
@@ -56,7 +56,7 @@ table inet bloodbox {
   }
   chain postrouting {
     type nat hook postrouting priority srcnat;
-    ip saddr 172.30.0.0/16 oifname != "bloodbox*" masquerade
+    ip saddr 172.30.0.0/16 oifname != "smortbox*" masquerade
   }
 }
 RULES
@@ -65,6 +65,6 @@ RULES
 # still decide what they can reach.
 if iptables -n -L DOCKER-USER >/dev/null 2>&1; then
   for direction in "-i" "-o"; do
-    iptables -C DOCKER-USER "$direction" bloodbox+ -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER "$direction" bloodbox+ -j ACCEPT
+    iptables -C DOCKER-USER "$direction" smortbox+ -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER "$direction" smortbox+ -j ACCEPT
   done
 fi

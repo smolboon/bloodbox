@@ -1,0 +1,172 @@
+# Production Caddyfile for Smortbox (Control Plane + Runner + Firecracker Node + Wildcard Previews)
+#
+# Prerequisites:
+#   1. Install Caddy with the Cloudflare DNS module for wildcard certificates:
+#        sudo caddy add-package github.com/caddy-dns/cloudflare
+#   2. Export CLOUDFLARE_API_TOKEN (Zone:DNS:Edit scoped to smortbox.dev, smortbox.run, smortbox.page)
+#      in Caddy's systemd environment (/etc/caddy/caddy.env).
+#   3. Always use wildcard TLS for *.smortbox.run and *.smortbox.page — never per-sandbox certs,
+#      which would publish secret preview hostnames to Certificate Transparency logs.
+
+{
+	email ops@smortbox.dev
+	servers {
+		protocols h1 h2 h3
+		timeouts {
+			read_header 15s
+			idle 5m
+		}
+	}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+}
+
+(cloudflare_wildcard_tls) {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 1. Marketing Site & Documentation (smortbox.dev)
+# ---------------------------------------------------------------------------
+www.smortbox.dev {
+	import security_headers
+	redir https://smortbox.dev{uri} permanent
+}
+
+smortbox.dev {
+	import security_headers
+	encode zstd gzip
+
+	header {
+		X-Frame-Options "DENY"
+		Content-Security-Policy "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+	}
+
+	root * /srv/smortbox/website
+
+	# Clean URLs for /pricing -> /pricing.html
+	try_files {path} {path}.html /index.html
+	file_server
+}
+
+# ---------------------------------------------------------------------------
+# 2. Unified API Gateway (api.smortbox.dev)
+#    Routes Control Plane (:8090), Multi-Harness Runner (:8095), and Node (:8080)
+# ---------------------------------------------------------------------------
+api.smortbox.dev {
+	import security_headers
+	header X-Frame-Options "DENY"
+
+	# Hosted Streamable HTTP MCP (JSON-RPC 2.0 + SSE streaming)
+	@cloud_mcp path /mcp
+	handle @cloud_mcp {
+		reverse_proxy 127.0.0.1:8090 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Blood Browser Gateway (/v1/browser/*, /v1/sandboxes/*/browser/*) & Ephemeral Ed25519 CDP Tokens
+	# Note: Always terminate /v1/browser/* at smortbox-cloud (:8090) so API key auth, SSRF checks,
+	# org-namespaced sessions, and billing apply; NEVER expose the internal blood-browser port (:9222) directly.
+	@cloud_browser {
+		path /v1/browser/* /v1/sandboxes/*/browser/* /v1/sandboxes/*/cdp-token /v1/cdp-token/*
+	}
+	handle @cloud_browser {
+		reverse_proxy 127.0.0.1:8090 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			transport http {
+				response_header_timeout 120s
+			}
+		}
+	}
+
+	# Multi-tenant Control Plane (Orgs, Keys, Agent Claim, Fleet, Billing, SSH Tokens, Audit Logs)
+	@cloud_api {
+		path /llms.txt /v1/openapi.json /v1/auth/* /v1/orgs /v1/orgs/* /v1/keys /v1/keys/* /v1/agent-auth/* /v1/nodes /v1/nodes/* /v1/schedule /v1/usage /v1/billing/* /v1/sandboxes/*/ssh-token /v1/ssh-token/*
+	}
+	handle @cloud_api {
+		reverse_proxy 127.0.0.1:8090 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Multi-Harness Coding Agent Runner (Threads, SSE Events, Live Teleport, Swarms, Guard, SSH Signing)
+	@runner_api {
+		path /v1/harnesses /v1/threads /v1/threads/* /v1/swarms /v1/swarms/* /v1/environments /v1/environments/* /v1/automations /v1/automations/* /v1/guard/* /v1/git/*
+	}
+	handle @runner_api {
+		reverse_proxy 127.0.0.1:8095 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Firecracker Node Engine (Sandboxes, Exec SSE, Files, Snapshots, PTY WebSockets, /app Panel)
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 3. Live Sandbox Preview Ports & Connect / noVNC (*.smortbox.run)
+#    Isolated untrusted origin — separate domain from smortbox.dev / api.smortbox.dev
+# ---------------------------------------------------------------------------
+*.smortbox.run {
+	import cloudflare_wildcard_tls
+	header {
+		Strict-Transport-Security "max-age=63072000"
+		X-Content-Type-Options "nosniff"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+		-Server
+	}
+
+	# Supports HTTP previews, Auto-Wake (~100ms), WebSockets, Connect tunnels, and noVNC/CDP streams.
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 120s
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 4. Published Agent Pages & Static Artifacts (*.smortbox.page)
+#    Isolated untrusted origin for user/agent-published static sites & previews
+# ---------------------------------------------------------------------------
+*.smortbox.page {
+	import cloudflare_wildcard_tls
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=63072000"
+		X-Content-Type-Options "nosniff"
+		Cross-Origin-Opener-Policy "same-origin"
+		Referrer-Policy "no-referrer"
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+
+	reverse_proxy {$SMORTBOX_PAGES_UPSTREAM:127.0.0.1:8080} {
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

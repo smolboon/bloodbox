@@ -1,6 +1,6 @@
 # Security
 
-bloodbox runs code that isn't trusted, but it is an experiment. AI tools reviewed it. No person has done a
+smortbox runs code that isn't trusted, but it is an experiment. AI tools reviewed it. No person has done a
 security review yet, so don't use it for anything that matters.
 
 ## Report a problem

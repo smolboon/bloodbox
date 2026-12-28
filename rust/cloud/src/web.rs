@@ -1,0 +1,2016 @@
+//! Self-contained, CSP-safe interactive Web Console (`GET /`, `GET /app`) and
+//! Human Agent Claim Approval UI (`GET /claim`, `GET /claim/{code}`) for Smortbox Cloud.
+//!
+//! Uses the Smortbox Obsidian design palette (`#090b0f` background, `#11151d` cards,
+//! `#222b3a` borders, `#bfff00` Electric Lime primary accent, `#22d3ee` Cyan secondary accent)
+//! with zero external CDN dependencies.
+
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+
+const CSP_HEADER: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Query parameters accepted by `GET /claim`.
+#[derive(Default, Deserialize)]
+pub struct ClaimPageQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Serves the full interactive Smortbox Cloud Console (`GET /` and `GET /app`).
+pub async fn console_page() -> Response {
+    html_response(CONSOLE_HTML.to_owned())
+}
+
+/// Serves the Human Agent Self-Signup Approval UI (`GET /claim` and `GET /claim?code=XXXX-YYYY`).
+pub async fn claim_page(query: Result<Query<ClaimPageQuery>, QueryRejection>) -> Response {
+    let prefill = query
+        .ok()
+        .and_then(|Query(q)| q.code)
+        .unwrap_or_default();
+    html_response(render_claim_html(&prefill))
+}
+
+/// Serves the Human Agent Self-Signup Approval UI with a path code (`GET /claim/{code}`).
+pub async fn claim_page_with_path(code: Result<Path<String>, PathRejection>) -> Response {
+    let prefill = code.ok().map(|Path(c)| c).unwrap_or_default();
+    html_response(render_claim_html(&prefill))
+}
+
+fn html_response(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars().take(64) {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_claim_html(raw_code: &str) -> String {
+    let escaped = escape_html_attr(raw_code);
+    CLAIM_HTML_TEMPLATE.replace("{{PREFILL_CODE}}", &escaped)
+}
+
+const CLAIM_HTML_TEMPLATE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smortbox Cloud — Approve Agent Claim</title>
+  <style>
+    :root {
+      --bg: #090b0f;
+      --surface: #11151d;
+      --surface-alt: #0d1118;
+      --border: #222b3a;
+      --lime: #bfff00;
+      --lime-dim: rgba(191, 255, 0, 0.14);
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.14);
+      --danger: #fb7185;
+      --danger-dim: rgba(251, 113, 133, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top right, rgba(34, 211, 238, 0.08), transparent 45%),
+                  radial-gradient(circle at top left, rgba(191, 255, 0, 0.06), transparent 40%),
+                  var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+      padding: 24px 16px 48px;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 24px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--lime);
+      color: #090b0f;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 14px;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--cyan);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 12px; font-size: 15px; color: var(--text); }
+    .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    input[type="text"], input[type="email"], input[type="password"], select {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 14px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    input:focus, select:focus { border-color: var(--cyan); }
+    .code-input {
+      font-size: 22px !important;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      text-align: center;
+      font-weight: 700;
+      color: var(--lime) !important;
+    }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .field { margin-bottom: 16px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab-btn {
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      border-color: var(--cyan);
+      color: var(--cyan);
+      background: var(--cyan-dim);
+    }
+    .scopes-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .scope-chip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-family: var(--mono);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .scope-chip input { accent-color: var(--lime); }
+    .scope-chip:hover { border-color: var(--cyan); }
+    .actions {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 20px;
+    }
+    .btn {
+      border-radius: 9px;
+      padding: 11px 18px;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: opacity 0.15s ease, transform 0.05s ease;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--lime); color: #090b0f; }
+    .btn-secondary { background: var(--surface-alt); color: var(--cyan); border-color: var(--border); }
+    .btn-danger { background: var(--danger-dim); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+    .status-box {
+      display: none;
+      margin-top: 18px;
+      padding: 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .status-box.ok { display: block; border-color: var(--lime); background: var(--lime-dim); }
+    .status-box.denied { display: block; border-color: var(--cyan); background: var(--cyan-dim); }
+    .status-box.err { display: block; border-color: var(--danger); background: var(--danger-dim); color: #fecdd3; }
+    .mono { font-family: var(--mono); }
+    .hidden { display: none; }
+    .helper { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .inline-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      text-transform: none;
+      letter-spacing: 0;
+      cursor: pointer;
+      margin: 0;
+    }
+    .inline-check input { accent-color: var(--cyan); }
+    pre.result-pre {
+      margin: 10px 0 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090b0f;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span class="brand-mark">SB</span>
+        <span>Smortbox Cloud</span>
+        <span class="badge">AGENT CLAIM</span>
+      </div>
+      <div>
+        <a href="/app">Open Cloud Console &rarr;</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h1>Approve Agent Access Request</h1>
+      <p class="sub">
+        An autonomous agent initiated zero-touch self-signup and gave you a one-time claim code.
+        Review its scopes, authenticate with your organization admin key (or create a new org), and approve or deny access.
+      </p>
+
+      <div class="field">
+        <label for="claim-code">Agent Claim Code</label>
+        <input id="claim-code" class="code-input" type="text" placeholder="XXXX-YYYY" value="{{PREFILL_CODE}}" autocomplete="off" spellcheck="false">
+      </div>
+
+      <div class="field">
+        <label>Approver Organization Credentials</label>
+        <div class="tabs">
+          <button type="button" id="tab-existing" class="tab-btn active" onclick="setAuthTab('existing')">Use Existing sbk_... Key</button>
+          <button type="button" id="tab-signup" class="tab-btn" onclick="setAuthTab('signup')">Create Fresh Organization</button>
+        </div>
+
+        <div id="pane-existing">
+          <input id="admin-key" type="password" placeholder="sbk_..." autocomplete="off">
+          <div class="helper">Requires an org API key with <span class="mono">agents:approve</span> (or wildcard <span class="mono">*</span>).</div>
+        </div>
+
+        <div id="pane-signup" class="hidden">
+          <div class="row">
+            <div>
+              <label for="su-email">Email</label>
+              <input id="su-email" type="email" placeholder="you@company.dev">
+            </div>
+            <div>
+              <label for="su-name">Your Name</label>
+              <input id="su-name" type="text" placeholder="Ada Lovelace">
+            </div>
+          </div>
+          <div class="row">
+            <div>
+              <label for="su-slug">Org Slug (optional)</label>
+              <input id="su-slug" type="text" placeholder="acme-sandboxes">
+            </div>
+            <div>
+              <label for="su-plan">Plan Tier</label>
+              <select id="su-plan">
+                <option value="free">Free ($5 credits)</option>
+                <option value="pro" selected>Pro ($30 credits)</option>
+                <option value="builder">Builder ($110 credits + GPU)</option>
+                <option value="team">Team ($350 credits + GPU)</option>
+              </select>
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-create-org" onclick="createFreshOrg()">Create Org &amp; Populate Key</button>
+          <div id="signup-msg" class="helper"></div>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="toggle-row">
+          <label style="margin:0;">Granted Scopes</label>
+          <label class="inline-check">
+            <input type="checkbox" id="narrow-scopes" checked onchange="toggleScopeGrid()">
+            <span>Explicitly select narrowed scopes</span>
+          </label>
+        </div>
+        <div id="scopes-grid" class="scopes-grid">
+          <label class="scope-chip"><input type="checkbox" name="scope" value="machines:read" checked> machines:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="machines:write" checked> machines:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="machines:delete"> machines:delete</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="sandboxes:write" checked> sandboxes:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="browser:read" checked> browser:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="browser:write"> browser:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="billing:read" checked> billing:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="billing:write"> billing:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="secrets:read"> secrets:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="secrets:write"> secrets:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="keys:read"> keys:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="keys:write"> keys:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="nodes:read"> nodes:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="webhooks:read"> webhooks:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="webhooks:write"> webhooks:write</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="audit:read"> audit:read</label>
+          <label class="scope-chip"><input type="checkbox" name="scope" value="orgs:read"> orgs:read</label>
+        </div>
+        <div class="helper">Uncheck "Explicitly select narrowed scopes" to grant the exact scopes the agent requested.</div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="btn-approve" onclick="submitClaim('approve')">Approve Agent</button>
+        <button type="button" class="btn btn-danger" id="btn-deny" onclick="submitClaim('deny')">Deny</button>
+      </div>
+
+      <div id="status-box" class="status-box" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <script>
+    const KEY_STORAGE = 'smortbox_cloud_api_key';
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    (function init() {
+      const saved = sessionStorage.getItem(KEY_STORAGE);
+      if (saved) {
+        document.getElementById('admin-key').value = saved;
+      }
+      const codeEl = document.getElementById('claim-code');
+      if (!codeEl.value) {
+        const params = new URLSearchParams(window.location.search);
+        const qCode = params.get('code');
+        if (qCode) codeEl.value = qCode.trim().toUpperCase();
+      }
+    })();
+
+    function setAuthTab(tab) {
+      const existing = tab === 'existing';
+      document.getElementById('tab-existing').classList.toggle('active', existing);
+      document.getElementById('tab-signup').classList.toggle('active', !existing);
+      document.getElementById('pane-existing').classList.toggle('hidden', !existing);
+      document.getElementById('pane-signup').classList.toggle('hidden', existing);
+    }
+
+    function toggleScopeGrid() {
+      const enabled = document.getElementById('narrow-scopes').checked;
+      document.getElementById('scopes-grid').style.opacity = enabled ? '1' : '0.45';
+      document.querySelectorAll('input[name="scope"]').forEach(el => { el.disabled = !enabled; });
+    }
+
+    async function createFreshOrg() {
+      const email = document.getElementById('su-email').value.trim();
+      const name = document.getElementById('su-name').value.trim();
+      const orgSlug = document.getElementById('su-slug').value.trim();
+      const plan = document.getElementById('su-plan').value;
+      const msg = document.getElementById('signup-msg');
+      if (!email || !name) {
+        msg.textContent = 'Email and name are required.';
+        msg.style.color = 'var(--danger)';
+        return;
+      }
+      const payload = { email, name, plan };
+      if (orgSlug) payload.org_slug = orgSlug;
+      try {
+        const res = await fetch('/v1/auth/signup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msg.textContent = (data.error && data.error.message) || 'Signup failed';
+          msg.style.color = 'var(--danger)';
+          return;
+        }
+        document.getElementById('admin-key').value = data.api_key;
+        sessionStorage.setItem(KEY_STORAGE, data.api_key);
+        msg.innerHTML = 'Created org <span class="mono">' + esc(data.org.slug) + '</span>. Admin key saved and pre-filled.';
+        msg.style.color = 'var(--lime)';
+        setAuthTab('existing');
+      } catch (err) {
+        msg.textContent = 'Network error: ' + err.message;
+        msg.style.color = 'var(--danger)';
+      }
+    }
+
+    async function submitClaim(decision) {
+      const code = document.getElementById('claim-code').value.trim().toUpperCase();
+      const apiKey = document.getElementById('admin-key').value.trim();
+      const box = document.getElementById('status-box');
+      if (!code) {
+        box.className = 'status-box err';
+        box.textContent = 'Enter a claim code (XXXX-YYYY) first.';
+        return;
+      }
+      if (!apiKey) {
+        box.className = 'status-box err';
+        box.textContent = 'Provide an sbk_... org admin API key (or create a fresh org above).';
+        return;
+      }
+      sessionStorage.setItem(KEY_STORAGE, apiKey);
+
+      const payload = { code, decision };
+      if (decision === 'approve' && document.getElementById('narrow-scopes').checked) {
+        const scopes = Array.from(document.querySelectorAll('input[name="scope"]:checked')).map(el => el.value);
+        if (scopes.length === 0) {
+          box.className = 'status-box err';
+          box.textContent = 'Select at least one scope to grant, or uncheck narrowed scopes.';
+          return;
+        }
+        payload.scopes = scopes;
+      }
+
+      document.getElementById('btn-approve').disabled = true;
+      document.getElementById('btn-deny').disabled = true;
+      try {
+        const res = await fetch('/v1/agent-auth/claim', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Key': apiKey,
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          box.className = 'status-box err';
+          const codeStr = data.error ? data.error.code : res.status;
+          const errMsg = data.error ? data.error.message : 'Request failed';
+          box.innerHTML = '<strong>Error (' + esc(codeStr) + '):</strong> ' + esc(errMsg);
+          return;
+        }
+        if (data.status === 'approved') {
+          box.className = 'status-box ok';
+          box.innerHTML = '<strong>Agent Approved!</strong> Agent <span class="mono">' + esc(data.agent_name) +
+            '</span> can now retrieve its one-time scoped API key via <span class="mono">GET /v1/agent-auth/poll</span>.' +
+            '<pre class="result-pre">' + esc(JSON.stringify(data, null, 2)) + '</pre>';
+        } else {
+          box.className = 'status-box denied';
+          box.innerHTML = '<strong>Claim Denied.</strong> Agent <span class="mono">' + esc(data.agent_name) +
+            '</span> was not issued credentials.' +
+            '<pre class="result-pre">' + esc(JSON.stringify(data, null, 2)) + '</pre>';
+        }
+      } catch (err) {
+        box.className = 'status-box err';
+        box.textContent = 'Network error: ' + err.message;
+      } finally {
+        document.getElementById('btn-approve').disabled = false;
+        document.getElementById('btn-deny').disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
+"#;
+
+const CONSOLE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smortbox Cloud Console</title>
+  <style>
+    :root {
+      --bg: #090b0f;
+      --surface: #11151d;
+      --surface-alt: #0d1118;
+      --border: #222b3a;
+      --lime: #bfff00;
+      --lime-dim: rgba(191, 255, 0, 0.13);
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.13);
+      --amber: #f59e0b;
+      --danger: #fb7185;
+      --danger-dim: rgba(251, 113, 133, 0.13);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(9, 11, 15, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--lime);
+      color: #090b0f;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 900;
+      font-size: 13px;
+    }
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .pill.lime { color: var(--lime); border-color: rgba(191, 255, 0, 0.35); background: var(--lime-dim); }
+    .pill.cyan { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); background: var(--cyan-dim); }
+    .pill.danger { color: var(--danger); border-color: rgba(251, 113, 133, 0.35); background: var(--danger-dim); }
+    .container { max-width: 1220px; margin: 0 auto; padding: 20px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .auth-shell { max-width: 560px; margin: 48px auto; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    h3 { margin: 0 0 10px; font-size: 14px; color: var(--cyan); }
+    .muted { color: var(--muted); font-size: 13px; }
+    .mono { font-family: var(--mono); }
+    .hidden { display: none !important; }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    input[type="text"], input[type="email"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 13px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--cyan); }
+    .grid { display: grid; gap: 12px; }
+    .grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+    .grid-4 { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+    .stat-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .stat-value { font-size: 22px; font-weight: 800; font-family: var(--mono); margin-top: 4px; color: var(--lime); }
+    .stat-sub { font-size: 12px; color: var(--cyan); margin-top: 2px; font-family: var(--mono); }
+    .nav {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    .nav-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .nav-btn.active {
+      background: var(--lime-dim);
+      border-color: var(--lime);
+      color: var(--lime);
+    }
+    .btn {
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid transparent;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-sm { padding: 5px 9px; font-size: 12px; border-radius: 6px; }
+    .btn-primary { background: var(--lime); color: #090b0f; }
+    .btn-cyan { background: var(--cyan-dim); color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); }
+    .btn-ghost { background: var(--surface-alt); color: var(--text); border-color: var(--border); }
+    .btn-danger { background: var(--danger-dim); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .table-wrap { overflow-x: auto; }
+    .bar { height: 7px; border-radius: 999px; background: #1e2636; overflow: hidden; margin-top: 4px; }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--lime)); }
+    .banner {
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .banner.ok { background: var(--lime-dim); border-color: var(--lime); color: var(--text); }
+    .banner.info { background: var(--cyan-dim); border-color: var(--cyan); color: var(--text); }
+    .banner.err { background: var(--danger-dim); border-color: var(--danger); color: #fecdd3; }
+    pre.codebox {
+      margin: 8px 0 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090b0f;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .scope-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .scope-opt {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-alt);
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .scope-opt input { accent-color: var(--lime); }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <span class="brand-mark">SB</span>
+      <span>Smortbox Cloud</span>
+      <span class="pill lime">CONSOLE</span>
+    </div>
+    <div class="header-meta">
+      <span id="hdr-org" class="pill cyan hidden"></span>
+      <span id="hdr-balance" class="pill lime hidden"></span>
+      <a href="/claim" class="pill">Approve Agent</a>
+      <a href="/llms.txt" class="pill">llms.txt</a>
+      <button id="btn-refresh" type="button" class="btn btn-sm btn-ghost hidden" onclick="refreshAll()">Refresh</button>
+      <button id="btn-signout" type="button" class="btn btn-sm btn-danger hidden" onclick="signOut()">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="global-banner" class="banner hidden" role="status"></div>
+
+    <!-- Auth Gate -->
+    <section id="auth-view" class="auth-shell">
+      <div class="card">
+        <h1>Smortbox Cloud Control Plane</h1>
+        <p class="muted">Sign in with your <span class="mono">sbk_...</span> API key (kept only in <span class="mono">sessionStorage</span>) or create a new organization.</p>
+
+        <div class="btn-group" style="margin: 14px 0 16px;">
+          <button type="button" id="auth-tab-signin" class="nav-btn active" onclick="setAuthMode('signin')">Sign In with API Key</button>
+          <button type="button" id="auth-tab-signup" class="nav-btn" onclick="setAuthMode('signup')">Sign Up New Org</button>
+        </div>
+
+        <form id="form-signin" onsubmit="handleSignIn(event)">
+          <div style="margin-bottom: 14px;">
+            <label for="signin-key">API Key</label>
+            <input id="signin-key" type="password" placeholder="sbk_..." required autocomplete="off">
+          </div>
+          <button type="submit" class="btn btn-primary">Connect to Console</button>
+        </form>
+
+        <form id="form-signup" class="hidden" onsubmit="handleSignUp(event)">
+          <div class="grid grid-2" style="margin-bottom: 12px;">
+            <div>
+              <label for="signup-email">Email</label>
+              <input id="signup-email" type="email" placeholder="founder@acme.dev" required>
+            </div>
+            <div>
+              <label for="signup-name">Full Name</label>
+              <input id="signup-name" type="text" placeholder="Ada Lovelace" required>
+            </div>
+          </div>
+          <div class="grid grid-2" style="margin-bottom: 14px;">
+            <div>
+              <label for="signup-slug">Org Slug (optional)</label>
+              <input id="signup-slug" type="text" placeholder="acme-cloud">
+            </div>
+            <div>
+              <label for="signup-plan">Plan Tier</label>
+              <select id="signup-plan">
+                <option value="free">Free ($5 included)</option>
+                <option value="pro" selected>Pro ($30 included)</option>
+                <option value="builder">Builder ($110 included + GPU)</option>
+                <option value="team">Team ($350 included + GPU)</option>
+              </select>
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Create Organization &amp; Sign In</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Main Console -->
+    <section id="console-view" class="hidden">
+      <div id="secret-reveal-banner" class="banner ok hidden"></div>
+
+      <nav class="nav" aria-label="Console Panels">
+        <button type="button" class="nav-btn active" data-panel="sandboxes" onclick="showPanel('sandboxes')">Sandboxes</button>
+        <button type="button" class="nav-btn" data-panel="browser" onclick="showPanel('browser')">Browser</button>
+        <button type="button" class="nav-btn" data-panel="nodes" onclick="showPanel('nodes')">Fleet Nodes</button>
+        <button type="button" class="nav-btn" data-panel="keys" onclick="showPanel('keys')">API Keys</button>
+        <button type="button" class="nav-btn" data-panel="secrets" onclick="showPanel('secrets')">Org Secrets Vault</button>
+        <button type="button" class="nav-btn" data-panel="billing" onclick="showPanel('billing')">Billing &amp; Credits</button>
+        <button type="button" class="nav-btn" data-panel="webhooks" onclick="showPanel('webhooks')">Webhooks &amp; Audit Logs</button>
+      </nav>
+
+      <!-- Panel: Sandboxes -->
+      <section id="panel-sandboxes" class="panel">
+        <div class="card">
+          <h2>Launch MicroVM Sandbox</h2>
+          <form onsubmit="createSandbox(event)">
+            <div class="grid grid-4" style="margin-bottom: 12px;">
+              <div>
+                <label for="sbx-name">Name</label>
+                <input id="sbx-name" type="text" placeholder="agent-worker-1">
+              </div>
+              <div>
+                <label for="sbx-region">Region (optional)</label>
+                <input id="sbx-region" type="text" placeholder="us-east-1">
+              </div>
+              <div>
+                <label for="sbx-cpus">vCPUs</label>
+                <input id="sbx-cpus" type="number" min="1" max="64" value="1">
+              </div>
+              <div>
+                <label for="sbx-mem">Memory (MiB)</label>
+                <input id="sbx-mem" type="number" min="128" max="262144" value="512">
+              </div>
+            </div>
+            <div class="grid grid-3" style="margin-bottom: 12px;">
+              <div>
+                <label for="sbx-disk">Disk (GB)</label>
+                <input id="sbx-disk" type="number" min="1" max="1000" value="4">
+              </div>
+              <div>
+                <label for="sbx-snap">Snapshot ID (optional)</label>
+                <input id="sbx-snap" type="text" placeholder="snap-base">
+              </div>
+              <div style="display:flex; align-items:flex-end;">
+                <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Create Sandbox</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Sandboxes</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadSandboxes()">Reload</button>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Sandbox</th>
+                  <th>State</th>
+                  <th>Placement</th>
+                  <th>Resources</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="sandboxes-tbody">
+                <tr><td colspan="5" class="muted">Loading sandboxes...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="sbx-tool-card" class="card hidden">
+          <h2 id="sbx-tool-title">Sandbox Output</h2>
+          <div id="sbx-tool-body"></div>
+        </div>
+      </section>
+
+      <!-- Panel: Blood Browser Playground -->
+      <section id="panel-browser" class="panel hidden">
+        <div class="card">
+          <h2>
+            <span>Blood Browser Playground <span class="pill cyan" style="margin-left:8px;">26 MB Native Engine · Zero Chromium</span></span>
+            <span id="brw-health-pill" class="pill">checking...</span>
+          </h2>
+          <p class="muted" style="margin:0 0 14px;">
+            Run serverless or per-sandbox Firecracker browser jobs via <span class="mono">POST /v1/browser/{op}</span> with tenant-isolated sessions, SSRF protection, and microdollar metering.
+          </p>
+          <form onsubmit="runBrowserJob(event)">
+            <div class="grid grid-3" style="margin-bottom: 12px;">
+              <div>
+                <label for="brw-op">Operation</label>
+                <select id="brw-op">
+                  <option value="markdown" selected>markdown — Clean LLM Markdown</option>
+                  <option value="screenshot">screenshot — Inline PNG Preview</option>
+                  <option value="extract">extract — CSS Selector JSON</option>
+                  <option value="html">html — Rendered DOM HTML</option>
+                  <option value="links">links — Extracted Links</option>
+                  <option value="pdf">pdf — Native PDF Render</option>
+                  <option value="evaluate">evaluate — Execute JS (browser:write)</option>
+                  <option value="render">render — Full Page Render</option>
+                  <option value="text">text — Plain Text</option>
+                  <option value="metadata">metadata — Page Metadata</option>
+                  <option value="tables">tables — Structured Tables</option>
+                </select>
+              </div>
+              <div style="grid-column: span 2;">
+                <label for="brw-url">Target URL (http:// or https://)</label>
+                <input id="brw-url" type="text" placeholder="https://example.com" value="https://example.com">
+              </div>
+            </div>
+
+            <div style="margin-bottom: 12px;">
+              <label for="brw-html">Raw HTML Snippet (optional — overrides or supplements URL)</label>
+              <textarea id="brw-html" rows="3" placeholder="<h1>Hello Blood Browser</h1><p>Zero Chromium, native speed.</p>"></textarea>
+            </div>
+
+            <div class="grid grid-2" style="margin-bottom: 12px;">
+              <div>
+                <label for="brw-extract">CSS Extraction JSON (optional, for extract)</label>
+                <textarea id="brw-extract" rows="2" placeholder='{"title": "h1", "links": "a@href"}'></textarea>
+              </div>
+              <div>
+                <label for="brw-script">JS Expression / Script (optional, for evaluate / actions)</label>
+                <textarea id="brw-script" rows="2" placeholder="document.title"></textarea>
+              </div>
+            </div>
+
+            <div class="grid grid-3" style="margin-bottom: 12px;">
+              <div>
+                <label for="brw-session">Session Name (optional, tenant-isolated)</label>
+                <input id="brw-session" type="text" placeholder="agent-session-1">
+              </div>
+              <div>
+                <label for="brw-sandbox-id">Target sandbox_id (optional — isolated microVM)</label>
+                <input id="brw-sandbox-id" type="text" placeholder="sbx_... (blank = shared pool)">
+              </div>
+              <div style="display:flex; align-items:flex-end;">
+                <button type="submit" id="btn-run-browser" class="btn btn-primary" style="width:100%; justify-content:center;">Run Blood Browser</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div id="brw-result-card" class="card hidden">
+          <h2>
+            <span id="brw-result-title">Blood Browser Output</span>
+            <span class="btn-group">
+              <span id="brw-engine-pill" class="pill cyan hidden">blood-browser</span>
+              <span id="brw-elapsed" class="pill lime">0 ms</span>
+            </span>
+          </h2>
+          <div id="brw-img-wrap" class="hidden" style="margin-bottom: 12px;">
+            <img id="brw-img-preview" alt="Blood Browser screenshot preview" style="max-width: 100%; border-radius: 8px; border: 1px solid var(--border); display: block;">
+          </div>
+          <pre id="brw-output" class="codebox">Ready.</pre>
+        </div>
+      </section>
+
+      <!-- Panel: Fleet Nodes -->
+      <section id="panel-nodes" class="panel hidden">
+        <div class="card">
+          <h2>
+            <span>Fleet Compute Nodes</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadNodes()">Reload</button>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Region</th>
+                  <th>Status</th>
+                  <th>CPU Utilization</th>
+                  <th>RAM Utilization</th>
+                  <th>Cached Snapshots</th>
+                </tr>
+              </thead>
+              <tbody id="nodes-tbody">
+                <tr><td colspan="6" class="muted">Loading fleet nodes...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Fleet Snapshot Inventory</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Snapshot ID</th>
+                  <th>Nodes</th>
+                  <th>Regions</th>
+                </tr>
+              </thead>
+              <tbody id="snapshots-tbody">
+                <tr><td colspan="3" class="muted">Loading snapshots...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: API Keys -->
+      <section id="panel-keys" class="panel hidden">
+        <div class="card">
+          <h2>Mint Scoped API Key</h2>
+          <form onsubmit="createApiKey(event)">
+            <div class="grid grid-2" style="margin-bottom: 10px;">
+              <div>
+                <label for="key-name">Key Name</label>
+                <input id="key-name" type="text" placeholder="ci-runner" required>
+              </div>
+              <div>
+                <label for="key-ttl">Expires In Seconds (optional)</label>
+                <input id="key-ttl" type="number" min="60" placeholder="86400">
+              </div>
+            </div>
+            <label>Scopes</label>
+            <div class="scope-list" style="margin-bottom: 12px;">
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="machines:read" checked> machines:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="machines:write" checked> machines:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="machines:delete"> machines:delete</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="sandboxes:write"> sandboxes:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="browser:read" checked> browser:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="browser:write"> browser:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="billing:read"> billing:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="billing:write"> billing:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="secrets:read"> secrets:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="secrets:write"> secrets:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="keys:read"> keys:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="keys:write"> keys:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="nodes:read"> nodes:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="webhooks:read"> webhooks:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="webhooks:write"> webhooks:write</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="audit:read"> audit:read</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="agents:approve"> agents:approve</label>
+              <label class="scope-opt"><input type="checkbox" name="key-scope" value="*"> * (admin)</label>
+            </div>
+            <button type="submit" class="btn btn-primary">Mint sbk_... Key</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Organization API Keys</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadKeys()">Reload</button>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name / Prefix</th>
+                  <th>Scopes</th>
+                  <th>Status</th>
+                  <th>Created / Last Used</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody">
+                <tr><td colspan="5" class="muted">Loading keys...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: Org Secrets Vault -->
+      <section id="panel-secrets" class="panel hidden">
+        <div class="card">
+          <h2>Store Host-Bound Encrypted Secret (AES-256-GCM)</h2>
+          <form onsubmit="createSecret(event)">
+            <div class="grid grid-3" style="margin-bottom: 12px;">
+              <div>
+                <label for="sec-name">Secret Name</label>
+                <input id="sec-name" type="text" placeholder="OPENAI_API_KEY" required>
+              </div>
+              <div>
+                <label for="sec-value">Secret Value (encrypted at rest)</label>
+                <input id="sec-value" type="password" placeholder="sk-..." required>
+              </div>
+              <div>
+                <label for="sec-hosts">Allowed Hosts (comma-separated)</label>
+                <input id="sec-hosts" type="text" placeholder="api.openai.com, *.openai.com" required>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Encrypt &amp; Mint sbsec_... Placeholder</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Organization Secrets Vault</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadSecrets()">Reload</button>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Zero-Secret Placeholder</th>
+                  <th>Allowed Hosts</th>
+                  <th>Updated</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="secrets-tbody">
+                <tr><td colspan="5" class="muted">Loading secrets...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: Billing & Credits -->
+      <section id="panel-billing" class="panel hidden">
+        <div class="grid grid-4" style="margin-bottom: 16px;" id="billing-stats"></div>
+
+        <div class="card">
+          <h2>Add Prepaid Credits</h2>
+          <form onsubmit="addCredits(event)">
+            <div class="grid grid-3">
+              <div>
+                <label for="cred-usd">Amount (USD)</label>
+                <input id="cred-usd" type="number" step="0.01" min="0.01" value="25.00" required>
+              </div>
+              <div>
+                <label for="cred-desc">Description</label>
+                <input id="cred-desc" type="text" placeholder="Manual credit top-up">
+              </div>
+              <div style="display:flex; align-items:flex-end;">
+                <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Add Credits</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <h2>Recent Credit Ledger</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Kind</th><th>Delta (USD)</th><th>Description</th><th>Time</th></tr></thead>
+                <tbody id="ledger-tbody"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h2>Recent Metered Usage</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Sandbox</th><th>Duration</th><th>Cost (USD)</th><th>Recorded</th></tr></thead>
+                <tbody id="usage-tbody"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: Webhooks & Audit Logs -->
+      <section id="panel-webhooks" class="panel hidden">
+        <div class="card">
+          <h2>Register Signed Webhook Endpoint</h2>
+          <form onsubmit="createWebhook(event)">
+            <div class="grid grid-2" style="margin-bottom: 12px;">
+              <div>
+                <label for="wh-url">Endpoint URL</label>
+                <input id="wh-url" type="text" placeholder="https://hooks.example.com/smortbox" required>
+              </div>
+              <div>
+                <label for="wh-events">Events (comma-separated)</label>
+                <input id="wh-events" type="text" value="sandbox.created, sandbox.deleted, sandbox.forked" required>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Create Webhook</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Configured Webhooks</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadWebhooks()">Reload</button>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>URL</th><th>Subscribed Events</th><th>Created</th><th>Actions</th></tr></thead>
+              <tbody id="webhooks-tbody"><tr><td colspan="4" class="muted">Loading webhooks...</td></tr></tbody>
+            </table>
+          </div>
+          <div id="deliveries-box" class="hidden" style="margin-top: 16px;">
+            <h3 id="deliveries-title">Delivery Receipts</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Event</th><th>HTTP Status</th><th>Attempt</th><th>Result</th><th>Time</th></tr></thead>
+                <tbody id="deliveries-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Immutable Audit Trail</span>
+            <div class="btn-group">
+              <input id="audit-filter" type="text" placeholder="Filter action (e.g. sandbox.created)" style="width:240px;">
+              <button type="button" class="btn btn-sm btn-cyan" onclick="loadAuditLogs()">Filter</button>
+            </div>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Action</th><th>Actor</th><th>Target</th><th>Metadata</th><th>Timestamp</th></tr></thead>
+              <tbody id="audit-tbody"><tr><td colspan="5" class="muted">Loading audit logs...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script>
+    const KEY_STORAGE = 'smortbox_cloud_api_key';
+    const state = { apiKey: '', orgId: '', orgSlug: '', activePanel: 'sandboxes' };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function showBanner(kind, html) {
+      const el = document.getElementById('global-banner');
+      el.className = 'banner ' + kind;
+      el.innerHTML = html;
+      el.classList.remove('hidden');
+    }
+
+    function clearBanner() {
+      document.getElementById('global-banner').classList.add('hidden');
+    }
+
+    function showReveal(title, secret) {
+      const el = document.getElementById('secret-reveal-banner');
+      el.innerHTML = '<strong>' + esc(title) + '</strong> (shown once — copy now): ' +
+        '<span class="mono" style="color:var(--lime);">' + esc(secret) + '</span> ' +
+        '<button type="button" class="btn btn-sm btn-ghost" onclick="copyText(\'' + esc(secret) + '\')">Copy</button>';
+      el.classList.remove('hidden');
+    }
+
+    async function copyText(text) {
+      try { await navigator.clipboard.writeText(text); showBanner('info', 'Copied to clipboard.'); }
+      catch (_) { showBanner('info', 'Copy manually: <span class="mono">' + esc(text) + '</span>'); }
+    }
+
+    async function api(method, path, body, extraHeaders) {
+      const headers = Object.assign({}, extraHeaders || {});
+      if (state.apiKey) headers['X-API-Key'] = state.apiKey;
+      const opts = { method, headers };
+      if (body !== undefined && body !== null) {
+        headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const text = await res.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = text; }
+      }
+      if (!res.ok) {
+        const msg = (data && data.error && (data.error.code + ': ' + data.error.message)) || ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      return data;
+    }
+
+    function setAuthMode(mode) {
+      const isIn = mode === 'signin';
+      document.getElementById('auth-tab-signin').classList.toggle('active', isIn);
+      document.getElementById('auth-tab-signup').classList.toggle('active', !isIn);
+      document.getElementById('form-signin').classList.toggle('hidden', !isIn);
+      document.getElementById('form-signup').classList.toggle('hidden', isIn);
+    }
+
+    async function handleSignIn(e) {
+      e.preventDefault();
+      clearBanner();
+      const key = document.getElementById('signin-key').value.trim();
+      if (!key) return;
+      await enterConsole(key);
+    }
+
+    async function handleSignUp(e) {
+      e.preventDefault();
+      clearBanner();
+      const email = document.getElementById('signup-email').value.trim();
+      const name = document.getElementById('signup-name').value.trim();
+      const slug = document.getElementById('signup-slug').value.trim();
+      const plan = document.getElementById('signup-plan').value;
+      const payload = { email, name, plan };
+      if (slug) payload.org_slug = slug;
+      try {
+        const created = await api('POST', '/v1/auth/signup', payload);
+        showReveal('New Organization Admin API Key', created.api_key);
+        await enterConsole(created.api_key);
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function enterConsole(key) {
+      state.apiKey = key;
+      sessionStorage.setItem(KEY_STORAGE, key);
+      try {
+        let orgId = '';
+        let orgSlug = '';
+        try {
+          const usage = await api('GET', '/v1/usage');
+          orgId = usage.org_id || '';
+          document.getElementById('hdr-balance').textContent = '$' + Number(usage.credit_balance_usd || 0).toFixed(2) + ' · ' + String(usage.plan || '').toUpperCase();
+          document.getElementById('hdr-balance').classList.remove('hidden');
+        } catch (_) {}
+        try {
+          const orgs = await api('GET', '/v1/orgs');
+          if (orgs && Array.isArray(orgs.orgs) && orgs.orgs.length > 0) {
+            const match = orgs.orgs.find(o => o.id === orgId) || orgs.orgs[0];
+            orgId = match.id;
+            orgSlug = match.slug;
+          }
+        } catch (_) {}
+        if (!orgId) {
+          // Verify key is valid even if key only has machines:read
+          await api('GET', '/v1/sandboxes');
+        }
+        state.orgId = orgId;
+        state.orgSlug = orgSlug || orgId;
+        if (state.orgSlug) {
+          document.getElementById('hdr-org').textContent = state.orgSlug;
+          document.getElementById('hdr-org').classList.remove('hidden');
+        }
+        document.getElementById('auth-view').classList.add('hidden');
+        document.getElementById('console-view').classList.remove('hidden');
+        document.getElementById('btn-refresh').classList.remove('hidden');
+        document.getElementById('btn-signout').classList.remove('hidden');
+        await refreshAll();
+      } catch (err) {
+        state.apiKey = '';
+        sessionStorage.removeItem(KEY_STORAGE);
+        showBanner('err', 'Authentication failed: ' + esc(err.message));
+      }
+    }
+
+    function signOut() {
+      state.apiKey = '';
+      state.orgId = '';
+      state.orgSlug = '';
+      sessionStorage.removeItem(KEY_STORAGE);
+      document.getElementById('console-view').classList.add('hidden');
+      document.getElementById('auth-view').classList.remove('hidden');
+      document.getElementById('hdr-org').classList.add('hidden');
+      document.getElementById('hdr-balance').classList.add('hidden');
+      document.getElementById('btn-refresh').classList.add('hidden');
+      document.getElementById('btn-signout').classList.add('hidden');
+      document.getElementById('secret-reveal-banner').classList.add('hidden');
+      clearBanner();
+    }
+
+    function showPanel(name) {
+      state.activePanel = name;
+      document.querySelectorAll('.nav-btn[data-panel]').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-panel') === name);
+      });
+      document.querySelectorAll('.panel').forEach(p => {
+        p.classList.toggle('hidden', p.id !== 'panel-' + name);
+      });
+      refreshPanel(name);
+    }
+
+    async function refreshPanel(name) {
+      if (name === 'sandboxes') await loadSandboxes();
+      if (name === 'browser') await loadBrowserHealth();
+      if (name === 'nodes') await loadNodes();
+      if (name === 'keys') await loadKeys();
+      if (name === 'secrets') await loadSecrets();
+      if (name === 'billing') await loadBilling();
+      if (name === 'webhooks') { await loadWebhooks(); await loadAuditLogs(); }
+    }
+
+    async function refreshAll() {
+      await Promise.allSettled([
+        loadSandboxes(),
+        loadBrowserHealth(),
+        loadNodes(),
+        loadKeys(),
+        loadSecrets(),
+        loadBilling(),
+        loadWebhooks(),
+        loadAuditLogs(),
+      ]);
+    }
+
+    // --- Blood Browser Playground ---
+    async function loadBrowserHealth() {
+      const pill = document.getElementById('brw-health-pill');
+      if (!pill) return;
+      try {
+        const res = await api('GET', '/v1/browser/health');
+        const mode = (res && res.mode) || 'unknown';
+        pill.className = 'pill ' + (res && res.ok ? 'lime' : 'danger');
+        pill.textContent = (res && res.engine ? res.engine : 'blood-browser') + ' · ' + mode;
+      } catch (err) {
+        pill.className = 'pill danger';
+        pill.textContent = err.message;
+      }
+    }
+
+    function arrayBufferToBase64(buf) {
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
+    async function runBrowserJob(e) {
+      e.preventDefault();
+      clearBanner();
+      const op = document.getElementById('brw-op').value;
+      const url = document.getElementById('brw-url').value.trim();
+      const html = document.getElementById('brw-html').value.trim();
+      const extractRaw = document.getElementById('brw-extract').value.trim();
+      const script = document.getElementById('brw-script').value.trim();
+      const session = document.getElementById('brw-session').value.trim();
+      const sandboxId = document.getElementById('brw-sandbox-id').value.trim();
+
+      const payload = {};
+      if (url) payload.url = url;
+      if (html) payload.html = html;
+      if (session) payload.session = session;
+      if (sandboxId) payload.sandbox_id = sandboxId;
+      if (extractRaw) {
+        try {
+          const parsed = JSON.parse(extractRaw);
+          payload.selectors = parsed;
+          payload.schema = parsed;
+        } catch (err) {
+          showBanner('err', 'CSS Extraction JSON is invalid: ' + esc(err.message));
+          return;
+        }
+      }
+      if (script) {
+        payload.script = script;
+        if (op === 'evaluate') payload.expression = script;
+      }
+
+      const btn = document.getElementById('btn-run-browser');
+      const card = document.getElementById('brw-result-card');
+      const titleEl = document.getElementById('brw-result-title');
+      const engineEl = document.getElementById('brw-engine-pill');
+      const elapsedEl = document.getElementById('brw-elapsed');
+      const imgWrap = document.getElementById('brw-img-wrap');
+      const imgEl = document.getElementById('brw-img-preview');
+      const outEl = document.getElementById('brw-output');
+
+      btn.disabled = true;
+      card.classList.remove('hidden');
+      imgWrap.classList.add('hidden');
+      titleEl.textContent = 'Running /v1/browser/' + op + '...';
+      outEl.textContent = 'Executing Blood Browser job...';
+
+      const started = performance.now();
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (state.apiKey) headers['X-API-Key'] = state.apiKey;
+        const res = await fetch('/v1/browser/' + encodeURIComponent(op), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+        elapsedEl.textContent = elapsedMs + ' ms';
+        const engine = res.headers.get('X-Smortbox-Engine');
+        if (engine) {
+          engineEl.textContent = engine;
+          engineEl.classList.remove('hidden');
+        }
+        const ct = (res.headers.get('Content-Type') || '').toLowerCase();
+        titleEl.textContent = 'POST /v1/browser/' + op + ' (' + res.status + ')';
+
+        if (ct.startsWith('image/')) {
+          const buf = await res.arrayBuffer();
+          const b64 = arrayBufferToBase64(buf);
+          imgEl.src = 'data:' + ct.split(';')[0] + ';base64,' + b64;
+          imgWrap.classList.remove('hidden');
+          outEl.textContent = 'Captured ' + ct + ' (' + buf.byteLength + ' bytes) in ' + elapsedMs + ' ms.';
+        } else if (ct.startsWith('application/pdf')) {
+          const buf = await res.arrayBuffer();
+          outEl.textContent = 'Rendered PDF (' + buf.byteLength + ' bytes) in ' + elapsedMs + ' ms.';
+        } else {
+          const text = await res.text();
+          let parsed = null;
+          try { parsed = JSON.parse(text); } catch (_) {}
+          if (!res.ok) {
+            const msg = (parsed && parsed.error && (parsed.error.code + ': ' + parsed.error.message)) || ('HTTP ' + res.status);
+            showBanner('err', esc(msg));
+            outEl.textContent = parsed ? JSON.stringify(parsed, null, 2) : text;
+          } else if (parsed && typeof parsed === 'object') {
+            const imgB64 = parsed.image_base64 || parsed.screenshot_base64 || parsed.png_base64 || (op === 'screenshot' && typeof parsed.data === 'string' ? parsed.data : null);
+            if (imgB64) {
+              imgEl.src = imgB64.startsWith('data:') ? imgB64 : ('data:image/png;base64,' + imgB64);
+              imgWrap.classList.remove('hidden');
+            }
+            if (op === 'markdown' && typeof parsed.markdown === 'string') {
+              outEl.textContent = parsed.markdown;
+            } else {
+              outEl.textContent = JSON.stringify(parsed, null, 2);
+            }
+          } else {
+            outEl.textContent = text || '(empty response)';
+          }
+        }
+        loadBilling();
+      } catch (err) {
+        const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+        elapsedEl.textContent = elapsedMs + ' ms';
+        showBanner('err', esc(err.message));
+        outEl.textContent = 'Error: ' + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // --- Sandboxes ---
+    async function loadSandboxes() {
+      const tbody = document.getElementById('sandboxes-tbody');
+      try {
+        const data = await api('GET', '/v1/sandboxes');
+        const list = (data && data.sandboxes) || [];
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">No active sandboxes yet. Launch one above.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map(s => {
+          const pillCls = s.state === 'running' ? 'lime' : (s.state === 'paused' ? 'cyan' : 'danger');
+          const toggleBtn = s.state === 'paused'
+            ? '<button type="button" class="btn btn-sm btn-cyan" onclick="sandboxAction(\'' + esc(s.id) + '\',\'resume\')">Resume</button>'
+            : '<button type="button" class="btn btn-sm btn-ghost" onclick="sandboxAction(\'' + esc(s.id) + '\',\'pause\')">Pause</button>';
+          return '<tr>' +
+            '<td><strong>' + esc(s.name) + '</strong><div class="mono muted">' + esc(s.id) + '</div></td>' +
+            '<td><span class="pill ' + pillCls + '">' + esc(s.state) + '</span></td>' +
+            '<td class="mono">' + esc(s.node_id) + '<div class="muted">' + esc(s.region) + '</div></td>' +
+            '<td class="mono">' + esc(s.cpus) + ' vCPU · ' + esc(s.memory_mb) + ' MiB · ' + esc(s.disk_gb) + ' GB</td>' +
+            '<td><div class="btn-group">' +
+              '<button type="button" class="btn btn-sm btn-cyan" onclick="openExec(\'' + esc(s.id) + '\')">Exec</button>' +
+              toggleBtn +
+              '<button type="button" class="btn btn-sm btn-ghost" onclick="sandboxAction(\'' + esc(s.id) + '\',\'fork\')">Fork</button>' +
+              '<button type="button" class="btn btn-sm btn-ghost" onclick="mintSsh(\'' + esc(s.id) + '\')">SSH</button>' +
+              '<button type="button" class="btn btn-sm btn-danger" onclick="deleteSandbox(\'' + esc(s.id) + '\')">Delete</button>' +
+            '</div></td></tr>';
+        }).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function createSandbox(e) {
+      e.preventDefault();
+      clearBanner();
+      const payload = {
+        cpus: Number(document.getElementById('sbx-cpus').value || 1),
+        memory_mb: Number(document.getElementById('sbx-mem').value || 512),
+        disk_gb: Number(document.getElementById('sbx-disk').value || 4),
+      };
+      const name = document.getElementById('sbx-name').value.trim();
+      const region = document.getElementById('sbx-region').value.trim();
+      const snap = document.getElementById('sbx-snap').value.trim();
+      if (name) payload.name = name;
+      if (region) payload.region = region;
+      if (snap) payload.snapshot = snap;
+      try {
+        const res = await api('POST', '/v1/sandboxes', payload);
+        showBanner('ok', 'Sandbox created: <span class="mono">' + esc(res.id || res.sandbox_id) + '</span> on <span class="mono">' + esc(res.node_id) + '</span>');
+        await loadSandboxes();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function sandboxAction(id, action) {
+      clearBanner();
+      try {
+        const body = action === 'fork' ? { count: 1 } : null;
+        const res = await api('POST', '/v1/sandboxes/' + encodeURIComponent(id) + '/' + action, body);
+        showBanner('ok', 'Sandbox <span class="mono">' + esc(id) + '</span>: ' + esc(action) + ' succeeded.');
+        if (action === 'fork') {
+          const card = document.getElementById('sbx-tool-card');
+          document.getElementById('sbx-tool-title').textContent = 'Fork Result (' + id + ')';
+          document.getElementById('sbx-tool-body').innerHTML = '<pre class="codebox">' + esc(JSON.stringify(res, null, 2)) + '</pre>';
+          card.classList.remove('hidden');
+        }
+        await loadSandboxes();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    function openExec(id) {
+      const card = document.getElementById('sbx-tool-card');
+      document.getElementById('sbx-tool-title').textContent = 'Exec Command in ' + id;
+      document.getElementById('sbx-tool-body').innerHTML =
+        '<form onsubmit="runExec(event,\'' + esc(id) + '\')" class="btn-group" style="margin-bottom:10px;">' +
+          '<input id="exec-cmd-input" type="text" placeholder="uname -a" value="uname -a" style="flex:1; min-width:220px;" required>' +
+          '<button type="submit" class="btn btn-primary">Run Command</button>' +
+        '</form>' +
+        '<pre id="exec-output" class="codebox">Ready.</pre>';
+      card.classList.remove('hidden');
+    }
+
+    async function runExec(e, id) {
+      e.preventDefault();
+      const cmd = document.getElementById('exec-cmd-input').value;
+      const out = document.getElementById('exec-output');
+      out.textContent = 'Running...';
+      try {
+        const res = await api('POST', '/v1/sandboxes/' + encodeURIComponent(id) + '/exec', { command: cmd });
+        out.textContent = JSON.stringify(res, null, 2);
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    }
+
+    async function mintSsh(id) {
+      clearBanner();
+      try {
+        const res = await api('POST', '/v1/sandboxes/' + encodeURIComponent(id) + '/ssh-token', { ttl_seconds: 300 });
+        const card = document.getElementById('sbx-tool-card');
+        document.getElementById('sbx-tool-title').textContent = 'Ephemeral Ed25519 SSH Token (' + id + ')';
+        document.getElementById('sbx-tool-body').innerHTML =
+          '<div class="muted" style="margin-bottom:8px;">Expires at <span class="mono">' + esc(res.expires_at) + '</span></div>' +
+          '<div style="margin-bottom:8px;"><button type="button" class="btn btn-sm btn-primary" onclick="copyText(\'' + esc(res.ssh_command) + '\')">Copy SSH Command</button></div>' +
+          '<pre class="codebox">' + esc(res.ssh_command) + '\n\nToken: ' + esc(res.token) + '\nConnect URL: ' + esc(res.connect_url) + '</pre>';
+        card.classList.remove('hidden');
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function deleteSandbox(id) {
+      clearBanner();
+      try {
+        await api('DELETE', '/v1/sandboxes/' + encodeURIComponent(id), null, { 'X-Confirm-Delete': id });
+        showBanner('ok', 'Deleted sandbox <span class="mono">' + esc(id) + '</span>.');
+        await loadSandboxes();
+        await loadBilling();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    // --- Fleet Nodes & Snapshots ---
+    async function loadNodes() {
+      const tbody = document.getElementById('nodes-tbody');
+      try {
+        const data = await api('GET', '/v1/nodes');
+        const list = (data && data.nodes) || [];
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted">No fleet compute nodes registered.</td></tr>';
+        } else {
+          tbody.innerHTML = list.map(n => {
+            const cpuPct = Math.min(100, Math.round((n.used_cpus / Math.max(1, n.total_cpus)) * 100));
+            const memPct = Math.min(100, Math.round((n.used_memory_mb / Math.max(1, n.total_memory_mb)) * 100));
+            const stCls = n.status === 'online' ? 'lime' : (n.status === 'draining' ? 'cyan' : 'danger');
+            const snaps = (n.snapshots || []).map(s => '<span class="pill">' + esc(s) + '</span>').join(' ') || '<span class="muted">none</span>';
+            return '<tr>' +
+              '<td class="mono"><strong>' + esc(n.id) + '</strong><div class="muted">' + esc(n.url) + '</div></td>' +
+              '<td class="mono">' + esc(n.region) + '</td>' +
+              '<td><span class="pill ' + stCls + '">' + esc(n.status) + '</span></td>' +
+              '<td class="mono">' + esc(n.used_cpus) + '/' + esc(n.total_cpus) + ' vCPU<div class="bar"><div class="bar-fill" style="width:' + cpuPct + '%"></div></div></td>' +
+              '<td class="mono">' + esc(n.used_memory_mb) + '/' + esc(n.total_memory_mb) + ' MiB<div class="bar"><div class="bar-fill" style="width:' + memPct + '%"></div></div></td>' +
+              '<td>' + snaps + '</td></tr>';
+          }).join('');
+        }
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+
+      const stbody = document.getElementById('snapshots-tbody');
+      try {
+        const snapData = await api('GET', '/v1/snapshots');
+        const snaps = (snapData && snapData.snapshots) || [];
+        if (snaps.length === 0) {
+          stbody.innerHTML = '<tr><td colspan="3" class="muted">No cached snapshots across online nodes.</td></tr>';
+        } else {
+          stbody.innerHTML = snaps.map(s =>
+            '<tr><td class="mono">' + esc(s.id) + '</td>' +
+            '<td class="mono">' + esc((s.node_ids || []).join(', ')) + '</td>' +
+            '<td class="mono">' + esc((s.regions || []).join(', ')) + '</td></tr>'
+          ).join('');
+        }
+      } catch (err) {
+        stbody.innerHTML = '<tr><td colspan="3" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    // --- API Keys ---
+    async function loadKeys() {
+      const tbody = document.getElementById('keys-tbody');
+      try {
+        const data = await api('GET', '/v1/keys');
+        const list = (data && data.keys) || [];
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">No API keys found.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map(k => {
+          const active = !k.revoked_at;
+          return '<tr>' +
+            '<td><strong>' + esc(k.name) + '</strong><div class="mono muted">' + esc(k.prefix) + '... (' + esc(k.id) + ')</div></td>' +
+            '<td class="mono">' + esc((k.scopes || []).join(', ')) + '</td>' +
+            '<td><span class="pill ' + (active ? 'lime' : 'danger') + '">' + (active ? 'active' : 'revoked') + '</span></td>' +
+            '<td class="mono muted">' + esc(k.created_at) + (k.last_used_at ? '<br>used: ' + esc(k.last_used_at) : '') + '</td>' +
+            '<td>' + (active ? '<button type="button" class="btn btn-sm btn-danger" onclick="revokeKey(\'' + esc(k.id) + '\')">Revoke</button>' : '<span class="muted">—</span>') + '</td></tr>';
+        }).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function createApiKey(e) {
+      e.preventDefault();
+      clearBanner();
+      const name = document.getElementById('key-name').value.trim();
+      const ttl = document.getElementById('key-ttl').value.trim();
+      const scopes = Array.from(document.querySelectorAll('input[name="key-scope"]:checked')).map(el => el.value);
+      if (scopes.length === 0) { showBanner('err', 'Select at least one scope.'); return; }
+      const payload = { name, scopes };
+      if (ttl) payload.expires_in_seconds = Number(ttl);
+      try {
+        const created = await api('POST', '/v1/keys', payload);
+        showReveal('New Scoped API Key (' + name + ')', created.api_key);
+        document.getElementById('key-name').value = '';
+        await loadKeys();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function revokeKey(id) {
+      clearBanner();
+      try {
+        await api('DELETE', '/v1/keys/' + encodeURIComponent(id));
+        showBanner('ok', 'Revoked API key <span class="mono">' + esc(id) + '</span>.');
+        await loadKeys();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    // --- Org Secrets Vault ---
+    async function loadSecrets() {
+      const tbody = document.getElementById('secrets-tbody');
+      if (!state.orgId) { tbody.innerHTML = '<tr><td colspan="5" class="muted">Org ID unavailable for this key.</td></tr>'; return; }
+      try {
+        const data = await api('GET', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/secrets');
+        const list = (data && data.secrets) || [];
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">No organization secrets stored yet.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map(s =>
+          '<tr>' +
+            '<td class="mono"><strong>' + esc(s.name) + '</strong></td>' +
+            '<td class="mono" style="color:var(--lime);">' + esc(s.placeholder) +
+              ' <button type="button" class="btn btn-sm btn-ghost" onclick="copyText(\'' + esc(s.placeholder) + '\')">Copy</button></td>' +
+            '<td class="mono">' + esc((s.allowed_hosts || []).join(', ')) + '</td>' +
+            '<td class="mono muted">' + esc(s.updated_at) + '</td>' +
+            '<td><button type="button" class="btn btn-sm btn-danger" onclick="deleteSecret(\'' + esc(s.id) + '\')">Delete</button></td></tr>'
+        ).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function createSecret(e) {
+      e.preventDefault();
+      clearBanner();
+      if (!state.orgId) return;
+      const name = document.getElementById('sec-name').value.trim();
+      const value = document.getElementById('sec-value').value;
+      const allowed_hosts = document.getElementById('sec-hosts').value.split(',').map(s => s.trim()).filter(Boolean);
+      try {
+        const meta = await api('POST', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/secrets', { name, value, allowed_hosts });
+        document.getElementById('sec-value').value = '';
+        showBanner('ok', 'Stored secret <span class="mono">' + esc(meta.name) + '</span> &rarr; placeholder <span class="mono">' + esc(meta.placeholder) + '</span>');
+        await loadSecrets();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function deleteSecret(id) {
+      clearBanner();
+      if (!state.orgId) return;
+      try {
+        await api('DELETE', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/secrets/' + encodeURIComponent(id));
+        showBanner('ok', 'Deleted secret <span class="mono">' + esc(id) + '</span>.');
+        await loadSecrets();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    // --- Billing & Credits ---
+    async function loadBilling() {
+      const statsEl = document.getElementById('billing-stats');
+      const ledgerEl = document.getElementById('ledger-tbody');
+      const usageEl = document.getElementById('usage-tbody');
+      try {
+        const u = await api('GET', '/v1/usage');
+        document.getElementById('hdr-balance').textContent = '$' + Number(u.credit_balance_usd || 0).toFixed(2) + ' · ' + String(u.plan || '').toUpperCase();
+        document.getElementById('hdr-balance').classList.remove('hidden');
+        statsEl.innerHTML =
+          '<div class="stat-card"><div class="stat-label">Credit Balance</div><div class="stat-value">$' + esc(Number(u.credit_balance_usd || 0).toFixed(4)) + '</div><div class="stat-sub">' + esc(u.credit_balance_microdollars) + ' µ$</div></div>' +
+          '<div class="stat-card"><div class="stat-label">Plan Tier</div><div class="stat-value">' + esc(String(u.plan || '').toUpperCase()) + '</div><div class="stat-sub">GPU: ' + (u.limits && u.limits.gpu_allowed ? 'enabled' : 'locked') + '</div></div>' +
+          '<div class="stat-card"><div class="stat-label">Machines</div><div class="stat-value">' + esc(u.running_machines) + ' / ' + esc(u.limits ? u.limits.max_running : 0) + '</div><div class="stat-sub">Total: ' + esc(u.total_machines) + ' / ' + esc(u.limits ? u.limits.max_machines : 0) + '</div></div>' +
+          '<div class="stat-card"><div class="stat-label">Metered Spend</div><div class="stat-value">$' + esc(Number((u.totals && u.totals.total_cost_usd) || 0).toFixed(4)) + '</div><div class="stat-sub">CPU-s: ' + esc(u.totals ? u.totals.cpu_seconds : 0) + '</div></div>';
+
+        const ledger = u.recent_ledger || [];
+        ledgerEl.innerHTML = ledger.length === 0
+          ? '<tr><td colspan="4" class="muted">No ledger entries.</td></tr>'
+          : ledger.map(r =>
+              '<tr><td class="mono">' + esc(r.kind) + '</td>' +
+              '<td class="mono" style="color:' + (r.delta_microdollars >= 0 ? 'var(--lime)' : 'var(--danger)') + ';">' +
+                (r.delta_microdollars >= 0 ? '+' : '') + '$' + esc(Number(r.delta_usd || 0).toFixed(4)) + '</td>' +
+              '<td>' + esc(r.description) + '</td>' +
+              '<td class="mono muted">' + esc(r.created_at) + '</td></tr>'
+            ).join('');
+
+        const events = u.recent_usage_events || [];
+        usageEl.innerHTML = events.length === 0
+          ? '<tr><td colspan="4" class="muted">No metered usage events yet.</td></tr>'
+          : events.map(ev =>
+              '<tr><td class="mono">' + esc(ev.sandbox_id || 'org') + '</td>' +
+              '<td class="mono">' + esc(ev.duration_secs) + 's (' + esc(ev.cpus) + 'c/' + esc(ev.memory_mb) + 'M)</td>' +
+              '<td class="mono">$' + esc(Number(ev.cost_usd || 0).toFixed(5)) + '</td>' +
+              '<td class="mono muted">' + esc(ev.recorded_at) + '</td></tr>'
+            ).join('');
+      } catch (err) {
+        statsEl.innerHTML = '<div class="muted">' + esc(err.message) + '</div>';
+      }
+    }
+
+    async function addCredits(e) {
+      e.preventDefault();
+      clearBanner();
+      const amount_usd = Number(document.getElementById('cred-usd').value);
+      const description = document.getElementById('cred-desc').value.trim();
+      const payload = { amount_usd };
+      if (description) payload.description = description;
+      try {
+        const res = await api('POST', '/v1/billing/credits', payload);
+        showBanner('ok', 'Added $' + amount_usd.toFixed(2) + '. New balance: <strong>$' + Number(res.balance_usd || 0).toFixed(2) + '</strong>');
+        await loadBilling();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    // --- Webhooks & Audit Logs ---
+    async function loadWebhooks() {
+      const tbody = document.getElementById('webhooks-tbody');
+      if (!state.orgId) { tbody.innerHTML = '<tr><td colspan="4" class="muted">Org ID unavailable.</td></tr>'; return; }
+      try {
+        const data = await api('GET', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/webhooks');
+        const list = (data && data.webhooks) || [];
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" class="muted">No webhooks registered.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map(w =>
+          '<tr><td class="mono">' + esc(w.url) + '</td>' +
+          '<td class="mono">' + esc((w.events || []).join(', ')) + '</td>' +
+          '<td class="mono muted">' + esc(w.created_at) + '</td>' +
+          '<td><div class="btn-group">' +
+            '<button type="button" class="btn btn-sm btn-cyan" onclick="loadDeliveries(\'' + esc(w.id) + '\')">Deliveries</button>' +
+            '<button type="button" class="btn btn-sm btn-danger" onclick="deleteWebhook(\'' + esc(w.id) + '\')">Delete</button>' +
+          '</div></td></tr>'
+        ).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function createWebhook(e) {
+      e.preventDefault();
+      clearBanner();
+      if (!state.orgId) return;
+      const url = document.getElementById('wh-url').value.trim();
+      const events = document.getElementById('wh-events').value.split(',').map(s => s.trim()).filter(Boolean);
+      try {
+        const created = await api('POST', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/webhooks', { url, events });
+        document.getElementById('wh-url').value = '';
+        showReveal('Webhook Signing Secret (X-Smortbox-Signature)', created.signing_secret);
+        await loadWebhooks();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function deleteWebhook(id) {
+      clearBanner();
+      if (!state.orgId) return;
+      try {
+        await api('DELETE', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/webhooks/' + encodeURIComponent(id));
+        showBanner('ok', 'Deleted webhook <span class="mono">' + esc(id) + '</span>.');
+        await loadWebhooks();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function loadDeliveries(webhookId) {
+      if (!state.orgId) return;
+      const box = document.getElementById('deliveries-box');
+      const tbody = document.getElementById('deliveries-tbody');
+      document.getElementById('deliveries-title').textContent = 'Delivery Receipts for ' + webhookId;
+      box.classList.remove('hidden');
+      try {
+        const data = await api('GET', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/webhooks/' + encodeURIComponent(webhookId) + '/deliveries');
+        const list = (data && data.deliveries) || [];
+        tbody.innerHTML = list.length === 0
+          ? '<tr><td colspan="5" class="muted">No delivery attempts recorded yet.</td></tr>'
+          : list.map(d =>
+              '<tr><td class="mono">' + esc(d.event) + '</td>' +
+              '<td class="mono">' + esc(d.status_code ?? '—') + '</td>' +
+              '<td class="mono">#' + esc(d.attempts) + '</td>' +
+              '<td><span class="pill ' + (d.ok ? 'lime' : 'danger') + '">' + (d.ok ? 'ok' : esc(d.error || 'failed')) + '</span></td>' +
+              '<td class="mono muted">' + esc(d.created_at) + '</td></tr>'
+            ).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function loadAuditLogs() {
+      const tbody = document.getElementById('audit-tbody');
+      if (!state.orgId) { tbody.innerHTML = '<tr><td colspan="5" class="muted">Org ID unavailable.</td></tr>'; return; }
+      const action = (document.getElementById('audit-filter').value || '').trim();
+      const qs = action ? '?action=' + encodeURIComponent(action) : '';
+      try {
+        const data = await api('GET', '/v1/orgs/' + encodeURIComponent(state.orgId) + '/audit-logs' + qs);
+        const list = (data && data.audit_logs) || [];
+        tbody.innerHTML = list.length === 0
+          ? '<tr><td colspan="5" class="muted">No audit log entries match.</td></tr>'
+          : list.map(row =>
+              '<tr><td class="mono" style="color:var(--cyan);">' + esc(row.action) + '</td>' +
+              '<td class="mono">' + esc(row.actor) + '</td>' +
+              '<td class="mono">' + esc(row.target_id || '—') + '</td>' +
+              '<td class="mono muted">' + esc(JSON.stringify(row.metadata || {})) + '</td>' +
+              '<td class="mono muted">' + esc(row.created_at) + '</td></tr>'
+            ).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    (function boot() {
+      const saved = sessionStorage.getItem(KEY_STORAGE);
+      if (saved) {
+        document.getElementById('signin-key').value = saved;
+        enterConsole(saved);
+      }
+    })();
+  </script>
+</body>
+</html>
+"#;

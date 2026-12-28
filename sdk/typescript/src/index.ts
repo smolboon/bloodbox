@@ -1,13 +1,13 @@
 /**
- * TypeScript client for bloodbox, self-hosted sandboxes for AI agents.
+ * TypeScript client for smortbox, self-hosted sandboxes for AI agents.
  *
- *     import { Bloodbox } from "bloodbox";
+ *     import { Smortbox } from "smortbox";
  *
- *     const sandbox = await new Bloodbox().create({ name: "demo" });
+ *     const sandbox = await new Smortbox().create({ name: "demo" });
  *     console.log((await sandbox.run("python3 -c 'print(6 * 7)'")).stdout);
  *     await sandbox.delete();
  *
- * It has no dependencies. Settings come from BLOODBOX_URL and BLOODBOX_API_KEY. Don't use it in a browser,
+ * It has no dependencies. Settings come from SMORTBOX_URL and SMORTBOX_API_KEY. Don't use it in a browser,
  * because the key gives access to everything.
  */
 
@@ -18,14 +18,14 @@ import https from "node:https";
 const TIMEOUT_MS = 660_000;
 
 /** The server refused a request. `code` stays the same between versions, and the message can change. */
-export class BloodboxError extends Error {
+export class SmortboxError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
   ) {
     super(message);
-    this.name = "BloodboxError";
+    this.name = "SmortboxError";
   }
 }
 
@@ -123,15 +123,142 @@ export interface Connection {
   apiKey?: string;
 }
 
-/** A connection to a bloodbox server. */
-export class Bloodbox {
+export type BrowserOutputKind = "screenshot" | "markdown" | "html" | "text" | "data";
+export type BrowserWaitUntil =
+  | "settled"
+  | "settled-virtual"
+  | "load"
+  | "domcontentloaded"
+  | "networkidle"
+  | "networkidle0"
+  | "networkidle2";
+export type BrowserFormat = "png" | "jpeg" | "jpg" | "json" | "csv";
+export type BrowserAction = Record<string, unknown>;
+
+export interface BrowserJobOptions {
+  url?: string | undefined;
+  html?: string | undefined;
+  sandbox_id?: string | undefined;
+  session?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+  full_page?: boolean | undefined;
+  selector?: string | undefined;
+  script?: string | undefined;
+  spec?: unknown;
+  actions?: BrowserAction[] | undefined;
+  outputs?: string[] | undefined;
+  wait_until?: BrowserWaitUntil | string | undefined;
+  wait_for?: string | undefined;
+  timeout_ms?: number | undefined;
+  format?: BrowserFormat | string | undefined;
+  dark?: boolean | undefined;
+  paper?: string | undefined;
+  landscape?: boolean | undefined;
+  main_only?: boolean | undefined;
+  json?: boolean | undefined;
+  json_envelope?: boolean | undefined;
+  extra?: Record<string, unknown> | undefined;
+}
+
+export interface BrowserStartOptions {
+  modes?: string[] | undefined;
+}
+
+export interface BrowserStatus {
+  running?: boolean | undefined;
+  healthy?: boolean | undefined;
+  modes?: string[] | undefined;
+  cdp_port?: number | undefined;
+  api_port?: number | undefined;
+  version?: string | undefined;
+  [key: string]: unknown;
+}
+
+const BINARY_BROWSER_OPS = new Set(["screenshot", "pdf"]);
+const BROWSER_JOB_KEYS = new Set([
+  "url",
+  "html",
+  "sandbox_id",
+  "session",
+  "width",
+  "height",
+  "full_page",
+  "selector",
+  "script",
+  "spec",
+  "actions",
+  "outputs",
+  "wait_until",
+  "wait_for",
+  "timeout_ms",
+  "format",
+  "dark",
+  "paper",
+  "landscape",
+  "main_only",
+  "json",
+  "json_envelope",
+  "extra",
+]);
+
+function normalizeBrowserJob(
+  options: BrowserJobOptions = {},
+): { payload: Record<string, unknown>; wantJson: boolean } {
+  const { extra, json_envelope, json, ...rest } = options;
+  const payload: Record<string, unknown> = extra ? { ...extra } : {};
+  for (const [key, value] of Object.entries(rest)) {
+    if (value !== undefined) payload[key] = value;
+  }
+  const effectiveJson = json_envelope ?? json;
+  if (effectiveJson !== undefined) {
+    payload["json"] = effectiveJson;
+  }
+  const wantJson = Boolean(effectiveJson || payload["json"]);
+  return { payload, wantJson };
+}
+
+function decodeBrowserPayload(
+  op: string,
+  raw: Uint8Array,
+  contentType: string,
+  wantJson: boolean,
+): unknown {
+  if (BINARY_BROWSER_OPS.has(op) && !wantJson) {
+    return raw;
+  }
+  if (raw.byteLength === 0) return {};
+  const mediaType = (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
+  const text = new TextDecoder().decode(raw);
+  if (mediaType === "application/json" || mediaType.endsWith("+json")) {
+    return JSON.parse(text) as unknown;
+  }
+  if (mediaType.startsWith("text/")) {
+    return text;
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+function isBrowserOptionsEnvelope(obj: Record<string, unknown>): boolean {
+  if (!("spec" in obj)) return false;
+  if ("url" in obj || "html" in obj || "sandbox_id" in obj || "session" in obj) return true;
+  const keys = Object.keys(obj);
+  return keys.length > 0 && keys.every((k) => BROWSER_JOB_KEYS.has(k));
+}
+
+/** A connection to a smortbox server. */
+export class Smortbox {
   readonly #url: string;
   readonly #key: string;
 
   constructor({ url, apiKey }: Connection = {}) {
-    this.#url = (url ?? process.env["BLOODBOX_URL"] ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
-    const key = apiKey ?? process.env["BLOODBOX_API_KEY"];
-    if (!key) throw new Error("pass apiKey or set BLOODBOX_API_KEY");
+    this.#url = (url ?? process.env["SMORTBOX_URL"] ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+    const key = apiKey ?? process.env["SMORTBOX_API_KEY"];
+    if (!key) throw new Error("pass apiKey or set SMORTBOX_API_KEY");
     const { protocol, hostname } = new URL(this.#url);
     const local = protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(hostname);
     if (protocol !== "https:" && !local) {
@@ -140,33 +267,62 @@ export class Bloodbox {
     this.#key = key;
   }
 
-  /** Sends one request to the API. `path` starts after `/v1`. */
-  async request(method: string, path: string, body?: string | Uint8Array): Promise<Uint8Array> {
-    const { status, content } = await this.#send(method, path, body);
-    if (status >= 200 && status < 300) return content;
-    let problem: { code?: string; message?: string } = {};
+  /** Sends one request to the API and returns both response bytes and Content-Type. */
+  async requestWithMeta(
+    method: string,
+    path: string,
+    body?: string | Uint8Array,
+    options: { contentType?: string | undefined; accept?: string | undefined } = {},
+  ): Promise<{ content: Uint8Array; contentType: string }> {
+    const { status, content, contentType } = await this.#send(method, path, body, options);
+    if (status >= 200 && status < 300) return { content, contentType };
+    let problem: { code?: string; message?: string; error?: { code?: string; message?: string } } = {};
     try {
       problem = JSON.parse(new TextDecoder().decode(content)) ?? {};
     } catch {
       // Something in between answered, such as a proxy.
     }
-    throw new BloodboxError(status, problem.code ?? "unknown", problem.message ?? `the server answered ${status}`);
+    const code = problem.error?.code ?? problem.code ?? "unknown";
+    const message = problem.error?.message ?? problem.message ?? `the server answered ${status}`;
+    throw new SmortboxError(status, code, message);
+  }
+
+  /** Sends one request to the API. `path` starts after `/v1`. */
+  async request(method: string, path: string, body?: string | Uint8Array): Promise<Uint8Array> {
+    return (await this.requestWithMeta(method, path, body)).content;
   }
 
   /**
    * `fetch` gives up after five minutes without an answer, but commands can take ten. This also never follows
    * redirects, which could send files or commands somewhere else.
    */
-  #send(method: string, path: string, body?: string | Uint8Array): Promise<{ status: number; content: Uint8Array }> {
+  #send(
+    method: string,
+    path: string,
+    body?: string | Uint8Array,
+    reqOptions: { contentType?: string | undefined; accept?: string | undefined } = {},
+  ): Promise<{ status: number; content: Uint8Array; contentType: string }> {
     const url = new URL(`${this.#url}/v1${path}`);
     const headers: Record<string, string | number> = { Authorization: `Bearer ${this.#key}` };
-    if (body !== undefined) headers["Content-Length"] = Buffer.byteLength(body);
+    if (reqOptions.accept) headers["Accept"] = reqOptions.accept;
+    if (body !== undefined) {
+      if (reqOptions.contentType) headers["Content-Type"] = reqOptions.contentType;
+      headers["Content-Length"] = Buffer.byteLength(body);
+    }
     return new Promise((resolve, reject) => {
       const answered = (response: IncomingMessage) => {
         const parts: Buffer[] = [];
         response.on("data", (part: Buffer) => parts.push(part));
         response.on("error", reject);
-        response.on("end", () => resolve({ status: response.statusCode ?? 0, content: new Uint8Array(Buffer.concat(parts)) }));
+        response.on("end", () => {
+          const rawCt = response.headers["content-type"];
+          const contentType = Array.isArray(rawCt) ? (rawCt[0] ?? "") : (rawCt ?? "");
+          resolve({
+            status: response.statusCode ?? 0,
+            content: new Uint8Array(Buffer.concat(parts)),
+            contentType,
+          });
+        });
       };
       const options = { method, headers, timeout: TIMEOUT_MS };
       const request =
@@ -213,14 +369,39 @@ export class Bloodbox {
   async deleteSnapshot(id: string): Promise<void> {
     await this.request("DELETE", `/snapshots/${encodeURIComponent(id)}`);
   }
+
+  /** Stores an encrypted org secret and returns its opaque `sbsec_...` placeholder. */
+  setSecret(options: { name: string; host: string; value: string; header?: string }): Promise<{ name: string; host: string; header: string; placeholder: string; created_at: string }> {
+    return this.json("POST", "/secrets", options);
+  }
+
+  secrets(): Promise<{ name: string; host: string; header: string; placeholder: string; created_at: string }[]> {
+    return this.json("GET", "/secrets");
+  }
+
+  async deleteSecret(name: string): Promise<void> {
+    await this.request("DELETE", `/secrets/${encodeURIComponent(name)}`);
+  }
+
+  createWebhook(url: string, events: string[]): Promise<{ id: string; url: string; events: string[]; created_at: string; secret?: string }> {
+    return this.json("POST", "/webhooks", { url, events });
+  }
+
+  webhooks(): Promise<{ id: string; url: string; events: string[]; created_at: string }[]> {
+    return this.json("GET", "/webhooks");
+  }
+
+  async deleteWebhook(id: string): Promise<void> {
+    await this.request("DELETE", `/webhooks/${encodeURIComponent(id)}`);
+  }
 }
 
 export class Sandbox {
-  readonly #server: Bloodbox;
+  readonly #server: Smortbox;
   readonly #path: string;
 
   constructor(
-    server: Bloodbox,
+    server: Smortbox,
     /** What the server last said about it. */
     public data: SandboxData,
   ) {
@@ -243,12 +424,22 @@ export class Sandbox {
   }
 
   /** Runs a shell command and waits until it ends. A failing command isn't an error here. */
-  run(command: string, options: CommandOptions & { timeout_seconds?: number } = {}): Promise<Result> {
+  run(command: string, options: CommandOptions & { timeout_seconds?: number; auto_wake?: boolean } = {}): Promise<Result> {
     return this.#server.json("POST", `${this.#path}/exec`, { command, ...options });
+  }
+
+  /** Executes a program directly with argv (no shell). */
+  runArgv(argv: string[], options: CommandOptions & { timeout_seconds?: number; auto_wake?: boolean } = {}): Promise<Result> {
+    return this.#server.json("POST", `${this.#path}/exec`, { argv, ...options });
   }
 
   read(path: string): Promise<Uint8Array> {
     return this.#server.request("GET", `${this.#path}/files?path=${encodeURIComponent(path)}`);
+  }
+
+  /** Streams files up to 64 MiB via `/files/content`. */
+  readLarge(path: string): Promise<Uint8Array> {
+    return this.#server.request("GET", `${this.#path}/files/content?path=${encodeURIComponent(path)}`);
   }
 
   async readText(path: string): Promise<string> {
@@ -258,6 +449,11 @@ export class Sandbox {
   /** Creates missing folders, and replaces an existing file. */
   async write(path: string, content: string | Uint8Array): Promise<void> {
     await this.#server.request("PUT", `${this.#path}/files?path=${encodeURIComponent(path)}`, content);
+  }
+
+  /** Streams files up to 64 MiB via `/files/content`. */
+  async writeLarge(path: string, content: string | Uint8Array): Promise<void> {
+    await this.#server.request("PUT", `${this.#path}/files/content?path=${encodeURIComponent(path)}`, content);
   }
 
   listFiles(path: string): Promise<FileEntry[]> {
@@ -294,6 +490,10 @@ export class Sandbox {
     return this.#server.json("DELETE", `${this.#path}/processes/${program}`);
   }
 
+  ports(): Promise<{ port: number; url: string }[]> {
+    return this.#server.json("GET", `${this.#path}/ports`);
+  }
+
   /** Returns a secret link to a web server in the sandbox. Anyone with the link can open it. */
   async share(port: number): Promise<string> {
     return (await this.#server.json<{ url: string }>("POST", `${this.#path}/ports`, { port })).url;
@@ -301,6 +501,143 @@ export class Sandbox {
 
   async unshare(port: number): Promise<void> {
     await this.#server.request("DELETE", `${this.#path}/ports/${port}`);
+  }
+
+  /** Resizes CPU and/or memory of a paused sandbox (or with `restart: true`). */
+  resize(options: { cpus?: number; memory_mb?: number; restart?: boolean }): Promise<this> {
+    return this.#update("POST", "/resize", options);
+  }
+
+  /** Restores this sandbox in place from a snapshot, keeping the same ID and ports. */
+  restore(snapshot: string): Promise<this> {
+    return this.#update("POST", "/restore", { snapshot });
+  }
+
+  desktopStart(options: { width?: number; height?: number } = {}): Promise<{ ok: boolean; details: string }> {
+    return this.#server.json("POST", `${this.#path}/desktop/start`, options);
+  }
+
+  desktopStop(): Promise<{ ok: boolean; details: string }> {
+    return this.#server.json("POST", `${this.#path}/desktop/stop`);
+  }
+
+  desktopAction(action: Record<string, unknown>): Promise<{ ok: boolean; details: string }> {
+    return this.#server.json("POST", `${this.#path}/desktop/action`, action);
+  }
+
+  desktopScreenshot(): Promise<Uint8Array> {
+    return this.#server.request("GET", `${this.#path}/desktop/screenshot`);
+  }
+
+  /** Starts the isolated Blood Browser daemon inside this sandbox. */
+  browserStart(options: BrowserStartOptions = {}): Promise<BrowserStatus> {
+    const body = options.modes !== undefined ? { modes: options.modes } : {};
+    return this.#server.json("POST", `${this.#path}/browser/start`, body);
+  }
+
+  /** Stops the Blood Browser daemon inside this sandbox. */
+  browserStop(): Promise<BrowserStatus> {
+    return this.#server.json("POST", `${this.#path}/browser/stop`);
+  }
+
+  /** Returns health and active protocol modes for this sandbox's Blood Browser. */
+  browserStatus(): Promise<BrowserStatus> {
+    return this.#server.json("GET", `${this.#path}/browser/status`);
+  }
+
+  /** Runs a Blood Browser operation inside this sandbox. */
+  async browserOp<T = unknown>(op: string, options: BrowserJobOptions = {}): Promise<T> {
+    const cleanOp = op.trim().replace(/^\/+/, "");
+    if (!cleanOp) throw new Error("browser op must be a non-empty operation name");
+    const { payload, wantJson } = normalizeBrowserJob(options);
+    const { content, contentType } = await this.#server.requestWithMeta(
+      "POST",
+      `${this.#path}/browser/${encodeURIComponent(cleanOp)}`,
+      JSON.stringify(payload),
+      { contentType: "application/json", accept: "*/*" },
+    );
+    return decodeBrowserPayload(cleanOp, content, contentType, wantJson) as T;
+  }
+
+  /** Renders a page inside this sandbox and returns clean LLM-ready Markdown. */
+  browserMarkdown(
+    urlOrOptions?: string | BrowserJobOptions,
+    options: BrowserJobOptions = {},
+  ): Promise<string | Record<string, unknown>> {
+    const job = typeof urlOrOptions === "string" ? { ...options, url: urlOrOptions } : (urlOrOptions ?? options);
+    return this.browserOp("markdown", job);
+  }
+
+  /** Captures a PNG/JPEG screenshot via this sandbox's Blood Browser. */
+  browserScreenshot(
+    url: string,
+    options?: BrowserJobOptions & { json_envelope?: false | undefined; json?: false | undefined },
+  ): Promise<Uint8Array>;
+  browserScreenshot(
+    options?: BrowserJobOptions & { json_envelope?: false | undefined; json?: false | undefined },
+  ): Promise<Uint8Array>;
+  browserScreenshot(
+    urlOrOptions?: string | BrowserJobOptions,
+    options?: BrowserJobOptions,
+  ): Promise<Uint8Array | Record<string, unknown>>;
+  browserScreenshot(
+    urlOrOptions?: string | BrowserJobOptions,
+    options: BrowserJobOptions = {},
+  ): Promise<Uint8Array | Record<string, unknown>> {
+    const job = typeof urlOrOptions === "string" ? { ...options, url: urlOrOptions } : (urlOrOptions ?? options);
+    return this.browserOp("screenshot", job);
+  }
+
+  /** Extracts structured JSON fields using CSS selectors via this sandbox's Blood Browser. */
+  browserExtract(
+    specOrOptions: Record<string, unknown> | BrowserJobOptions,
+    options?: BrowserJobOptions,
+  ): Promise<Record<string, unknown>> {
+    const job: BrowserJobOptions =
+      options !== undefined
+        ? { ...options, spec: specOrOptions }
+        : isBrowserOptionsEnvelope(specOrOptions as Record<string, unknown>)
+          ? (specOrOptions as BrowserJobOptions)
+          : { spec: specOrOptions };
+    return this.browserOp("extract", job);
+  }
+
+  /** Evaluates JavaScript (and optional actions) on a page inside this sandbox's Blood Browser. */
+  browserEvaluate(
+    scriptOrOptions: string | BrowserJobOptions,
+    options: BrowserJobOptions = {},
+  ): Promise<unknown> {
+    const job = typeof scriptOrOptions === "string" ? { ...options, script: scriptOrOptions } : scriptOrOptions;
+    return this.browserOp("evaluate", job);
+  }
+
+  /** Runs a multi-output Blood Browser render inside this sandbox in one page load. */
+  browserRender(
+    outputsOrOptions: string[] | BrowserJobOptions,
+    options: BrowserJobOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const job = Array.isArray(outputsOrOptions) ? { ...options, outputs: outputsOrOptions } : outputsOrOptions;
+    return this.browserOp("render", job);
+  }
+
+  /** Prints a page to PDF via this sandbox's Blood Browser. */
+  browserPdf(
+    url: string,
+    options?: BrowserJobOptions & { json_envelope?: false | undefined; json?: false | undefined },
+  ): Promise<Uint8Array>;
+  browserPdf(
+    options?: BrowserJobOptions & { json_envelope?: false | undefined; json?: false | undefined },
+  ): Promise<Uint8Array>;
+  browserPdf(
+    urlOrOptions?: string | BrowserJobOptions,
+    options?: BrowserJobOptions,
+  ): Promise<Uint8Array | Record<string, unknown>>;
+  browserPdf(
+    urlOrOptions?: string | BrowserJobOptions,
+    options: BrowserJobOptions = {},
+  ): Promise<Uint8Array | Record<string, unknown>> {
+    const job = typeof urlOrOptions === "string" ? { ...options, url: urlOrOptions } : (urlOrOptions ?? options);
+    return this.browserOp("pdf", job);
   }
 
   /** Keeps it for at least this long from now. */

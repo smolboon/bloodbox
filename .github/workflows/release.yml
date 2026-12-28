@@ -24,17 +24,17 @@ jobs:
       - name: Build
         env:
           TARGET: ${{ matrix.arch }}-unknown-linux-musl
-          NAME: bloodbox-linux-${{ matrix.arch }}
+          NAME: smortbox-linux-${{ matrix.arch }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q musl-tools
           cd rust
           rustup target add "$TARGET"
-          cargo build --locked --release -p bloodbox
-          cargo build --locked --release -p bloodbox-agent --target "$TARGET"
+          cargo build --locked --release -p smortbox
+          cargo build --locked --release -p smortbox-agent --target "$TARGET"
           cd ..
           mkdir -p "$NAME/bin"
-          cp rust/target/release/bloodbox "rust/target/$TARGET/release/bloodbox-agent" "$NAME/bin/"
+          cp rust/target/release/smortbox "rust/target/$TARGET/release/smortbox-agent" "$NAME/bin/"
           strip "$NAME"/bin/*
           cp -r deploy images docs README.md LICENSE "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
@@ -42,8 +42,8 @@ jobs:
           ls -l "$NAME/bin" "$NAME.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bloodbox-linux-${{ matrix.arch }}
-          path: bloodbox-linux-*.tar.gz*
+          name: smortbox-linux-${{ matrix.arch }}
+          path: smortbox-linux-*.tar.gz*
   test:
     needs: build
     strategy:
@@ -55,17 +55,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: bloodbox-linux-x86_64
+          name: smortbox-linux-x86_64
       - name: Install the download and run code in a microVM
         run: |
-          sha256sum -c bloodbox-linux-x86_64.tar.gz.sha256
-          tar xzf bloodbox-linux-x86_64.tar.gz
-          cd bloodbox-linux-x86_64
+          sha256sum -c smortbox-linux-x86_64.tar.gz.sha256
+          tar xzf smortbox-linux-x86_64.tar.gz
+          cd smortbox-linux-x86_64
           sudo ./deploy/install.sh
-          export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
-          id=$(bloodbox create --name hello)
-          [ "$(bloodbox exec "$id" python3 -c 'print(6 * 7)')" = 42 ]
-          bloodbox rm "$id"
+          export SMORTBOX_API_KEY=$(sudo sed -n 's/^SMORTBOX_API_KEY=//p' /etc/smortbox/smortbox.env)
+          id=$(smortbox create --name hello)
+          [ "$(smortbox exec "$id" python3 -c 'print(6 * 7)')" = 42 ]
+          smortbox rm "$id"
   draft:
     if: github.ref_type == 'tag'
     needs: test
@@ -79,4 +79,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --generate-notes bloodbox-linux-*
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --generate-notes smortbox-linux-*

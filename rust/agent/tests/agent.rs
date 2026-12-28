@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use bloodbox_agent::Background;
-use bloodbox_agent::protocol::{
+use smortbox_agent::Background;
+use smortbox_agent::protocol::{
     Command, ErrorKind, MAX_FILE_BYTES, MAX_OUTPUT_BYTES, Process, Request, Response, Size,
     TerminalFrame, read_message, write_message,
 };
@@ -15,8 +15,7 @@ use tokio::task::JoinHandle;
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
-/// Connects to an agent in this process. With `AGENT_SOCKET`, connects to one that already runs there instead, so
-/// these tests also work for the Blood version.
+/// Connects to an agent in this process. With `AGENT_SOCKET`, connects to one that already runs there instead.
 async fn connect(background: &Background) -> (Box<dyn Stream>, JoinHandle<std::io::Result<()>>) {
     if let Ok(socket) = std::env::var("AGENT_SOCKET") {
         let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
@@ -24,7 +23,7 @@ async fn connect(background: &Background) -> (Box<dyn Stream>, JoinHandle<std::i
     }
     let (here, there) = tokio::io::duplex(64 * 1024);
     let background = background.clone();
-    let agent = tokio::spawn(async move { bloodbox_agent::serve(there, &background).await });
+    let agent = tokio::spawn(async move { smortbox_agent::serve(there, &background).await });
     (Box::new(here), agent)
 }
 
@@ -43,6 +42,7 @@ async fn ask_agent(background: &Background, request: Request, body: &[u8]) -> (R
 fn command(command: &str) -> Command {
     Command {
         command: command.into(),
+        argv: Vec::new(),
         env: BTreeMap::new(),
         cwd: None,
         timeout_seconds: 10,
@@ -436,7 +436,7 @@ async fn only_the_newest_output_is_kept() {
     assert!(all.ends_with("end\n"));
     let (_, oldest, output) = agent.read(id, 0, 0).await;
     assert!(oldest >= 5_000_004 - 2 * MAX_OUTPUT_BYTES as u64);
-    assert!(!output.is_empty());
+    assert_ne!(output, "");
 }
 
 #[tokio::test]
@@ -611,4 +611,81 @@ async fn a_terminal_runs_a_shell() {
     assert_eq!(code, Some(5), "{shown}");
     assert!(shown.contains("40 100"), "{shown}");
     agent.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn argv_runs_without_a_shell() {
+    let answer = run(Command {
+        command: String::new(),
+        argv: vec!["printf".into(), "%s|".into(), "a b".into(), "$X".into()],
+        env: BTreeMap::from([("X".into(), "expanded".into())]),
+        cwd: None,
+        timeout_seconds: 10,
+    })
+    .await;
+    assert_eq!(answer.0, Some(0));
+    assert_eq!(answer.3, "a b|$X|");
+}
+
+#[tokio::test]
+async fn files_can_be_streamed_in_chunks() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("nested/big.bin");
+    let path_str = path.to_str().unwrap().to_owned();
+    let (resp, _) = ask(
+        Request::WriteFileChunk {
+            path: path_str.clone(),
+            offset: 0,
+            truncate: true,
+        },
+        b"hello ",
+    )
+    .await;
+    assert_eq!(resp, Response::Written);
+    let (resp, _) = ask(
+        Request::WriteFileChunk {
+            path: path_str.clone(),
+            offset: 6,
+            truncate: false,
+        },
+        b"smortbox",
+    )
+    .await;
+    assert_eq!(resp, Response::Written);
+
+    let (resp, first) = ask(
+        Request::ReadFileChunk {
+            path: path_str.clone(),
+            offset: 0,
+            max_bytes: 6,
+        },
+        b"",
+    )
+    .await;
+    assert_eq!(
+        resp,
+        Response::FileChunk {
+            eof: false,
+            total_bytes: 14,
+        }
+    );
+    assert_eq!(first, b"hello ");
+
+    let (resp, second) = ask(
+        Request::ReadFileChunk {
+            path: path_str,
+            offset: 6,
+            max_bytes: 64,
+        },
+        b"",
+    )
+    .await;
+    assert_eq!(
+        resp,
+        Response::FileChunk {
+            eof: true,
+            total_bytes: 14,
+        }
+    );
+    assert_eq!(second, b"smortbox");
 }

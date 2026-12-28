@@ -1,5 +1,4 @@
 name: Benchmark
-# Both versions on the same machine, one after the other. Start it by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -13,61 +12,40 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        first: [rust, blood]
-        run: [1, 2]
-    env:
-      BLOOD_VERSION: 0.0.25
-      BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build both
+      - name: Build
         run: |
           cd rust
           rustup target add x86_64-unknown-linux-musl
-          cargo build --locked --release -p bloodbox
-          cargo build --locked --release -p bloodbox-agent --target x86_64-unknown-linux-musl
+          cargo build --locked --release -p smortbox
+          cargo build --locked --release -p smortbox-agent --target x86_64-unknown-linux-musl
           mkdir ../out
-          cp target/release/bloodbox ../out/rust
-          cp target/x86_64-unknown-linux-musl/release/bloodbox-agent ../out/rust-agent
-          file="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
-          echo "$BLOOD_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/blood"
-          tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
-          cd ../blood
-          PATH="$(dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)"):$PATH"
-          blood pkg fetch
-          blood build bloodbox.main -o ../out/blood
-          blood build agent.main -o ../out/blood-agent
+          cp target/release/smortbox ../out/smortbox
+          cp target/x86_64-unknown-linux-musl/release/smortbox-agent ../out/smortbox-agent
       - name: Use XFS
         if: inputs.filesystem == 'xfs'
         run: |
           sudo apt-get install -y -q xfsprogs
-          sudo truncate -s 40G /mnt/bloodbox.xfs
-          sudo mkfs.xfs -q -m reflink=1 /mnt/bloodbox.xfs
-          sudo mkdir -p /var/lib/bloodbox
-          sudo mount -o loop /mnt/bloodbox.xfs /var/lib/bloodbox
+          sudo truncate -s 40G /mnt/smortbox.xfs
+          sudo mkfs.xfs -q -m reflink=1 /mnt/smortbox.xfs
+          sudo mkdir -p /var/lib/smortbox
+          sudo mount -o loop /mnt/smortbox.xfs /var/lib/smortbox
       - name: Measure
         run: |
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) CPUs, $(free -g | awk '/Mem/{print $2}') GB, Linux $(uname -r)"
           ls -l out
-          df -hT /var/lib | tail -1; df -hT /var/lib/bloodbox 2>/dev/null | tail -1
-          for version in ${{ matrix.first == 'rust' && 'rust blood' || 'blood rust' }}; do
-            sudo BLOODBOX_SERVER="out/$version" BLOODBOX_AGENT_BINARY="out/$version-agent" deploy/install.sh >/dev/null 2>&1
-            export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
-            echo "=== $version"
-            sudo --preserve-env=BLOODBOX_API_KEY scripts/bench.py 30
-          done
+          df -hT /var/lib | tail -1; df -hT /var/lib/smortbox 2>/dev/null | tail -1
+          sudo SMORTBOX_SERVER="out/smortbox" SMORTBOX_AGENT_BINARY="out/smortbox-agent" deploy/install.sh >/dev/null 2>&1
+          export SMORTBOX_API_KEY=$(sudo sed -n 's/^SMORTBOX_API_KEY=//p' /etc/smortbox/smortbox.env)
+          sudo --preserve-env=SMORTBOX_API_KEY scripts/bench.py 30
       - name: Logs
         if: failure()
         run: |
-          sudo journalctl -u bloodbox --no-pager | tail -30
+          sudo journalctl -u smortbox --no-pager | tail -30
           sudo dmesg | tail -15
           free -m
-          df -h /var/lib/bloodbox
-          sudo ls -la /var/lib/bloodbox/vms /var/lib/bloodbox/saved
+          df -h /var/lib/smortbox
+          sudo ls -la /var/lib/smortbox/vms /var/lib/smortbox/saved

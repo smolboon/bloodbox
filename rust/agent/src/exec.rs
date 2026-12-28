@@ -70,12 +70,19 @@ pub async fn run(command: Command) -> io::Result<Reply> {
     })
 }
 
-/// A command in its own process group. Its output still has to go somewhere.
+/// A command in its own process group. Runs `argv` directly without a shell when provided,
+/// otherwise executes `command` with `/bin/sh -c`.
 pub(crate) fn shell(command: &Command) -> tokio::process::Command {
-    let mut process = tokio::process::Command::new("/bin/sh");
+    let mut process = if let Some((program, args)) = command.argv.split_first() {
+        let mut proc = tokio::process::Command::new(program);
+        proc.args(args);
+        proc
+    } else {
+        let mut proc = tokio::process::Command::new("/bin/sh");
+        proc.arg("-c").arg(&command.command);
+        proc
+    };
     process
-        .arg("-c")
-        .arg(&command.command)
         .envs(&command.env)
         .stdin(Stdio::null())
         .process_group(0);

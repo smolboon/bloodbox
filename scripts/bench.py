@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Measures a running bloodbox server with real sandboxes, and prints a table in Markdown.
+"""Measures a running smortbox server with real sandboxes, and prints a table in Markdown.
 
-    sudo --preserve-env=BLOODBOX_API_KEY scripts/bench.py [ROUNDS]
+    sudo --preserve-env=SMORTBOX_API_KEY scripts/bench.py [ROUNDS]
 
 The server must have no sandboxes and room for three. Deletes the sandboxes it creates. Every request opens a new
 connection, so the times include that. Memory is only measured as root and on the server itself, and nothing else there
@@ -19,8 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-URL = os.environ.get("BLOODBOX_URL", "http://127.0.0.1:8080")
-KEY = os.environ["BLOODBOX_API_KEY"]
+URL = os.environ.get("SMORTBOX_URL", "http://127.0.0.1:8080")
+KEY = os.environ["SMORTBOX_API_KEY"]
 ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 20
 times: dict[str, list[float]] = {}
 LOCAL = urllib.parse.urlsplit(URL).hostname in ("127.0.0.1", "localhost", "::1")
@@ -88,7 +88,7 @@ def measure():
         for _ in range(3):
             call("POST", "/sandboxes", {})
         time.sleep(5)
-        print(f"Memory of the server: {sum(memory_mb('bloodbox')):.0f} MB")
+        print(f"Memory of the server: {sum(memory_mb('smortbox')):.0f} MB")
         print(f"Memory of an idle sandbox: {statistics.mean(memory_mb('firecracker')):.0f} MB")
 
 

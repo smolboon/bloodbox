@@ -59,6 +59,9 @@ pub struct Secret {
     pub header: String,
     #[serde(skip_serializing, default)]
     pub value: String,
+    /// Optional opaque placeholder (`sbsec_...`) substituted transparently when sent by a sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 impl fmt::Debug for Secret {
@@ -280,7 +283,7 @@ struct Refusal(StatusCode, String);
 
 impl Refusal {
     fn into_response(self) -> Response<Body> {
-        let mut response = Response::new(Body::from(format!("bloodbox: {}\n", self.1)));
+        let mut response = Response::new(Body::from(format!("smortbox: {}\n", self.1)));
         *response.status_mut() = self.0;
         response
     }
@@ -356,6 +359,7 @@ async fn answer(
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
         let authority = uri.authority().ok_or_else(bad_request)?.as_str();
         prepare(&mut request, path, authority)?;
+        substitute_placeholders(request.headers_mut(), &rules.secrets, &host)?;
         let outside = Limited::new(connect(&host, port).await?, budget);
         return forward(outside, &host, request).await;
     }
@@ -381,7 +385,11 @@ async fn answer(
         format!("/{rest}")
     };
     prepare(&mut request, &rest, &host)?;
+    substitute_placeholders(request.headers_mut(), &rules.secrets, &host)?;
     for secret in secrets {
+        if secret.placeholder.is_some() {
+            continue;
+        }
         let name: HeaderName = secret.header.parse().map_err(|_| bad_request())?;
         let mut value = HeaderValue::from_str(&secret.value).map_err(|_| bad_request())?;
         value.set_sensitive(true);
@@ -413,6 +421,41 @@ fn correct_location(headers: &mut HeaderMap, host: &str) {
     if let Ok(corrected) = HeaderValue::from_str(&format!("/{host}{path}")) {
         headers.insert(header::LOCATION, corrected);
     }
+}
+
+/// Swaps any opaque `sbsec_...` placeholders in request headers for their real secret values
+/// when the destination matches the secret's allowed host.
+fn substitute_placeholders(
+    headers: &mut HeaderMap,
+    secrets: &[Secret],
+    host: &str,
+) -> Result<(), Refusal> {
+    let mut replacements = Vec::new();
+    for secret in secrets {
+        if secret.host != host {
+            continue;
+        }
+        let Some(placeholder) = secret.placeholder.as_deref() else {
+            continue;
+        };
+        if placeholder.is_empty() {
+            continue;
+        }
+        for (name, val) in headers.iter() {
+            if let Ok(text) = val.to_str()
+                && text.contains(placeholder)
+            {
+                let swapped = text.replace(placeholder, &secret.value);
+                let mut hv = HeaderValue::from_str(&swapped).map_err(|_| bad_request())?;
+                hv.set_sensitive(true);
+                replacements.push((name.clone(), hv));
+            }
+        }
+    }
+    for (name, hv) in replacements {
+        headers.insert(name, hv);
+    }
+    Ok(())
 }
 
 /// Turns a request to the proxy into one for the host itself.
@@ -607,6 +650,7 @@ mod tests {
                 host: "a.com".into(),
                 header: header.into(),
                 value: value.into(),
+                placeholder: None,
             }],
         };
         assert!(secret("Authorization", "Bearer x").validate().is_ok());
@@ -631,10 +675,47 @@ mod tests {
             host: "a.com".into(),
             header: "X-Key".into(),
             value: "hunter2".into(),
+            placeholder: None,
         };
         assert!(!format!("{secret:?}").contains("hunter2"));
         assert!(!serde_json::to_string(&secret)?.contains("hunter2"));
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn placeholder_is_swapped_only_for_allowed_host() {
+        let secrets = vec![Secret {
+            host: "api.example.com".into(),
+            header: "Authorization".into(),
+            value: "sk-real-999".into(),
+            placeholder: Some("sbsec_deadbeef".into()),
+        }];
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sbsec_deadbeef"),
+        );
+        // Different host: placeholder MUST NOT be swapped.
+        substitute_placeholders(&mut headers, &secrets, "evil.example.com").unwrap();
+        assert_eq!(
+            headers
+                .get(header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer sbsec_deadbeef"
+        );
+        // Allowed host: placeholder swapped transparently.
+        substitute_placeholders(&mut headers, &secrets, "api.example.com").unwrap();
+        assert_eq!(
+            headers
+                .get(header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer sk-real-999"
+        );
     }
 
     #[test]
@@ -698,6 +779,7 @@ mod tests {
                 host: "a.localhost".into(),
                 header: "X-Key".into(),
                 value: "hunter2".into(),
+                placeholder: None,
             }],
         };
         for (line, status, reason) in [

@@ -1,0 +1,47 @@
+[Unit]
+# The sandboxes can be on a disk of their own.
+RequiresMountsFor=/var/lib/smortbox
+Description=smortbox server
+Requires=smortbox-network.service
+After=smortbox-network.service
+
+[Service]
+User=smortbox
+Group=smortbox
+SupplementaryGroups=kvm
+EnvironmentFile=/etc/smortbox/smortbox.env
+WorkingDirectory=/var/lib/smortbox
+ExecStart=/usr/local/bin/smortbox
+Restart=on-failure
+RestartSec=2
+# Running creates and deletes finish before the server stops.
+TimeoutStopSec=90
+KillMode=mixed
+
+# Every connection needs a few.
+LimitNOFILE=65536
+
+# If memory runs out, Linux stops a sandbox first (see OOM_SCORE in firecracker.rs).
+OOMScoreAdjust=-500
+OOMPolicy=continue
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/smortbox
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

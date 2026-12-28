@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Runs the commands from README.md, docs/ and sdk/README.md exactly as they are written there, so the guides can't
-# become wrong unnoticed. Installs bloodbox and removes it again.
+# become wrong unnoticed. Installs smortbox and removes it again.
 #
-#   scripts/test-docs.sh rust|blood
+#   scripts/test-docs.sh [rust]
 #
 # ONLY RUN THIS ON A MACHINE THAT YOU CAN THROW AWAY. Needs Ubuntu 24.04 with KVM, sudo, Python and Node.js.
 # Works in a new temporary folder.
 set -euo pipefail
 
-version=${1:?usage: test-docs.sh rust|blood}
+version=${1:-rust}
 docs=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 url=http://127.0.0.1:8080
@@ -53,7 +53,7 @@ stop() { kill -- "-$server"; wait "$server" 2>/dev/null || true; }
 if [ "$version" = rust ]; then
   install='## Install' readme='## Try it' docker='## Without KVM' agent=
 else
-  install='### Install the Blood version' readme='## Two languages' docker='## Without KVM' agent='agent=bloodbox-agent'
+  install='### Install the Blood version' readme='## Two languages' docker='## Without KVM' agent='agent=smortbox-agent'
 fi
 
 mkdir "$work/readme" "$work/server" "$work/app"
@@ -67,10 +67,10 @@ stop
 # One of the two versions also tries this step.
 if [ "$version" = blood ]; then
   follow "Deploy guide: Make copying faster" "$HOME" "$(block docs/DEPLOY.md '### Make copying faster')"
-  check "bloodbox has its own XFS disk" xfs "$(findmnt -no FSTYPE /var/lib/bloodbox)"
+  check "smortbox has its own XFS disk" xfs "$(findmnt -no FSTYPE /var/lib/smortbox)"
 fi
 follow "Deploy guide: $install" "$work/server" "$(block docs/DEPLOY.md "$install")"
-repo=$work/server/bloodbox
+repo=$work/server/smortbox
 printed=$(follow 'Deploy guide: Try it' "$HOME" "$(block docs/DEPLOY.md '### Try it')")
 check "the deploy guide's example works" 42 "$printed"
 
@@ -80,11 +80,11 @@ block docs/EXTENDING.md '## Add an image' dockerfile >"$repo/images/data/Dockerf
 commands=$(block docs/EXTENDING.md '## Add an image' | sed '1,/^# Firecracker/d')
 if [ -n "$agent" ]; then commands=$(sed "s|^agent=.*|$agent|" <<<"$commands"); fi
 follow "for Firecracker" "$repo" "$commands"
-BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
-export BLOODBOX_API_KEY
-id=$(bloodbox create --image data)
-check "the new image works" 3 "$(bloodbox exec "$id" python -c 'import pandas; print(len(pandas.Series([1, 2, 3])))')"
-bloodbox rm "$id"
+SMORTBOX_API_KEY=$(sudo sed -n 's/^SMORTBOX_API_KEY=//p' /etc/smortbox/smortbox.env)
+export SMORTBOX_API_KEY
+id=$(smortbox create --image data)
+check "the new image works" 3 "$(smortbox exec "$id" python -c 'import pandas; print(len(pandas.Series([1, 2, 3])))')"
+smortbox rm "$id"
 
 example=$(block sdk/README.md '## Python' python)
 follow "SDK: Python" "$repo" "$(block sdk/README.md '## Python')"
@@ -92,22 +92,22 @@ follow "SDK: Python" "$repo" "$(block sdk/README.md '## Python')"
 printed=$("$repo/venv/bin/python" -c "$example")
 check "the Python example works" 42 "$(head -1 <<<"$printed")"
 check "the MCP server starts" '{"jsonrpc": "2.0", "id": 1, "result": {}}' \
-  "$("$repo/venv/bin/bloodbox-mcp" <<<'{"jsonrpc":"2.0","id":1,"method":"ping"}')"
+  "$("$repo/venv/bin/smortbox-mcp" <<<'{"jsonrpc":"2.0","id":1,"method":"ping"}')"
 follow "SDK: TypeScript" "$repo" "$(block sdk/README.md '## TypeScript')"
 block sdk/README.md '## TypeScript' ts >"$work/app/example.mjs"
 (cd "$work/app" && npm init -y >/dev/null && npm install --silent "$repo/sdk/typescript")
 printed=$(cd "$work/app" && node example.mjs)
 check "the TypeScript example works" 42 "$(head -1 <<<"$printed")"
-for id in $(bloodbox ls | tail -n +2 | cut -d' ' -f1); do bloodbox rm "$id"; done
+for id in $(smortbox ls | tail -n +2 | cut -d' ' -f1); do smortbox rm "$id"; done
 
 if [ "$version" = blood ]; then
-  sudo systemctl restart bloodbox
+  sudo systemctl restart smortbox
   sleep 2
-  check "it starts again with its own disk" active "$(systemctl is-active bloodbox)"
-  sudo systemctl stop bloodbox && sudo umount /var/lib/bloodbox
+  check "it starts again with its own disk" active "$(systemctl is-active smortbox)"
+  sudo systemctl stop smortbox && sudo umount /var/lib/smortbox
 fi
-follow "Deploy guide: remove bloodbox" "$HOME" "$(block docs/DEPLOY.md '## Look after it')"
-for path in /etc/bloodbox /var/lib/bloodbox /usr/local/bin/bloodbox; do
+follow "Deploy guide: remove smortbox" "$HOME" "$(block docs/DEPLOY.md '## Look after it')"
+for path in /etc/smortbox /var/lib/smortbox /usr/local/bin/smortbox; do
   check "$path is gone" gone "$([ -e "$path" ] && echo there || echo gone)"
 done
 
@@ -115,14 +115,14 @@ done
 echo "== Deploy guide: $docker"
 if [ "$version" = blood ]; then
   commands=$(awk '/^For the Blood version, build it/ { on = 1 } on && /^```sh$/ { inside = 1; next } inside && /^```$/ { exit } inside' "$docs/docs/DEPLOY.md")
-  binary=$repo/bloodbox-server
+  binary=$repo/smortbox-server
 else
   commands=$(block docs/DEPLOY.md "$docker")
-  binary=$repo/rust/target/release/bloodbox
+  binary=$repo/rust/target/release/smortbox
 fi
 # The guide doesn't print this key, so this does.
-start "with Docker" "$repo" "$(sed 's/^export BLOODBOX_AGENT=/echo "$BLOODBOX_API_KEY"; &/' <<<"$commands")"
-BLOODBOX_API_KEY=$(grep -xE '[0-9a-f]{64}' "$work/server.log" | head -1)
+start "with Docker" "$repo" "$(sed 's/^export SMORTBOX_AGENT=/echo "$SMORTBOX_API_KEY"; &/' <<<"$commands")"
+SMORTBOX_API_KEY=$(grep -xE '[0-9a-f]{64}' "$work/server.log" | head -1)
 id=$("$binary" create --name docker)
 check "a Docker sandbox works" 42 "$("$binary" exec "$id" python3 -c 'print(6 * 7)')"
 "$binary" rm "$id"

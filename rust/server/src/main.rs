@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox::cli::{self, Command};
-use bloodbox::config::Config;
-use bloodbox::docker::Docker;
-use bloodbox::fake::FakeOrchestrator;
-use bloodbox::firecracker::Firecracker;
-use bloodbox::orchestrator::Orchestrator;
-use bloodbox::sandboxes::Sandboxes;
-use bloodbox::store::Store;
-use bloodbox::{api, preview, web};
 use clap::Parser;
+use smortbox::cli::{self, Command};
+use smortbox::config::Config;
+use smortbox::docker::Docker;
+use smortbox::fake::FakeOrchestrator;
+use smortbox::firecracker::Firecracker;
+use smortbox::orchestrator::Orchestrator;
+use smortbox::sandboxes::Sandboxes;
+use smortbox::store::Store;
+use smortbox::{api, preview, web};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval, sleep};
@@ -28,7 +28,7 @@ const LAST_ANSWERS: Duration = Duration::from_secs(10);
 
 /// Self-hosted sandboxes for AI agents
 ///
-/// Client commands use `BLOODBOX_API_KEY`, and `BLOODBOX_URL` if the server isn't on this machine.
+/// Client commands use `SMORTBOX_API_KEY`, and `SMORTBOX_URL` if the server isn't on this machine.
 #[derive(Parser)]
 #[command(version)]
 struct Arguments {
@@ -48,7 +48,7 @@ async fn run_server() -> ExitCode {
     match start().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("bloodbox: {error}");
+            eprintln!("smortbox: {error}");
             ExitCode::FAILURE
         }
     }
@@ -78,7 +78,7 @@ async fn start() -> Result<(), Box<dyn Error>> {
         }
         "docker" => {
             eprintln!(
-                "bloodbox: Docker sandboxes can reach this machine's network, including cloud metadata. \
+                "smortbox: Docker sandboxes can reach this machine's network, including cloud metadata. \
                  Don't run code you don't trust."
             );
             let backend = Docker::new(config.agent_path.clone(), &config.db_path)
@@ -88,7 +88,7 @@ async fn start() -> Result<(), Box<dyn Error>> {
         }
         "fake" => serve(listener, config, FakeOrchestrator::default()).await,
         other => {
-            Err(format!("BLOODBOX_BACKEND: {other:?} isn't firecracker, docker or fake").into())
+            Err(format!("SMORTBOX_BACKEND: {other:?} isn't firecracker, docker or fake").into())
         }
     }
 }
@@ -104,7 +104,7 @@ fn lock(path: &Path) -> Result<File, String> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(format!(
-            "{} is in use by another bloodbox server",
+            "{} is in use by another smortbox server",
             path.display()
         )),
         Err(TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
@@ -128,8 +128,14 @@ async fn serve(
     config: Config,
     backend: impl Orchestrator,
 ) -> Result<(), Box<dyn Error>> {
+    let vault_secret = std::env::var("SMORTBOX_SECRET_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("SMORTBOX_API_KEY").ok())
+        .unwrap_or_default();
     let store = Store::open(&config.db_path)
-        .map_err(|error| format!("could not open {}: {error}", config.db_path.display()))?;
+        .map_err(|error| format!("could not open {}: {error}", config.db_path.display()))?
+        .with_vault_key(smortbox::crypto::VaultKey::from_passphrase(&vault_secret));
     let sandboxes = Sandboxes::new(store, backend, config.limits);
     sandboxes.clean_up().await?;
 
@@ -142,7 +148,7 @@ async fn serve(
             loop {
                 ticks.tick().await;
                 if let Err(error) = sandboxes.clean_up().await {
-                    eprintln!("bloodbox: clean-up: {error}");
+                    eprintln!("smortbox: clean-up: {error}");
                 }
             }
         }
@@ -154,17 +160,21 @@ async fn serve(
             loop {
                 sleep(CLEAN_UP_EVERY).await;
                 if let Err(error) = sandboxes.pause_expired().await {
-                    eprintln!("bloodbox: clean-up: {error}");
+                    eprintln!("smortbox: clean-up: {error}");
                 }
             }
         }
     });
+    let fleet_worker = config
+        .fleet
+        .clone()
+        .map(|fleet| smortbox::fleet::spawn(fleet, sandboxes.clone()));
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let backend = &config.backend;
     eprintln!(
-        "bloodbox: http://127.0.0.1:{} ({backend} backend)",
+        "smortbox: http://127.0.0.1:{} ({backend} backend)",
         config.port
     );
     let previews = config.preview_url;
@@ -194,6 +204,9 @@ async fn serve(
     }
     cleaner.abort();
     pauser.abort();
+    if let Some(worker) = fleet_worker {
+        worker.abort();
+    }
     sandboxes.finish_work().await;
     Ok(())
 }

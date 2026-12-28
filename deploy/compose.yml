@@ -1,0 +1,160 @@
+# Local & development Docker Compose stack for Smortbox:
+#   - smortbox-cloud  (:8090) — Multi-tenant control plane, fleet scheduler, billing & hosted MCP
+#   - smortbox-node   (:8080) — Sandbox node engine (defaults to `fake` backend for zero-KVM dev)
+#   - smortbox-runner (:8095) — Multi-harness coding agent runtime, Live Teleport & Ed25519 signer
+#   - blood-browser   (internal :9222) — Optional hardened 26 MB Blood Browser serverless pool (never published publicly)
+#
+# Usage:
+#   docker compose -f deploy/compose.yml up -d
+#   curl -s http://127.0.0.1:8090/healthz
+#   curl -s http://127.0.0.1:8080/healthz
+#   curl -s http://127.0.0.1:8095/healthz
+#
+# Override images or secrets via environment variables or a `.env` file next to compose.yml.
+
+name: smortbox-dev
+
+x-smortbox-env: &smortbox-env
+  SMORTBOX_API_KEY: ${SMORTBOX_API_KEY:-dev-smortbox-api-key-0123456789abcdef0123456789abcdef}
+  SMORTBOX_CLOUD_NODE_TOKEN: ${SMORTBOX_CLOUD_NODE_TOKEN:-dev-node-token-0123456789abcdef0123456789}
+  SMORTBOX_URL: http://smortbox-node:8080
+  SMORTBOX_CLOUD_URL: http://smortbox-cloud:8090
+  SMORTBOX_RUNNER_URL: http://smortbox-runner:8095
+
+services:
+  blood-browser:
+    image: ${SMORTBOX_BLOOD_BROWSER_IMAGE:-ghcr.io/context-dot-dev/blood-browser:latest}
+    command: ["api"]
+    init: true
+    restart: unless-stopped
+    # Hardened container: unprivileged nobody user, read-only rootfs, zero Linux capabilities,
+    # and strictly attached to the internal Docker network (never publish port 9222 publicly).
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    mem_limit: 2g
+    environment:
+      BLOOD_BROWSER_TOKEN: ${SMORTBOX_BLOOD_BROWSER_TOKEN:-dev-blood-browser-token-0123456789abcdef0123456789}
+    networks:
+      - smortbox-net
+
+  smortbox-cloud:
+    image: ${SMORTBOX_CLOUD_IMAGE:-ghcr.io/smolboon/smortbox-cloud:latest}
+    restart: unless-stopped
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8090"
+      - --db
+      - /var/lib/smortbox-cloud/cloud.db
+    environment:
+      <<: *smortbox-env
+      SMORTBOX_CLOUD_MASTER_KEY: ${SMORTBOX_CLOUD_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      SMORTBOX_BLOOD_BROWSER_URL: ${SMORTBOX_BLOOD_BROWSER_URL:-http://blood-browser:9222}
+      SMORTBOX_BLOOD_BROWSER_TOKEN: ${SMORTBOX_BLOOD_BROWSER_TOKEN:-dev-blood-browser-token-0123456789abcdef0123456789}
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - cloud-data:/var/lib/smortbox-cloud
+    networks:
+      - smortbox-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  smortbox-node:
+    image: ${SMORTBOX_NODE_IMAGE:-ghcr.io/smolboon/smortbox-node:latest}
+    restart: unless-stopped
+    # Note: smortbox-node binds 127.0.0.1:8080 by design for security. In local Linux KVM
+    # deployments set `network_mode: host` and SMORTBOX_BACKEND=firecracker; in portable dev
+    # stacks run with the `fake` backend and loopback port publishing.
+    environment:
+      <<: *smortbox-env
+      SMORTBOX_PORT: "8080"
+      SMORTBOX_BACKEND: ${SMORTBOX_BACKEND:-fake}
+      SMORTBOX_DB: /var/lib/smortbox/smortbox.db
+      SMORTBOX_DATA: /var/lib/smortbox
+      SMORTBOX_MIN_FREE_MEMORY_MB: ${SMORTBOX_MIN_FREE_MEMORY_MB:-0}
+      SMORTBOX_MAX_SANDBOXES: ${SMORTBOX_MAX_SANDBOXES:-10}
+      SMORTBOX_NODE_TOKEN: ${SMORTBOX_CLOUD_NODE_TOKEN:-dev-node-token-0123456789abcdef0123456789}
+      SMORTBOX_NODE_ID: ${SMORTBOX_NODE_ID:-node-local-1}
+      SMORTBOX_REGION: ${SMORTBOX_REGION:-us-east-1}
+      SMORTBOX_ADVERTISE_URL: ${SMORTBOX_ADVERTISE_URL:-http://127.0.0.1:8080}
+      SMORTBOX_DISK_GB: ${SMORTBOX_DISK_GB:-200}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - node-data:/var/lib/smortbox
+    depends_on:
+      smortbox-cloud:
+        condition: service_healthy
+    networks:
+      - smortbox-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  smortbox-runner:
+    image: ${SMORTBOX_RUNNER_IMAGE:-ghcr.io/smolboon/smortbox-runner:latest}
+    restart: unless-stopped
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8095"
+      - --db
+      - /var/lib/smortbox-runner/runner.sqlite
+      - --workspace
+      - /var/lib/smortbox-runner/workspaces
+      - --worktrees-dir
+      - /var/lib/smortbox-runner/worktrees
+      - --signing-key
+      - /var/lib/smortbox-runner/signing_ed25519.pkcs8
+      - --sandbox-auth-dir
+      - /run/smortbox-runner/sandbox-auth
+      - --simulate-harnesses
+    environment:
+      <<: *smortbox-env
+    ports:
+      - "127.0.0.1:8095:8095"
+    volumes:
+      - runner-data:/var/lib/smortbox-runner
+    tmpfs:
+      # Transient BYOS credentials stay strictly in RAM and are wiped on prepare-sleep.
+      - /run/smortbox-runner:mode=0700,size=32m
+    depends_on:
+      smortbox-cloud:
+        condition: service_healthy
+      smortbox-node:
+        condition: service_healthy
+    networks:
+      - smortbox-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8095/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+networks:
+  smortbox-net:
+    driver: bridge
+
+volumes:
+  cloud-data:
+  node-data:
+  runner-data:

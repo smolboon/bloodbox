@@ -1,4 +1,4 @@
-//! Settings, all from `BLOODBOX_*` environment variables.
+//! Settings, all from `SMORTBOX_*` environment variables.
 
 use std::env;
 use std::fmt::Display;
@@ -11,6 +11,27 @@ use std::thread::available_parallelism;
 use crate::api::ApiKey;
 use crate::public_url::PublicUrl;
 use crate::sandboxes::Limits;
+
+/// Optional Firecracker `jailer` settings for per-microVM UID/GID/chroot isolation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JailerConfig {
+    pub binary: PathBuf,
+    pub uid_base: u32,
+    pub gid_base: u32,
+    pub chroot_base_dir: PathBuf,
+}
+
+/// Optional control-plane registration and heartbeat settings (`SMORTBOX_CLOUD_URL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetConfig {
+    pub cloud_url: String,
+    pub node_token: String,
+    pub node_id: String,
+    pub region: String,
+    pub advertise_url: String,
+    pub disk_gb: u32,
+    pub node_api_key: String,
+}
 
 pub struct Config {
     pub key: ApiKey,
@@ -26,27 +47,31 @@ pub struct Config {
     pub public_url: Option<PublicUrl>,
     /// Shared ports get addresses below this one.
     pub preview_url: PublicUrl,
+    /// Optional per-VM Firecracker jailer isolation settings.
+    pub jailer: Option<JailerConfig>,
+    /// Optional fleet control plane registration settings.
+    pub fleet: Option<FleetConfig>,
 }
 
 impl Config {
     /// # Errors
     /// Fails with a readable message if a setting is missing or invalid.
     pub fn from_env() -> Result<Self, String> {
-        let key = env::var("BLOODBOX_API_KEY")
+        let key = env::var("SMORTBOX_API_KEY")
             .ok()
             .and_then(|key| ApiKey::new(&key))
-            .ok_or("set BLOODBOX_API_KEY to at least 32 visible ASCII characters, with no spaces or line breaks")?;
+            .ok_or("set SMORTBOX_API_KEY to at least 32 visible ASCII characters, with no spaces or line breaks")?;
         let host_cpus =
             available_parallelism().map_or(1, |count| u32::try_from(count.get()).unwrap_or(1));
-        let port = setting("BLOODBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get();
-        let public_url = url("BLOODBOX_PUBLIC_URL")?;
-        let preview_url = match url("BLOODBOX_PREVIEW_URL")? {
+        let port = setting("SMORTBOX_PORT", NonZeroU16::MIN.saturating_add(8079))?.get();
+        let public_url = url("SMORTBOX_PUBLIC_URL")?;
+        let preview_url = match url("SMORTBOX_PREVIEW_URL")? {
             Some(url) => url,
             // Browsers send all names below `localhost` to this machine.
             None => format!("http://preview.localhost:{port}").parse()?,
         };
         if !preview_url.is_private() {
-            return Err("BLOODBOX_PREVIEW_URL: must start with https://, or the secret links could be read \
+            return Err("SMORTBOX_PREVIEW_URL: must start with https://, or the secret links could be read \
                         on the way"
                 .into());
         }
@@ -55,32 +80,67 @@ impl Config {
             .is_some_and(|panel| panel.is_below(&preview_url))
         {
             return Err(
-                "BLOODBOX_PREVIEW_URL: must not contain BLOODBOX_PUBLIC_URL, because sandboxes \
+                "SMORTBOX_PREVIEW_URL: must not contain SMORTBOX_PUBLIC_URL, because sandboxes \
                         could then pretend to be the control panel"
                     .into(),
             );
         }
-        let cpus = setting("BLOODBOX_CPUS", host_cpus)?;
-        let memory_mb = setting("BLOODBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;
+        let cpus = setting("SMORTBOX_CPUS", host_cpus)?;
+        let memory_mb = setting("SMORTBOX_MEMORY_MB", memory_mb("MemTotal").unwrap_or(8192))?;
+        let jailer = match env::var("SMORTBOX_JAILER") {
+            Ok(bin) if !bin.trim().is_empty() => Some(JailerConfig {
+                binary: PathBuf::from(bin),
+                uid_base: setting("SMORTBOX_JAILER_UID_BASE", 10_000)?,
+                gid_base: setting("SMORTBOX_JAILER_GID_BASE", 10_000)?,
+                chroot_base_dir: setting(
+                    "SMORTBOX_JAILER_CHROOT_BASE",
+                    PathBuf::from("/srv/jailer"),
+                )?,
+            }),
+            _ => None,
+        };
+        let fleet = match env::var("SMORTBOX_CLOUD_URL") {
+            Ok(cloud_url) if !cloud_url.trim().is_empty() => Some(FleetConfig {
+                cloud_url,
+                node_token: env::var("SMORTBOX_NODE_TOKEN").unwrap_or_default(),
+                node_id: env::var("SMORTBOX_NODE_ID")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("node-{port}")),
+                region: env::var("SMORTBOX_REGION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "us-east".into()),
+                advertise_url: env::var("SMORTBOX_ADVERTISE_URL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
+                disk_gb: setting("SMORTBOX_DISK_GB", 200)?,
+                node_api_key: env::var("SMORTBOX_API_KEY").unwrap_or_default(),
+            }),
+            _ => None,
+        };
         Ok(Self {
             key,
             public_url,
             preview_url,
             port,
-            db_path: env::var_os("BLOODBOX_DB").map_or_else(|| "bloodbox.db".into(), PathBuf::from),
-            backend: setting("BLOODBOX_BACKEND", "fake".to_owned())?,
+            db_path: env::var_os("SMORTBOX_DB").map_or_else(|| "smortbox.db".into(), PathBuf::from),
+            backend: setting("SMORTBOX_BACKEND", "fake".to_owned())?,
             agent_path: setting(
-                "BLOODBOX_AGENT",
-                PathBuf::from("/usr/local/bin/bloodbox-agent"),
+                "SMORTBOX_AGENT",
+                PathBuf::from("/usr/local/bin/smortbox-agent"),
             )?,
-            data_dir: setting("BLOODBOX_DATA", PathBuf::from("/var/lib/bloodbox"))?,
+            data_dir: setting("SMORTBOX_DATA", PathBuf::from("/var/lib/smortbox"))?,
             limits: Limits {
-                max_sandboxes: setting("BLOODBOX_MAX_SANDBOXES", 5)?,
-                cpus: oversold(cpus, ratio("BLOODBOX_CPU_OVERSELL", 4.0)?),
-                memory_mb: oversold(memory_mb, ratio("BLOODBOX_MEMORY_OVERSELL", 1.5)?),
-                min_free_memory_mb: setting("BLOODBOX_MIN_FREE_MEMORY_MB", 512)?,
-                max_saved: setting("BLOODBOX_MAX_SAVED", 10)?,
+                max_sandboxes: setting("SMORTBOX_MAX_SANDBOXES", 5)?,
+                cpus: oversold(cpus, ratio("SMORTBOX_CPU_OVERSELL", 4.0)?),
+                memory_mb: oversold(memory_mb, ratio("SMORTBOX_MEMORY_OVERSELL", 1.5)?),
+                min_free_memory_mb: setting("SMORTBOX_MIN_FREE_MEMORY_MB", 512)?,
+                max_saved: setting("SMORTBOX_MAX_SAVED", 10)?,
             },
+            jailer,
+            fleet,
         })
     }
 }
