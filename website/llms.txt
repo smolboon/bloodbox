@@ -1,0 +1,374 @@
+# Smortbox
+
+> Cloud computers (Firecracker microVMs), 26 MB Blood Browser (zero Chromium, 34x less RAM),
+> and multi-harness AI coding agents. 2 ms command dispatch, 80-180 ms memory resume,
+> 1.5 s live CoW fork (XFS), zero-secret outbound proxy, 38 unified MCP tools,
+> live Local <-> Cloud Teleport, and native BloodUI cockpit.
+> Open source (MIT) — self-host on any Linux KVM server or run on Smortbox Cloud.
+
+- Website: https://smortbox.dev
+- Pricing: https://smortbox.dev/pricing.html
+- Cloud API Base URL: `https://api.smortbox.dev`
+- Cloud Console UI: `https://api.smortbox.dev/app`
+- Agent Claim UI: `https://api.smortbox.dev/claim`
+- Hosted MCP Endpoint: `https://api.smortbox.dev/mcp`
+- Platform Docs: `docs/BROWSER.md`, `docs/CLOUD.md`, `docs/RUNNER.md`, `docs/DESKTOP.md`, `docs/SPEC.md`, `docs/DEPLOY.md`
+- Source: https://github.com/smolboon/smortbox
+- Quickstart CLI: `npx smortbox@latest sh`
+
+---
+
+## Quickstart
+
+```sh
+# Guided onboarding: authenticate (or agent self-signup), install agent skills, open a sandbox
+npx smortbox@latest sh
+
+# Autonomous agent onboarding (issues sbk_... key + human claim URL)
+npx smortbox@latest sh --agent
+
+# Install agent skills into ~/.claude/skills/smortbox, ~/.agents/skills/smortbox, ~/.gemini/config/skills/smortbox
+npx smortbox@latest skills install -y
+
+# Configure MCP for your coding harness (hosted or local stdio)
+npx smortbox@latest mcp init claude --hosted
+```
+
+Environment variables:
+- `SMORTBOX_API_KEY`: API key (`sbk_...` on Cloud, or 32+ char admin key on self-hosted)
+- `SMORTBOX_URL`: Node/API base URL (default: `https://api.smortbox.dev` in Cloud CLI, `http://127.0.0.1:8080` in self-hosted CLI; HTTPS required for non-localhost URLs)
+- `SMORTBOX_CLOUD_URL`: `smortbox-cloud` control plane URL (default: `https://api.smortbox.dev` in CLI, `http://127.0.0.1:8090` locally; unlocks Cloud MCP tools in `smortbox-mcp`)
+- `SMORTBOX_RUNNER_URL`: `smortbox-runner` multi-harness agent runtime URL (default: `http://127.0.0.1:8095`; unlocks Runner MCP tools in `smortbox-mcp`)
+- `SMORTBOX_RUNNER_TOKEN`: Optional dedicated bearer token for `smortbox-runner`
+
+---
+
+## Authentication & Request Headers
+
+Every endpoint except `GET /healthz` and `POST /v1/auth/agent-signup` requires authentication.
+
+| Header | Required | Description |
+|---|---|---|
+| `Authorization` | Yes (or `X-API-Key`) | `Bearer sbk_...` |
+| `X-API-Key` | Yes (or `Authorization`) | `sbk_...` |
+| `Idempotency-Key` | Recommended on `POST` | Unique string (e.g. UUIDv4). Safe retries replay the original response for 7 days; reusing a key with different parameters returns `409 idempotency_conflict`. |
+| `X-Confirm-Delete` | Required on `DELETE` (Cloud) | Must exactly match the target sandbox/snapshot ID (or name). Prevents accidental deletion; missing or mismatched values return `409 delete_confirmation_required`. |
+
+Error format:
+
+```json
+{"code": "delete_confirmation_required", "message": "send X-Confirm-Delete: <sandbox_id> to confirm deletion"}
+```
+
+Common error codes: `unauthorized` (401), `invalid_json` / `invalid_request` (400), `not_found` (404), `delete_confirmation_required` / `idempotency_conflict` / `limit_reached` / `no_capacity` (409), `rate_limited` (429), `not_supported` (501), `backend_failed` / `interrupted` (502).
+
+---
+
+## Core REST API (`https://api.smortbox.dev`)
+
+### Sandboxes
+
+| Method & Path | Purpose | Key Body / Query Fields |
+|---|---|---|
+| `GET /healthz` | Health check (no auth) | Returns `ok` |
+| `GET /v1/server` | Images, limits, usage, capabilities | `images`, `limits`, `used`, `can_save`, `can_filter` |
+| `POST /v1/sandboxes` | Create a Firecracker microVM | `name`, `image`/`template`, `cpus`, `memory_mb`, `timeout_minutes`, `pause_on_timeout`, `internet`, `allow_hosts`, `secrets`, `snapshot`, `data_disk_gb` |
+| `GET /v1/sandboxes` | List sandboxes | Returns array of sandbox records |
+| `GET /v1/sandboxes/{id}` | Inspect a sandbox | State, resources, ports, expiry |
+| `POST /v1/sandboxes/{id}/extend` | Extend TTL from now | `{"timeout_minutes": 60}` |
+| `DELETE /v1/sandboxes/{id}` | Permanently delete sandbox | Header: `X-Confirm-Delete: {id}` |
+
+Example create:
+
+```sh
+curl -fsS -X POST https://api.smortbox.dev/v1/sandboxes \
+  -H "X-API-Key: $SMORTBOX_API_KEY" \
+  -H "Idempotency-Key: 7d2f0e94-93a1-4b4e-8f1d-0e4b8c3b9f01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "agent-1",
+    "image": "agent-browser",
+    "cpus": 4,
+    "memory_mb": 8192,
+    "timeout_minutes": 60,
+    "pause_on_timeout": true
+  }'
+```
+
+### Exec (Shell, `argv`, SSE Streaming)
+
+`POST /v1/sandboxes/{id}/exec` runs a command inside the microVM as UID `1000` (`sandbox`, default cwd `/work`).
+
+Two execution modes:
+1. **Shell mode**: `{"command": "python3 -c 'print(6 * 7)'"}` — runs via `/bin/sh -c`.
+2. **`argv` mode**: `{"argv": ["python3", "-c", "print(6 * 7)"]}` — executes directly with no shell parsing or escaping hazards.
+
+Optional fields:
+- `cwd` (string, default `/work`)
+- `env` (`{"KEY": "VALUE"}`)
+- `timeout_seconds` (integer, default `60`, max `600`)
+- `stream` (boolean, default `false`) — or send `Accept: text/event-stream` for Server-Sent Events (SSE).
+
+Buffered JSON response (`stream: false`):
+
+```json
+{
+  "stdout": "42\n",
+  "stderr": "",
+  "exit_code": 0,
+  "timed_out": false,
+  "truncated": false
+}
+```
+
+SSE streaming response (`stream: true` or `Accept: text/event-stream`):
+
+```text
+event: stdout
+data: {"chunk":"collecting tests...\n"}
+
+event: stderr
+data: {"chunk":"warning: slow fixture\n"}
+
+event: exit
+data: {"exit_code":0,"timed_out":false,"truncated":false}
+```
+
+### Background Processes, Files, Terminal & Ports
+
+| Method & Path | Purpose | Notes |
+|---|---|---|
+| `POST /v1/sandboxes/{id}/processes` | Start background server/daemon | `{"command": "...", "cwd": "/work", "env": {}}` -> returns `{id, running, command}` |
+| `GET /v1/sandboxes/{id}/processes` | List background processes | |
+| `GET /v1/sandboxes/{id}/processes/{n}` | Read process output | `?offset=0&wait_seconds=20` -> returns `{output, next_offset, process}` |
+| `GET /v1/sandboxes/{id}/processes/{n}/follow` | Stream live process output | `text/plain` chunked stream until exit |
+| `DELETE /v1/sandboxes/{id}/processes/{n}` | Stop process tree | Kills process group |
+| `GET /v1/sandboxes/{id}/files?path=/...` | Read file bytes | Up to 5 MB |
+| `PUT /v1/sandboxes/{id}/files?path=/...` | Write file bytes | Raw body, up to 5 MB |
+| `GET /v1/sandboxes/{id}/files/list?path=/...` | List directory entries | Returns name, type, size |
+| `GET /v1/sandboxes/{id}/terminal?cols=80&rows=24` | Interactive PTY WebSocket | Binary frames for I/O; text JSON `{"cols":100,"rows":30}` to resize |
+| `POST /v1/sandboxes/{id}/ports` | Expose HTTP port via HTTPS URL | `{"port": 3000}` (optional `visibility: "public"|"private"`) -> returns `{port, url}` |
+| `GET /v1/sandboxes/{id}/ports` | List shared preview links | |
+| `DELETE /v1/sandboxes/{id}/ports/{port}` | Revoke preview link | |
+
+---
+
+## Firecracker Templates
+
+All first-party templates extend `smortbox:default` (Debian 13) and preserve every Firecracker guest requirement: `/bin/sh`, UID `1000` user `sandbox`, `HOME=/home/sandbox`, `WORKDIR=/work`, `tini`, `iproute2`, `setsid` (`util-linux`), and `/usr/local/sbin/smortbox-init`.
+
+| Template | Inherits | Included Tooling | Ports | Recommended Size |
+|---|---|---|---|---|
+| `default` | `debian:13-slim` | `build-essential`, `curl`, `git`, `iproute2`, `jq`, `nodejs`, `npm`, `python3`, `pip`, `venv`, `tini` | — | 1-2 vCPU, 512 MB-2 GB |
+| `agent-browser` | `smortbox:default` | 26 MB `blood-browser` engine (zero Chromium, 34x less RAM, HTTP API + CDP/WebDriver/BiDi), optional `Xvfb`/`noVNC`, `docker.io`, `golang-go`, `bun`, `node`, `python3`, `/usr/local/bin/smortbox-desktop` | `9222` (Blood Browser API/CDP), `6080` (noVNC) | 2-4 vCPU, 1-4 GB |
+| `android` | `smortbox:agent-browser` | `android-tools-adb`, `scrcpy`, `/usr/local/bin/smortbox-android` (runs Android 14 container natively on guest kernel — no nested VM) | `5555` (ADB), `6080` (noVNC) | 4-8 vCPU, 8-16 GB |
+| `ci` | `smortbox:default` | Lean CI tooling: `gh`, `jq`, `ripgrep`, `docker-cli`, `rsync`, `zstd`, `openssh-client` | — | 2-4 vCPU, 2-4 GB |
+
+Guest helper CLIs:
+- `smortbox-desktop`: `start [--browser [URL]]`, `stop`, `status`, `browser [URL]`, `screenshot [PATH|-]`, `click X Y [--button N] [--double]`, `type TEXT`, `key KEY`
+- `smortbox-android`: `start` (launches Android 14 container and waits for `sys.boot_completed=1`), `wait`, `stop`, `status`, `mirror` (scrcpy onto noVNC), `screenshot [PATH]`, `shell [ARGS...]`
+
+Custom images are standard Dockerfiles built with `deploy/build-image.sh NAME FOLDER [AGENT OUT]` (set `DISK_MB=8192` for larger rootfs). Persistent resizable `/data` volumes survive pause/resume and snapshots.
+
+---
+
+## Pause, Resume & Auto-Wake
+
+- `POST /v1/sandboxes/{id}/pause` — snapshots full VM memory and CPU state to disk and releases active vCPU/RAM.
+- `POST /v1/sandboxes/{id}/resume` — restores full RAM and running processes in **80-180 ms** (optional `{"timeout_minutes": 60}`).
+- `pause_on_timeout: true` — automatically pauses instead of deleting when TTL expires.
+- **Auto-Wake**: incoming HTTP requests to a shared preview port or API calls to `/exec` transparently wake a paused microVM in ~100 ms before forwarding the request.
+- Idle memory footprint: **~62 MB RSS** for a running 512 MB microVM.
+
+---
+
+## Live CoW Fork & Snapshots
+
+- **Live Fork (`POST /v1/sandboxes/{id}/fork`)**: `{"count": 4, "name": "branch-exp", "timeout_minutes": 30}`
+  - Copy-on-Write clones a warm, running microVM (memory, disk, running dev servers, DBs, and browser sessions) in **~1.5-2.2 s on XFS**.
+  - Ideal for parallel agent swarms, A/B patch evaluation, and branching speculative debugging.
+- **Snapshots**:
+  - `POST /v1/sandboxes/{id}/snapshot` (`{"name": "warm-deps"}`) -> returns snapshot ID
+  - `GET /v1/snapshots`, `GET /v1/snapshots/{id}`
+  - `DELETE /v1/snapshots/{id}` (with `X-Confirm-Delete: {id}`)
+  - Boot new sandboxes from snapshot via `POST /v1/sandboxes` with `{"snapshot": "<snapshot_id>", "name": "..."}`.
+
+---
+
+## Org Secrets (`sbsec_...`) & Zero-Secret Security
+
+Sandboxes are isolated by default: they can reach the public internet (unless `internet: false` or `allow_hosts` is set) but never the host, private LANs, or peer sandboxes.
+
+1. **Org Secret Placeholders (`sbsec_...`)**:
+   - Store secrets in the host AES-256-GCM vault (`POST /v1/secrets` or `smortbox secrets set`).
+   - Pass opaque `sbsec_...` placeholders into the sandbox environment.
+   - The host outbound proxy matches `allow_hosts` and transparently substitutes `sbsec_...` with the decrypted secret on outbound TLS/HTTP requests. The microVM never sees plaintext keys.
+2. **Per-Sandbox Header Injection**:
+   - Specify `allow_hosts` and `secrets: [{"host": "api.openai.com", "header": "Authorization", "value": "Bearer sk-..."}]` at sandbox creation.
+   - Inside the VM, send requests to `http://127.0.0.1:3128/<host>/...`.
+3. **Server-Side SSH Commit Signing & Command Guard**:
+   - Sign Git commits on the host without exposing private SSH keys inside the VM.
+   - Policy-based Command Guard inspects high-risk commands before execution.
+
+---
+
+## Agent Self-Signup
+
+Autonomous agents can provision their own workspace without human pre-setup or pasted secrets:
+
+```sh
+POST /v1/auth/agent-signup
+Idempotency-Key: <uuid>
+Content-Type: application/json
+
+{"agent_name": "claude-code", "capabilities": ["sandboxes", "exec", "fork"]}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "api_key": "sbk_agent_...",
+  "agent_id": "agt_...",
+  "claim_url": "https://smortbox.dev/claim/ABCD-1234",
+  "claim_code": "ABCD-1234",
+  "expires_at": "2026-12-29T20:00:00Z"
+}
+```
+
+CLI shortcuts: `smortbox login --agent` or `npx smortbox@latest sh --agent`.
+The agent uses `api_key` immediately under starter sandbox quotas and shows `claim_url` to the human owner to claim billing and org secrets.
+
+---
+
+## Multi-Harness Runner & Live Teleport
+
+Smortbox runs 7 native coding agent harnesses (+ deterministic `mock`) with your existing subscriptions (**BYOS · $0 AI markup**):
+**Claude Code (`claude_code`), Codex (`codex`), OpenCode (`opencode`), Pi (`pi`), Gemini CLI (`gemini`), Cursor (`cursor`), Hermes (`hermes`)**.
+
+Execution targets: **Local (`local`)**, **Git Worktrees (`worktree`)**, or **Cloud Firecracker microVMs (`cloud`)**.
+
+- **Threads & Prompting**: `POST /v1/threads`, `GET /v1/threads`, `POST /v1/threads/{id}/prompts`, `GET /v1/threads/{id}/events?follow=1` (real-time SSE stream)
+- **Guarded Shell Exec & Approvals**: `POST /v1/threads/{id}/exec`, `GET /v1/threads/{id}/approvals`, `POST /v1/threads/{id}/approvals/{approval_id}` (`approve` | `deny`), `POST /v1/guard/check`
+- **BYOS Credential Vault**: `GET/POST /v1/credentials`, `DELETE /v1/credentials/{provider}`, and `POST /v1/threads/{id}/prepare-sleep` (wipes transient sandbox auth before sleep/snapshot)
+- **Live Local <-> Cloud Teleport**: `POST /v1/threads/{id}/teleport` (`{"target_mode": "cloud"|"local"|"worktree"}`), `POST /v1/threads/import` — freezes a running thread, packages its SQLite journal + native session ID + uncommitted Git patch (staged, unstaged, untracked files), and resumes live without losing state.
+- **Side-Chat**: `POST /v1/threads/{id}/side-chat` — fork an advisory review thread from any `up_to_seq` without mutating the parent transcript.
+- **VM-Forked Zerg Swarms**: `POST /v1/swarms` — CoW-fork a warm sandbox (`source_sandbox_id`) into `N` concurrent agent microVMs racing on independent branches.
+- **Host-Only Ed25519 Signed Commits**: `GET /v1/threads/{id}/diff`, `POST /v1/threads/{id}/commit`, `GET /v1/git/public-key`, `POST /v1/git/sign`, `POST /v1/git/verify`.
+
+---
+
+## Cloud Control Plane (`smortbox-cloud`)
+
+- **Web Console & Claim UI**: `/app` (Cloud Console) and `/claim` / `/claim/{code}` (Human Agent Approval UI)
+- **Orgs, Members & Scoped Keys**: `POST /v1/auth/signup`, `GET/POST /v1/orgs`, `GET/POST /v1/orgs/{org}/members`, `GET/POST /v1/keys`, `DELETE /v1/keys/{id}`
+- **Agent Self-Signup Claim Flow**: `POST /v1/agent-auth/register`, `POST /v1/agent-auth/claim`, `GET /v1/agent-auth/poll`
+- **Fleet & Multi-Node Gateway**: `POST /v1/nodes/register`, `POST /v1/nodes/{id}/heartbeat`, `GET /v1/nodes`, `POST /v1/schedule`, direct gateway routing on `/v1/sandboxes/*` and `/v1/snapshots` / `/v1/snapshots/import`
+- **Ephemeral Ed25519 SSH CA**: `POST /v1/sandboxes/{id}/ssh-token`, `POST /v1/ssh-token/verify` (`sbssh_v1.<payload>.<sig>`)
+- **Billing, Audit & Webhooks**: `GET /v1/usage`, `POST /v1/billing/credits`, `POST /v1/billing/meter`, `POST /v1/billing/stripe/webhook`, `GET /v1/orgs/{org}/audit-logs`, `GET/POST/DELETE /v1/orgs/{org}/webhooks`, `GET /v1/orgs/{org}/webhooks/{id}/deliveries`
+
+---
+
+## Blood Browser (26 MB · Zero Chromium · 34× Less RAM)
+
+Smortbox ships native **Blood Browser** support (26 MB standalone binary written in Blood — 34× less RAM vs headless Chromium, 20 ms screenshots, zero Playwright browser install) in hybrid mode:
+- **Serverless Pool (`SMORTBOX_BLOOD_BROWSER_URL`)**: `GET /v1/browser/health`, `POST /v1/browser/{render,markdown,screenshot,html,text,links,metadata,tables,extract,evaluate,pdf}` with org-namespaced `session` isolation and SSRF blocking.
+- **Per-Sandbox Isolated Mode (Firecracker microVM)**: pass `sandbox_id` to `/v1/browser/{op}`, or call `POST /v1/sandboxes/{id}/browser/{start,stop}`, `GET /v1/sandboxes/{id}/browser/status`, `POST /v1/sandboxes/{id}/browser/{op}`.
+- **Ephemeral Ed25519 CDP Tokens (`sbcdp_v1`)**: `POST /v1/sandboxes/{id}/cdp-token` & `POST /v1/cdp-token/verify` let unmodified Playwright (`chromium.connectOverCDP`) and Puppeteer scripts connect without installing Chromium.
+- **Honest caveats**: no audio/video playback, no bot-stealth evasion, layout can differ from Chrome on complex pages, and Blood Browser's pre-alpha TLS stack is unaudited — always keep secrets out of the browser and use Firecracker isolation + Smortbox's zero-secret outbound proxy (`sbsec_...`). See `docs/BROWSER.md`.
+
+---
+
+## BloodUI Desktop Cockpit
+
+Native GPU-accelerated 7-tab desktop cockpit built on `Mail-0/BloodUI` (`third_party/BloodUI`):
+- **Chat** (multi-harness timeline, Side-Chat, Streamer Mode, Teleport, Zerg 3x Swarm)
+- **Terminal** (live command runner with inline Command Guard `Block` / `Ask` banners)
+- **Diffs** (Git diff viewer & 1-click host-only Ed25519 Sign & Commit)
+- **Computer** (Blood Browser live view & `scrcpy` Android 14 with Screenshot and Take Control)
+- **Fleet** (live microVM inventory with Pause/Resume and CoW Fork)
+- **Loops** (Scheduled Automations manager & Run Now)
+- **Cloud** (org usage, microdollar credits, scoped keys, pending agent claims, fleet nodes & audit logs)
+- Verification modes: `--headless`, `--headless-live`, `--smoke`; terminal fallback: `smortbox top`
+
+---
+
+## Hosted MCP & Unified 38-Tool Stdio MCP
+
+### Hosted MCP (`https://api.smortbox.dev/mcp`)
+
+Streamable HTTP transport (MCP `2025-03-26` / `2025-06-18`) authenticated via `Authorization: Bearer sbk_...` or `X-API-Key: sbk_...`.
+
+### Unified 38-Tool Local Stdio MCP (`smortbox-mcp`)
+
+Included in `sdk/python` (zero runtime dependencies). Uses `SMORTBOX_URL`, `SMORTBOX_API_KEY`, and optional `SMORTBOX_CLOUD_URL` & `SMORTBOX_RUNNER_URL`.
+
+### Automated Client Setup
+
+```sh
+smortbox mcp init <claude|cursor|codex|opencode|antigravity> [--hosted] [--inline-key] [--config-path FILE]
+```
+
+Default config targets (merges cleanly without clobbering existing servers):
+- `claude` -> `~/.claude.json` (`mcpServers.smortbox`)
+- `cursor` -> `~/.cursor/mcp.json` (`mcpServers.smortbox`)
+- `codex` -> `~/.codex/mcp.json` (`mcpServers.smortbox`)
+- `opencode` -> `~/.config/opencode/opencode.json` (`mcp.smortbox`)
+- `antigravity` -> `~/.gemini/config/mcp_config.json` (`mcpServers.smortbox`)
+
+All 38 exposed MCP tools in `smortbox-mcp`:
+- **22 Sandbox tools**: `create_sandbox`, `list_sandboxes`, `run_command`, `write_file`, `read_file`, `list_files`, `start_program`, `read_program_output`, `stop_program`, `share_port`, `list_ports`, `unshare_port`, `extend_sandbox`, `resize_sandbox`, `create_snapshot`, `list_snapshots`, `restore_sandbox`, `desktop_start`, `fork_sandbox`, `pause_sandbox`, `resume_sandbox`, `delete_sandbox`
+- **3 Cloud tools** (`SMORTBOX_CLOUD_URL`): `smortbox_cloud_usage`, `smortbox_cloud_ssh_token`, `smortbox_cloud_audit_logs`
+- **5 Runner tools** (`SMORTBOX_RUNNER_URL`): `smortbox_runner_create_thread`, `smortbox_runner_prompt`, `smortbox_runner_teleport`, `smortbox_runner_swarm`, `smortbox_runner_diff_commit`
+- **8 Blood Browser tools** (`SMORTBOX_CLOUD_URL` or `sandbox_id`): `smortbox_browser_render`, `smortbox_browser_markdown`, `smortbox_browser_screenshot`, `smortbox_browser_extract`, `smortbox_browser_evaluate`, `smortbox_browser_pdf`, `smortbox_browser_links`, `smortbox_browser_cdp_token`
+
+---
+
+## CLI Reference
+
+Built-in zero-dependency commands (work directly via `npx smortbox@latest`):
+- `smortbox sh [--agent] [--no-skills] [--template NAME]` — guided onboarding + skill install + interactive sandbox
+- `smortbox login [--agent]` — authenticate or run autonomous agent self-signup
+- `smortbox skills install [-y] [--dir DIR] [--home DIR]` — install `SKILL.md` for Claude Code, Codex/OpenCode, Antigravity
+- `smortbox mcp init <client> [--hosted] [--inline-key] [--config-path PATH]` — write/merge MCP JSON config
+- `smortbox browser <health|render|markdown|html|text|links|metadata|tables|extract|eval|screenshot|pdf|cdp> [url|sandbox-id] [options]` — drive 26 MB Blood Browser (`--url`, `--html`, `--spec`, `--script`, `--outputs`, `--session`, `--sandbox`, `--full-page`, `--selector`, `--width`, `--height`, `--dark`, `-o/--out`, `--ttl`, `--print-only`, `--cloud-url`)
+- `smortbox ssh <sandbox-id> [--cloud-url URL] [--ttl 900] [--principal root] [--print-only]` — mint ephemeral Ed25519 `sbssh_v1` token & ssh command
+- `smortbox claim <code> [--approve | --deny] [--scopes a,b] [--cloud-url URL]` — approve or deny an agent self-signup code
+- `smortbox org <usage|credits|audit|keys|members> [--org ID] [--amount-usd N] [--cloud-url URL]` — manage org usage, credits, audit logs, scoped keys, and team members
+- `smortbox teleport <thread-id> --to <cloud|local|worktree> [--runner-url URL]` — live Local <-> Cloud Teleport of a runner thread
+- `smortbox swarm "<prompt>" --harnesses claude_code,codex [--mode cloud|worktree|local] [--fork-from SBX_ID] [--runner-url URL]` — spawn a parallel Zerg swarm
+- `smortbox doctor [--home DIR] [--url URL] [--cloud-url URL] [--runner-url URL] [--offline]` — inspect credentials, skills, native binary, and `/healthz` probes
+
+Native `smortbox` commands (forwarded automatically by the npm wrapper when installed):
+- `smortbox create [--name N] [--image T] [--cpus C] [--memory MB] [--minutes M] [--pause-on-timeout] [--no-internet] [--allow-host H] [--secret H:HDR=ENV] [--snapshot ID]`
+- `smortbox ls` / `smortbox rm <id...>` / `smortbox extend <id> <minutes>`
+- `smortbox exec <id> [--stream] [-c CWD] [-e K=V] [-t SEC] <cmd...>`
+- `smortbox shell <id>` — interactive PTY shell
+- `smortbox start <id> <cmd...>` / `smortbox ps <id>` / `smortbox logs <id> <pid> [-f]` / `smortbox stop <id> <pid>`
+- `smortbox cp <local> <id:/path>` | `<id:/path> <local>`
+- `smortbox share <id> <port> [--remove]` / `smortbox ports ...`
+- `smortbox pause <id>` / `smortbox resume <id> [--minutes M]`
+- `smortbox fork <id> [-n COUNT] [--minutes M]`
+- `smortbox snapshot <save|ls|rm> ...`
+- `smortbox secrets <set|ls|rm> ...`
+- `smortbox threads ...` / `smortbox teleport ...` / `smortbox side-chat ...` / `smortbox swarms ...`
+- `smortbox top` — live TUI dashboard
+
+---
+
+## Pricing & Limits
+
+| Tier | Compute | AI Harness Markup | Paused VMs & Snapshots | Concurrency & Limits |
+|---|---|---|---|---|
+| **Self-Hosted (MIT)** | $0 license (your Linux KVM host) | $0 (BYOS) | Local disk only | Host-configurable (`SMORTBOX_MAX_SANDBOXES`, overselling supported) |
+| **Cloud Starter / Agent Signup** | Free starter credits | $0 (BYOS) | Included starter storage | Up to 4 concurrent VMs, 2 vCPU / 4 GB max per VM, 60 min default TTL |
+| **Cloud Pro / Team** | Pay-as-you-go per-second active vCPU & RAM | $0 (BYOS) | $0 compute while paused (storage only) | Up to 8 vCPU / 16 GB per VM, resizable `/data`, org `sbsec_...` vault, swarms |
+
+Hard protocol limits:
+- vCPUs per sandbox: `1` to `8` (default `1`)
+- Memory per sandbox: `128 MB` to `16384 MB` (default `512 MB`)
+- Exec timeout: `1` to `600` seconds (default `60`)
+- Sandbox TTL: up to `1440` minutes (24 h) per create/extend, or unlimited across `pause_on_timeout` cycles
+- Single file API (`GET`/`PUT /files`): `5 MB` max (use `exec` / `rsync` / object storage for larger artifacts)
+- JSON request body: `256 KB` max
+- Idempotency key retention: `7 days`

@@ -1,0 +1,13 @@
+[Unit]
+Description=Network for smortbox sandboxes
+After=network-online.target docker.service nftables.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/smortbox/smortbox.env
+ExecStart=/usr/local/lib/smortbox/network.sh
+
+[Install]
+WantedBy=multi-user.target

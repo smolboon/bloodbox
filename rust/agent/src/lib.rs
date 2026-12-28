@@ -5,6 +5,8 @@
 //! by a frame of raw bytes. A frame is a big-endian `u32` length and then that many bytes.
 
 mod background;
+mod browser;
+mod desktop;
 mod exec;
 mod files;
 pub mod protocol;
@@ -35,7 +37,7 @@ where
         match next().await {
             Ok(accepted) => return accepted,
             Err(error) => {
-                eprintln!("bloodbox-agent: {error}");
+                eprintln!("smortbox-agent: {error}");
                 // Usually too many open files. Trying again at once would keep a CPU busy.
                 sleep(Duration::from_millis(100)).await;
             }
@@ -56,6 +58,16 @@ where
         Request::Exec(command) => exec::run(command).await,
         Request::ReadFile { path } => files::read(&path).await,
         Request::WriteFile { path } => files::write(&path, &body).await,
+        Request::ReadFileChunk {
+            path,
+            offset,
+            max_bytes,
+        } => files::read_chunk(&path, offset, max_bytes).await,
+        Request::WriteFileChunk {
+            path,
+            offset,
+            truncate,
+        } => files::write_chunk(&path, offset, truncate, &body).await,
         Request::ListFiles { path } => files::list(&path).await,
         Request::StartProcess(command) => background.start(&command),
         Request::StartProxy => start_proxy().await,
@@ -77,6 +89,8 @@ where
             }
             Err(error) => Err(error),
         },
+        Request::Desktop(action) => desktop::run(action).await,
+        Request::Browser(action) => browser::run(action, &body).await,
     };
     let Reply { response, body } = reply.unwrap_or_else(|error| {
         Response::Error {

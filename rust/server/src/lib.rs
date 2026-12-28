@@ -1,12 +1,14 @@
-//! The bloodbox server: an HTTP API that records sandboxes and runs their microVMs.
+//! The smortbox server: an HTTP API that records sandboxes and runs their microVMs.
 
 pub mod api;
 mod clean_up;
 pub mod cli;
 pub mod config;
+pub mod crypto;
 pub mod docker;
 pub mod fake;
 pub mod firecracker;
+pub mod fleet;
 mod http;
 pub mod live;
 pub mod orchestrator;
@@ -15,7 +17,9 @@ pub mod preview;
 pub mod public_url;
 pub mod sandboxes;
 mod saving;
-mod shell;
+pub mod shell;
 pub mod store;
 mod terminal;
+pub mod top;
 pub mod web;
+pub mod webhooks;

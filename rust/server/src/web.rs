@@ -17,9 +17,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use bloodbox_agent::protocol::Size;
 use maud::Html;
 use serde::Deserialize;
+use smortbox_agent::protocol::Size;
 
 use crate::api::ApiKey;
 use crate::live::NewProcess;
@@ -31,7 +31,7 @@ use crate::store::{Port, Sandbox, State as SandboxState};
 
 use pages::Inside;
 
-const COOKIE: &str = "bloodbox_session";
+const COOKIE: &str = "smortbox_session";
 const SESSION: Duration = Duration::from_hours(12);
 const MAX_SESSIONS: usize = 100;
 /// Browsers send most special characters as three, so this is larger than the limit for JSON.
@@ -225,7 +225,7 @@ pub fn router<O: Orchestrator>(
 async fn protect(State(hosts): State<Hosts>, request: Request, next: Next) -> Response {
     let safe = matches!(*request.method(), Method::GET | Method::HEAD);
     let mut response = if !host(request.headers()).is_some_and(|host| hosts.accept(host)) {
-        let message = "This server doesn't know this address. Set BLOODBOX_PUBLIC_URL to it.";
+        let message = "This server doesn't know this address. Set SMORTBOX_PUBLIC_URL to it.";
         error_page(StatusCode::MISDIRECTED_REQUEST, message)
     } else if safe || is_same_site(request.headers()) {
         next.run(request).await
@@ -318,7 +318,7 @@ bad_request!(
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         if let Error::Internal(cause) = &self.0 {
-            eprintln!("bloodbox: {cause}");
+            eprintln!("smortbox: {cause}");
         }
         error_page(self.0.status(), &self.0.public_message())
     }
@@ -449,9 +449,11 @@ async fn run<O: Orchestrator>(
     let new = NewCommand {
         // Browsers send line breaks as CR LF, which a shell doesn't understand.
         command: command.replace("\r\n", "\n"),
+        argv: Vec::new(),
         env: std::collections::BTreeMap::new(),
         cwd: None,
         timeout_seconds: None,
+        auto_wake: false,
     };
     let result = web.sandboxes.exec(&id, new).await?;
     let found = web.sandboxes.get(&id).await?;

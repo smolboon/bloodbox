@@ -41,7 +41,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
-                    eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
+                    eprintln!("smortbox: could not stop sandbox {id}: {reason}");
                 }
             }
         }
@@ -53,7 +53,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             if sandbox.state == State::Stopping {
                 match self.delete(&sandbox.id).await {
                     Ok(()) | Err(Error::Conflict { .. }) => {}
-                    Err(error) => eprintln!("bloodbox: {error}"),
+                    Err(error) => eprintln!("smortbox: {error}"),
                 }
             }
         }
@@ -74,15 +74,28 @@ impl<O: Orchestrator> Sandboxes<O> {
             };
             let now = timestamp(OffsetDateTime::now_utc())?;
             let is_over = !found.expires_at.is_empty() && found.expires_at <= now;
-            if found.state != State::Running || !found.pause_on_timeout || !is_over {
+            let is_idle_due = self.is_idle_due(&id);
+            if found.state != State::Running
+                || ((!found.pause_on_timeout || !is_over) && !is_idle_due)
+            {
                 continue;
             }
-            match self.pause_if_over(&id, Some(now)).await {
+            let over_arg = if is_idle_due && !is_over {
+                None
+            } else {
+                Some(now)
+            };
+            match self.pause_if_over(&id, over_arg).await {
                 // Something else is using it, or its time was just extended. The next run tries it again.
-                Ok(_) | Err(Error::Conflict { .. }) => {}
+                Ok(_) => {
+                    if is_idle_due {
+                        self.mark_auto_paused(&id);
+                    }
+                }
+                Err(Error::Conflict { .. }) => {}
                 Err(error) => {
                     eprintln!(
-                        "bloodbox: could not pause sandbox {id} when its time was up: {error}"
+                        "smortbox: could not pause sandbox {id} when its time was up: {error}"
                     );
                     // It keeps running, because deleting it would lose what's inside.
                     match self.extend(&id, PAUSE_AGAIN_MINUTES).await {
@@ -160,7 +173,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                 let gone = !saved.contains(&snapshot.id)
                     && !self.0.orchestrator.saved().await?.contains(&snapshot.id);
                 if gone {
-                    eprintln!("bloodbox: the files of snapshot {} are gone", snapshot.id);
+                    eprintln!("smortbox: the files of snapshot {} are gone", snapshot.id);
                     store.remove_snapshot(snapshot.id).await?;
                 }
             }

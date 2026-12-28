@@ -6,8 +6,8 @@
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::Response;
-use bloodbox_agent::protocol::{Size, TerminalFrame};
 use futures_util::{Sink, SinkExt, StreamExt};
+use smortbox_agent::protocol::{Size, TerminalFrame};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::orchestrator::{Orchestrator, Stream};

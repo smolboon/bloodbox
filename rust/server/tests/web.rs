@@ -3,12 +3,12 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use bloodbox::api::ApiKey;
-use bloodbox::fake::FakeOrchestrator;
-use bloodbox::sandboxes::{Limits, Sandboxes};
-use bloodbox::store::Store;
-use bloodbox::web::router;
 use http_body_util::BodyExt;
+use smortbox::api::ApiKey;
+use smortbox::fake::FakeOrchestrator;
+use smortbox::sandboxes::{Limits, Sandboxes};
+use smortbox::store::Store;
+use smortbox::web::router;
 use tower::ServiceExt;
 
 const KEY: &str = "test-key-0123456789-0123456789-abc";
@@ -147,7 +147,7 @@ async fn a_wrong_key_or_a_made_up_session_does_not_sign_in() {
     let page = browser.post("/login", "key=wrong").await;
     assert_eq!(page.status, StatusCode::UNAUTHORIZED);
     assert!(!page.headers.contains_key(header::SET_COOKIE));
-    browser.cookie = "bloodbox_session=made-up".into();
+    browser.cookie = "smortbox_session=made-up".into();
     assert_eq!(browser.get("/app").await.status, StatusCode::SEE_OTHER);
 }
 

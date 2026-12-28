@@ -1,7 +1,7 @@
 {
-  "name": "bloodbox",
+  "name": "smortbox",
   "version": "0.1.0",
-  "description": "TypeScript client for bloodbox, self-hosted sandboxes for AI agents",
+  "description": "TypeScript client for smortbox, self-hosted sandboxes for AI agents",
   "license": "MIT",
   "private": true,
   "type": "module",

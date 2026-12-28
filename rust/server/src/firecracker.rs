@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use bloodbox_agent::protocol::{
-    Address, PROXY_VSOCK_PORT, Request, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message,
-    write_message,
-};
 use rustix::fs::statvfs;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
+use smortbox_agent::protocol::{
+    Address, PROXY_VSOCK_PORT, Request, Response, SETUP_PORT, Setup, VSOCK_PORT, read_message,
+    write_message,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::config::JailerConfig;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 use crate::outbound::{self, Rules};
 
@@ -562,7 +563,7 @@ impl Firecracker {
     }
 
     /// Without the helper in the VM, a save could never be used. Images from an older version of
-    /// bloodbox don't have it.
+    /// smortbox don't have it.
     async fn check_setup(&self, id: &str) -> Result<(), VmError> {
         self.connect_to(id, SETUP_PORT)
             .await
@@ -588,7 +589,7 @@ impl Firecracker {
         if !matches!(timeout(SAVE_TIMEOUT, digging).await, Ok(Ok(output)) if output.status.success())
         {
             eprintln!(
-                "bloodbox: {} takes more disk space than it needs",
+                "smortbox: {} takes more disk space than it needs",
                 part.display()
             );
         }
@@ -652,7 +653,7 @@ impl Firecracker {
         saved?;
         // Then the copy is all that's left of the sandbox, so keep it.
         if let Err(error) = goes_on {
-            eprintln!("bloodbox: sandbox {id} was saved, but then stopped: {error}");
+            eprintln!("smortbox: sandbox {id} was saved, but then stopped: {error}");
         }
         self.dig_holes(part).await;
         fs::rename(part.join(COPY), part.join(DISK)).map_err(|error| failed("disk", &error))
@@ -766,7 +767,7 @@ impl Orchestrator for Firecracker {
         // The sandbox runs, so this is no reason to give it up. Without its disk, the rest can't be used by
         // mistake, and it's removed at the next pause or when the sandbox is deleted.
         if let Err(error) = self.delete_saved(&spec.id).await {
-            eprintln!("bloodbox: could not delete what was saved: {error}");
+            eprintln!("smortbox: could not delete what was saved: {error}");
         }
         Ok(())
     }
@@ -894,8 +895,12 @@ fn vm_config(kernel: &Path, spec: &VmSpec, slot: u32) -> Value {
             "tx_rate_limiter": limiter,
         }));
     }
+    #[cfg(target_arch = "aarch64")]
+    let console = "ttyAMA0";
+    #[cfg(not(target_arch = "aarch64"))]
+    let console = "ttyS0";
     let boot_args = format!(
-        "console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/usr/local/sbin/bloodbox-init{ip}"
+        "console={console} reboot=k panic=1 quiet root=/dev/vda rw init=/usr/local/sbin/smortbox-init{ip}"
     );
     json!({
         "boot-source": { "kernel_image_path": kernel, "boot_args": boot_args },
@@ -909,6 +914,40 @@ fn vm_config(kernel: &Path, spec: &VmSpec, slot: u32) -> Value {
         "network-interfaces": interfaces,
         "vsock": { "guest_cid": 3, "uds_path": "agent.sock" },
     })
+}
+
+/// Builds Firecracker `jailer` CLI arguments isolating each microVM into its own UID, GID,
+/// chroot directory, and cgroupv2 hierarchy.
+#[must_use]
+pub fn build_jailer_args(
+    jailer: &JailerConfig,
+    id: &str,
+    slot: u32,
+    firecracker_binary: &Path,
+) -> Vec<String> {
+    let uid = jailer.uid_base.saturating_add(slot);
+    let gid = jailer.gid_base.saturating_add(slot);
+    vec![
+        "--id".into(),
+        id.to_owned(),
+        "--exec-file".into(),
+        firecracker_binary.display().to_string(),
+        "--uid".into(),
+        uid.to_string(),
+        "--gid".into(),
+        gid.to_string(),
+        "--chroot-base-dir".into(),
+        jailer.chroot_base_dir.display().to_string(),
+        "--cgroup-version".into(),
+        "2".into(),
+        "--parent-cgroup".into(),
+        "smortbox".into(),
+        "--".into(),
+        "--api-sock".into(),
+        "api.sock".into(),
+        "--seccomp-level".into(),
+        "2".into(),
+    ]
 }
 
 /// Must match `deploy/network.sh`: slot N uses the N-th block of four addresses in 172.30.0.0/16.
@@ -925,7 +964,7 @@ impl SlotNetwork {
         // The installer allows at most 16384 slots, so this always fits.
         let [_, _, high, low] = first.to_be_bytes();
         Self {
-            device: format!("bloodbox{slot}"),
+            device: format!("smortbox{slot}"),
             host: Ipv4Addr::new(172, 30, high, low + 1),
             guest: Ipv4Addr::new(172, 30, high, low + 2),
             mac: format!("06:00:ac:1e:{high:02x}:{:02x}", low + 2),
@@ -1322,7 +1361,7 @@ mod tests {
         );
         assert_eq!(
             (later.device.as_str(), later.mac.as_str()),
-            ("bloodbox65", "06:00:ac:1e:01:06")
+            ("smortbox65", "06:00:ac:1e:01:06")
         );
     }
 
@@ -1338,7 +1377,7 @@ mod tests {
         let config = vm_config(Path::new("/k"), &spec(true), 1);
         assert_eq!(
             config["network-interfaces"][0]["host_dev_name"],
-            "bloodbox1"
+            "smortbox1"
         );
         assert_eq!(
             config["machine-config"],

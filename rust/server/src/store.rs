@@ -9,8 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::VaultKey;
 use crate::outbound::Secret;
 use crate::sandboxes::Limits;
+use crate::webhooks::{StoredWebhook, Webhook};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
     id TEXT PRIMARY KEY,
@@ -25,7 +27,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandboxes(
 pub(crate) const STOPPED_WHILE_PAUSING: &str = "the sandbox stopped while it was being paused";
 pub(crate) const CRASHED_WHILE_PAUSING: &str = "the server stopped while this was being paused";
 
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "
     ALTER TABLE sandboxes ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
     ALTER TABLE sandboxes ADD COLUMN image TEXT NOT NULL DEFAULT 'default';
@@ -59,6 +61,31 @@ const MIGRATIONS: [&str; 5] = [
     ",
     "
     ALTER TABLE sandboxes ADD COLUMN pause_on_timeout INTEGER NOT NULL DEFAULT 0;
+    ",
+    "
+    CREATE TABLE idempotency_keys(
+        key TEXT PRIMARY KEY,
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        status INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE org_secrets(
+        name TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        header TEXT NOT NULL,
+        placeholder TEXT NOT NULL UNIQUE,
+        value_enc TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE webhooks(
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        events TEXT NOT NULL,
+        secret_enc TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
     ",
 ];
 
@@ -146,8 +173,8 @@ fn to_json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
 }
 
-/// Unlike the JSON for clients, this has the values.
-fn secrets_to_json(secrets: &[Secret]) -> rusqlite::Result<String> {
+/// Unlike the JSON for clients, this has the values (encrypted at rest when a [`VaultKey`] is set).
+fn secrets_to_stored(secrets: &[Secret], vault: Option<&VaultKey>) -> rusqlite::Result<String> {
     let all: Vec<_> = secrets
         .iter()
         .map(
@@ -155,16 +182,40 @@ fn secrets_to_json(secrets: &[Secret]) -> rusqlite::Result<String> {
                  host,
                  header,
                  value,
+                 placeholder,
              }| {
-                serde_json::json!({ "host": host, "header": header, "value": value })
+                serde_json::json!({
+                    "host": host,
+                    "header": header,
+                    "value": value,
+                    "placeholder": placeholder,
+                })
             },
         )
         .collect();
-    to_json(&all)
+    let plain = to_json(&all)?;
+    match vault {
+        Some(key) if !secrets.is_empty() => key
+            .encrypt(&plain)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into())),
+        _ => Ok(plain),
+    }
+}
+
+fn secrets_from_row(row: &Row<'_>, vault: Option<&VaultKey>) -> rusqlite::Result<Vec<Secret>> {
+    let raw: String = row.get("secrets")?;
+    let json = match vault {
+        Some(key) => key
+            .decrypt(&raw)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into()))?,
+        None => raw,
+    };
+    serde_json::from_str(&json)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, error.into()))
 }
 
 impl Sandbox {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row_with(row: &Row<'_>, vault: Option<&VaultKey>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
             name: row.get("name")?,
@@ -177,10 +228,29 @@ impl Sandbox {
             memory_mb: row.get("memory_mb")?,
             internet: row.get("internet")?,
             allow_hosts: from_json(row, "allow_hosts")?,
-            secrets: from_json(row, "secrets")?,
+            secrets: secrets_from_row(row, vault)?,
             pause_on_timeout: row.get("pause_on_timeout")?,
         })
     }
+}
+
+/// An encrypted org-level secret exposed to sandboxes only as an opaque `sbsec_...` placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgSecret {
+    pub name: String,
+    pub host: String,
+    pub header: String,
+    pub placeholder: String,
+    pub created_at: String,
+}
+
+/// Cached response for an `Idempotency-Key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedResponse {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub body: String,
 }
 
 /// A saved copy of a sandbox. New sandboxes can start from it.
@@ -328,6 +398,7 @@ impl From<rusqlite::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
+    vault: Option<VaultKey>,
 }
 
 impl Store {
@@ -347,6 +418,13 @@ impl Store {
         Self::with_connection(Connection::open_in_memory()?)
     }
 
+    /// Enables AES-256-GCM encryption at rest for sandbox secrets, org secrets, and webhook secrets.
+    #[must_use]
+    pub fn with_vault_key(mut self, key: VaultKey) -> Self {
+        self.vault = Some(key);
+        self
+    }
+
     fn with_connection(mut connection: Connection) -> Result<Self, StoreError> {
         connection.execute_batch(SCHEMA)?;
         let done: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -358,6 +436,7 @@ impl Store {
         }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            vault: None,
         })
     }
 
@@ -381,6 +460,7 @@ impl Store {
     /// # Errors
     /// Fails if the database does.
     pub async fn insert(&self, all: Vec<Sandbox>, limits: Limits) -> Result<Insert, StoreError> {
+        let vault = self.vault.clone();
         self.run(move |db| {
             let transaction = db.transaction()?;
             for new in all {
@@ -389,25 +469,25 @@ impl Store {
                     return Ok(room);
                 }
                 transaction.execute(
-                "INSERT INTO sandboxes(id, name, state, reason, created_at, expires_at, image, cpus,
-                 memory_mb, internet, allow_hosts, secrets, pause_on_timeout)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    new.id,
-                    new.name,
-                    new.state,
-                    new.reason,
-                    new.created_at,
-                    new.expires_at,
-                    new.image,
-                    new.cpus,
-                    new.memory_mb,
-                    new.internet,
+                    "INSERT INTO sandboxes(id, name, state, reason, created_at, expires_at, image, cpus,
+                     memory_mb, internet, allow_hosts, secrets, pause_on_timeout)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        new.id,
+                        new.name,
+                        new.state,
+                        new.reason,
+                        new.created_at,
+                        new.expires_at,
+                        new.image,
+                        new.cpus,
+                        new.memory_mb,
+                        new.internet,
                         to_json(&new.allow_hosts)?,
-                        secrets_to_json(&new.secrets)?,
-                    new.pause_on_timeout
-                ],
-            )?;
+                        secrets_to_stored(&new.secrets, vault.as_ref())?,
+                        new.pause_on_timeout
+                    ],
+                )?;
             }
             transaction.commit()?;
             Ok(Insert::Added)
@@ -434,12 +514,13 @@ impl Store {
             Ok(()) => (State::Running, String::new()),
             Err(reason) => (State::Failed, reason),
         };
+        let vault = self.vault.clone();
         self.run(move |db| {
             db.query_row(
                 "UPDATE sandboxes SET state = ?2, reason = ?3 WHERE id = ?1 AND state = ?4
                  RETURNING *",
                 params![id, state, reason, State::Starting],
-                Sandbox::from_row,
+                |row| Sandbox::from_row_with(row, vault.as_ref()),
             )
             .optional()
         })
@@ -554,12 +635,13 @@ impl Store {
         from: State,
         reason: String,
     ) -> Result<Option<Sandbox>, StoreError> {
+        let vault = self.vault.clone();
         self.run(move |db| {
             db.query_row(
                 "UPDATE sandboxes SET state = ?3, reason = ?4, expires_at = ''
                  WHERE id = ?1 AND state = ?2 RETURNING *",
                 params![id, from, State::Paused, reason],
-                Sandbox::from_row,
+                |row| Sandbox::from_row_with(row, vault.as_ref()),
             )
             .optional()
         })
@@ -717,13 +799,14 @@ impl Store {
         id: String,
         expires_at: String,
     ) -> Result<Option<Sandbox>, StoreError> {
+        let vault = self.vault.clone();
         self.run(move |db| {
             db.query_row(
                 "UPDATE sandboxes SET expires_at =
                  CASE WHEN expires_at = '' THEN '' ELSE max(expires_at, ?2) END
                  WHERE id = ?1 AND state = ?3 RETURNING *",
                 params![id, expires_at, State::Running],
-                Sandbox::from_row,
+                |row| Sandbox::from_row_with(row, vault.as_ref()),
             )
             .optional()
         })
@@ -733,12 +816,11 @@ impl Store {
     /// # Errors
     /// Fails if the database does.
     pub async fn get(&self, id: String) -> Result<Option<Sandbox>, StoreError> {
+        let vault = self.vault.clone();
         self.run(move |db| {
-            db.query_row(
-                "SELECT * FROM sandboxes WHERE id = ?1",
-                [id],
-                Sandbox::from_row,
-            )
+            db.query_row("SELECT * FROM sandboxes WHERE id = ?1", [id], |row| {
+                Sandbox::from_row_with(row, vault.as_ref())
+            })
             .optional()
         })
         .await
@@ -749,9 +831,10 @@ impl Store {
     /// # Errors
     /// Fails if the database does.
     pub async fn list(&self) -> Result<Vec<Sandbox>, StoreError> {
-        self.run(|db| {
+        let vault = self.vault.clone();
+        self.run(move |db| {
             db.prepare("SELECT * FROM sandboxes ORDER BY rowid")?
-                .query_map([], Sandbox::from_row)?
+                .query_map([], |row| Sandbox::from_row_with(row, vault.as_ref()))?
                 .collect()
         })
         .await
@@ -838,6 +921,319 @@ impl Store {
                 transaction.execute("DELETE FROM ports WHERE sandbox_id = ?1", [&id])?;
             }
             transaction.commit()
+        })
+        .await
+    }
+
+    /// Updates CPU and memory of a paused sandbox in place.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn resize_paused(
+        &self,
+        id: String,
+        cpus: u32,
+        memory_mb: u32,
+    ) -> Result<Option<Sandbox>, StoreError> {
+        let vault = self.vault.clone();
+        self.run(move |db| {
+            db.query_row(
+                "UPDATE sandboxes SET cpus = ?2, memory_mb = ?3
+                 WHERE id = ?1 AND state = ?4 RETURNING *",
+                params![id, cpus, memory_mb, State::Paused],
+                |row| Sandbox::from_row_with(row, vault.as_ref()),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Looks up a previously stored idempotent response.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn get_idempotency(&self, key: String) -> Result<Option<CachedResponse>, StoreError> {
+        self.run(move |db| {
+            db.query_row(
+                "SELECT method, path, status, body FROM idempotency_keys WHERE key = ?1",
+                [key],
+                |row| {
+                    Ok(CachedResponse {
+                        method: row.get(0)?,
+                        path: row.get(1)?,
+                        status: row.get(2)?,
+                        body: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    /// Saves an idempotent response for deduplicating retries.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn put_idempotency(
+        &self,
+        key: String,
+        method: String,
+        path: String,
+        status: u16,
+        body: String,
+        created_at: String,
+    ) -> Result<(), StoreError> {
+        self.run(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO idempotency_keys(key, method, path, status, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![key, method, path, status, body, created_at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Creates or replaces an org secret, encrypting its value with AES-256-GCM when a vault key is set.
+    ///
+    /// # Errors
+    /// Fails if encryption or the database fails.
+    pub async fn upsert_org_secret(
+        &self,
+        secret: OrgSecret,
+        raw_value: String,
+    ) -> Result<OrgSecret, StoreError> {
+        let vault = self.vault.clone();
+        self.run(move |db| {
+            let stored = match vault.as_ref() {
+                Some(key) => key
+                    .encrypt(&raw_value)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                None => raw_value,
+            };
+            db.execute(
+                "INSERT INTO org_secrets(name, host, header, placeholder, value_enc, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(name) DO UPDATE SET
+                   host = excluded.host,
+                   header = excluded.header,
+                   value_enc = excluded.value_enc",
+                params![
+                    secret.name,
+                    secret.host,
+                    secret.header,
+                    secret.placeholder,
+                    stored,
+                    secret.created_at
+                ],
+            )?;
+            db.query_row(
+                "SELECT name, host, header, placeholder, created_at FROM org_secrets WHERE name = ?1",
+                [&secret.name],
+                |row| {
+                    Ok(OrgSecret {
+                        name: row.get(0)?,
+                        host: row.get(1)?,
+                        header: row.get(2)?,
+                        placeholder: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    /// Lists org secrets without ever returning decrypted values.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn list_org_secrets(&self) -> Result<Vec<OrgSecret>, StoreError> {
+        self.run(|db| {
+            db.prepare(
+                "SELECT name, host, header, placeholder, created_at FROM org_secrets ORDER BY name",
+            )?
+            .query_map([], |row| {
+                Ok(OrgSecret {
+                    name: row.get(0)?,
+                    host: row.get(1)?,
+                    header: row.get(2)?,
+                    placeholder: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    /// Resolves named org secrets (or all when `all` is true) into host-bound [`Secret`]s with decrypted values.
+    ///
+    /// # Errors
+    /// Fails if decryption or the database fails.
+    pub async fn resolve_org_secrets(
+        &self,
+        names: Vec<String>,
+        all: bool,
+    ) -> Result<Vec<Secret>, StoreError> {
+        let vault = self.vault.clone();
+        self.run(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT name, host, header, placeholder, value_enc FROM org_secrets ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let name: String = row.get(0)?;
+                let host: String = row.get(1)?;
+                let header: String = row.get(2)?;
+                let placeholder: String = row.get(3)?;
+                let enc: String = row.get(4)?;
+                Ok((name, host, header, placeholder, enc))
+            })?;
+            let mut resolved = Vec::new();
+            for row in rows {
+                let (name, host, header, placeholder, enc) = row?;
+                if !all && !names.iter().any(|n| n == &name) {
+                    continue;
+                }
+                let value = match vault.as_ref() {
+                    Some(key) => key.decrypt(&enc).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into())
+                    })?,
+                    None => enc,
+                };
+                resolved.push(Secret {
+                    host,
+                    header,
+                    value,
+                    placeholder: Some(placeholder),
+                });
+            }
+            Ok(resolved)
+        })
+        .await
+    }
+
+    /// Deletes an org secret by name. Returns true if one was deleted.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn delete_org_secret(&self, name: String) -> Result<bool, StoreError> {
+        self.run(move |db| {
+            let count = db.execute("DELETE FROM org_secrets WHERE name = ?1", [name])?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    /// Stores a webhook subscription with an encrypted signing secret.
+    ///
+    /// # Errors
+    /// Fails if encryption or the database fails.
+    pub async fn insert_webhook(
+        &self,
+        webhook: Webhook,
+        signing_secret: String,
+    ) -> Result<Webhook, StoreError> {
+        let vault = self.vault.clone();
+        self.run(move |db| {
+            let enc = match vault.as_ref() {
+                Some(key) => key
+                    .encrypt(&signing_secret)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                None => signing_secret.clone(),
+            };
+            db.execute(
+                "INSERT INTO webhooks(id, url, events, secret_enc, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    webhook.id,
+                    webhook.url,
+                    to_json(&webhook.events)?,
+                    enc,
+                    webhook.created_at
+                ],
+            )?;
+            Ok(Webhook {
+                secret: Some(signing_secret),
+                ..webhook
+            })
+        })
+        .await
+    }
+
+    /// Lists webhook subscriptions without returning signing secrets.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn list_webhooks(&self) -> Result<Vec<Webhook>, StoreError> {
+        self.run(|db| {
+            db.prepare("SELECT id, url, events, created_at FROM webhooks ORDER BY rowid")?
+                .query_map([], |row| {
+                    Ok(Webhook {
+                        id: row.get(0)?,
+                        url: row.get(1)?,
+                        events: from_json(row, "events")?,
+                        created_at: row.get(3)?,
+                        secret: None,
+                    })
+                })?
+                .collect()
+        })
+        .await
+    }
+
+    /// Loads decrypted webhook subscriptions for event delivery.
+    ///
+    /// # Errors
+    /// Fails if decryption or the database fails.
+    pub async fn stored_webhooks(&self) -> Result<Vec<StoredWebhook>, StoreError> {
+        let vault = self.vault.clone();
+        self.run(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT id, url, events, secret_enc, created_at FROM webhooks ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let url: String = row.get(1)?;
+                let events: Vec<String> = from_json(row, "events")?;
+                let enc: String = row.get(3)?;
+                let created_at: String = row.get(4)?;
+                Ok((id, url, events, enc, created_at))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, url, events, enc, created_at) = row?;
+                let signing_secret = match vault.as_ref() {
+                    Some(key) => key.decrypt(&enc).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into())
+                    })?,
+                    None => enc,
+                };
+                out.push(StoredWebhook {
+                    webhook: Webhook {
+                        id,
+                        url,
+                        events,
+                        created_at,
+                        secret: None,
+                    },
+                    signing_secret,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Removes a webhook by ID.
+    ///
+    /// # Errors
+    /// Fails if the database does.
+    pub async fn delete_webhook(&self, id: String) -> Result<bool, StoreError> {
+        self.run(move |db| {
+            let count = db.execute("DELETE FROM webhooks WHERE id = ?1", [id])?;
+            Ok(count > 0)
         })
         .await
     }

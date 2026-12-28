@@ -1,6 +1,6 @@
 [package]
-name = "bloodbox"
-description = "The bloodbox server: API, website and microVM orchestration"
+name = "smortbox"
+description = "The smortbox server: API, website and microVM orchestration"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio", "ws"] }
-bloodbox-agent.workspace = true
+smortbox-agent.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"

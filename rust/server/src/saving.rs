@@ -276,7 +276,7 @@ impl<O: Orchestrator> Sandboxes<O> {
         }
         .await;
         if let Err(error) = discarded {
-            eprintln!("bloodbox: could not remove sandbox {id}: {error}");
+            eprintln!("smortbox: could not remove sandbox {id}: {error}");
         }
     }
 
@@ -285,5 +285,108 @@ impl<O: Orchestrator> Sandboxes<O> {
         let result = self.0.orchestrator.snapshot(id, saved).await;
         self.end_save(id);
         result.map_err(|VmError(reason)| Error::Backend(format!("could not save: {reason}")))
+    }
+
+    /// Resizes CPU/memory of a paused sandbox in place. If `restart` is true and the sandbox is running,
+    /// pauses it, applies the new size, and resumes it.
+    ///
+    /// # Errors
+    /// Fails if size is invalid, sandbox is not paused (unless `restart` is true), or capacity is insufficient.
+    pub async fn resize(
+        &self,
+        id: &str,
+        cpus: Option<u32>,
+        memory_mb: Option<u32>,
+        restart: bool,
+    ) -> Result<Sandbox, Error> {
+        let mut found = self.get(id).await?;
+        let new_cpus = cpus.unwrap_or(found.cpus);
+        let new_mem = memory_mb.unwrap_or(found.memory_mb);
+        found.cpus = new_cpus;
+        found.memory_mb = new_mem;
+        crate::sandboxes::validate_size(&found)?;
+
+        let was_running = found.state == State::Running;
+        if was_running {
+            if !restart {
+                return Err(Error::Conflict {
+                    code: "not_paused",
+                    message: format!("pause sandbox {id} first, or set restart: true"),
+                });
+            }
+            self.pause(id).await?;
+        }
+        let updated = self
+            .0
+            .store
+            .resize_paused(id.to_owned(), new_cpus, new_mem)
+            .await?
+            .ok_or_else(|| wrong_state(&found))?;
+        let result = if was_running {
+            self.resume(id, None).await?
+        } else {
+            updated
+        };
+        self.emit_webhook(
+            "sandbox.resized",
+            serde_json::to_value(&result).unwrap_or_default(),
+        )
+        .await;
+        Ok(result)
+    }
+
+    /// Restores a sandbox in place from a snapshot, keeping the same ID, name, and shared ports.
+    ///
+    /// # Errors
+    /// Fails if the sandbox or snapshot doesn't exist, or restoring fails.
+    pub async fn restore(&self, id: &str, snapshot_id: &str) -> Result<Sandbox, Error> {
+        self.need_saving("restore sandboxes")?;
+        let _snap = self.get_snapshot(snapshot_id).await?;
+        let _busy = self.take(id).await?;
+        let found = self.get(id).await?;
+        if !matches!(found.state, State::Running | State::Paused) {
+            return Err(wrong_state(&found));
+        }
+        self.0.orchestrator.stop(id).await?;
+        let spec = vm_spec(&found, Some(snapshot_id.to_owned()));
+        self.0
+            .orchestrator
+            .start(&spec)
+            .await
+            .map_err(|VmError(reason)| Error::StartFailed {
+                id: id.to_owned(),
+                reason,
+            })?;
+        let refreshed = if found.state == State::Paused {
+            let expires_at = expiry(OffsetDateTime::now_utc(), DEFAULT_TIMEOUT_MINUTES)?;
+            match self
+                .0
+                .store
+                .begin_resume(id.to_owned(), expires_at, self.0.limits)
+                .await?
+            {
+                Move::Moved => self
+                    .0
+                    .store
+                    .finish_start(id.to_owned(), Ok(()))
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Internal(format!("sandbox {id} changed while restoring"))
+                    })?,
+                Move::Full(what) => {
+                    no_room(what, self.0.limits)?;
+                    found
+                }
+                Move::WrongState => found,
+            }
+        } else {
+            found
+        };
+        self.emit_webhook(
+            "sandbox.restored",
+            serde_json::to_value(&refreshed).unwrap_or_default(),
+        )
+        .await;
+        Ok(refreshed)
     }
 }

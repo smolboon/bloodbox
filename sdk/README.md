@@ -1,10 +1,9 @@
 # SDKs
 
-Clients for bloodbox in Python and TypeScript, and an MCP server for AI agents. They have no dependencies,
-and work with the Rust and the Blood version of the server.
+Clients for smortbox in Python and TypeScript, and an MCP server for AI agents. They have no runtime dependencies.
 
-They aren't on PyPI or npm yet, so install them from a copy of this repository. Set `BLOODBOX_API_KEY`, and
-`BLOODBOX_URL` if the server isn't on this machine.
+They aren't on PyPI or npm yet, so install them from a copy of this repository. Set `SMORTBOX_API_KEY`, and
+`SMORTBOX_URL` if the server isn't on this machine.
 
 ## Python
 
@@ -17,9 +16,9 @@ pip install ./sdk/python
 ```
 
 ```python
-from bloodbox import Bloodbox
+from smortbox import Smortbox
 
-with Bloodbox().create(name="demo") as sandbox:  # deleted at the end
+with Smortbox().create(name="demo") as sandbox:  # deleted at the end
     sandbox.write("/work/main.py", "print(6 * 7)")
     print(sandbox.run("python3 main.py").stdout)
 
@@ -35,12 +34,12 @@ Needs Node.js 20 or newer. From the top folder of this repository, build it once
 (cd sdk/typescript && npm ci)
 ```
 
-Then add it to your own project with `npm install /path/to/bloodbox/sdk/typescript`.
+Then add it to your own project with `npm install /path/to/smortbox/sdk/typescript`.
 
 ```ts
-import { Bloodbox } from "bloodbox";
+import { Smortbox } from "smortbox";
 
-const sandbox = await new Bloodbox().create({ name: "demo", timeout_minutes: 10 });
+const sandbox = await new Smortbox().create({ name: "demo", timeout_minutes: 10 });
 console.log((await sandbox.run("node -p '6 * 7'")).stdout);
 const [copy] = await sandbox.fork();
 await sandbox.delete();
@@ -48,15 +47,15 @@ await sandbox.delete();
 
 ## AI agents (MCP)
 
-The Python package includes `bloodbox-mcp`. It lets an agent create sandboxes, run commands, edit files, start
+The Python package includes `smortbox-mcp`. It lets an agent create sandboxes, run commands, edit files, start
 servers and share them. Add it to your agent's settings:
 
 ```json
 {
   "mcpServers": {
-    "bloodbox": {
-      "command": "/path/to/venv/bin/bloodbox-mcp",
-      "env": { "BLOODBOX_URL": "http://127.0.0.1:8080", "BLOODBOX_API_KEY": "..." }
+    "smortbox": {
+      "command": "/path/to/venv/bin/smortbox-mcp",
+      "env": { "SMORTBOX_URL": "http://127.0.0.1:8080", "SMORTBOX_API_KEY": "..." }
     }
   }
 }
@@ -66,6 +65,6 @@ servers and share them. Add it to your agent's settings:
 
 ## Test
 
-`sdk/test.sh path/to/bloodbox` starts a server with the fake backend and tests both clients and the MCP server.
+`sdk/test.sh path/to/smortbox` starts a server with the fake backend and tests both clients and the MCP server.
 
 `sdk/real.sh` uses them with real sandboxes on a running server.

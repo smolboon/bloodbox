@@ -1,4 +1,4 @@
-# Extend bloodbox
+# Extend smortbox
 
 ## Add an image
 
@@ -7,7 +7,7 @@ is to start from the default image, which has everything a sandbox needs:
 
 ```dockerfile
 # images/data/Dockerfile
-FROM bloodbox:default
+FROM smortbox:default
 RUN python3 -m venv /home/sandbox/venv && /home/sandbox/venv/bin/pip install pandas
 ENV PATH=/home/sandbox/venv/bin:$PATH
 ```
@@ -19,13 +19,11 @@ Build it:
 deploy/build-image.sh data images/data
 
 # Firecracker backend
-agent=rust/target/$(uname -m)-unknown-linux-musl/release/bloodbox-agent
-sudo deploy/build-image.sh data images/data "$agent" /var/lib/bloodbox/images
+agent=rust/target/$(uname -m)-unknown-linux-musl/release/smortbox-agent
+sudo deploy/build-image.sh data images/data "$agent" /var/lib/smortbox/images
 ```
 
-With the Blood version, use `agent=bloodbox-agent`.
-
-Then use it with `bloodbox create --image data`. No restart is needed. For bigger Firecracker
+Then use it with `smortbox create --image data`. No restart is needed. For bigger Firecracker
 disks, put the size after `sudo`: `sudo DISK_MB=8192 deploy/build-image.sh ...`.
 
 To start from another image, it needs `/bin/sh` and a user with ID 1000. Terminals need `setsid` from
@@ -58,7 +56,7 @@ expiry, clean-up, commands, files, the API and the website work without changes.
 `scripts/e2e.sh` tests a running server that has room for five sandboxes and none yet:
 
 ```sh
-BLOODBOX_API_KEY=... scripts/e2e.sh docker
+SMORTBOX_API_KEY=... scripts/e2e.sh docker
 ```
 
 For a new backend, start from the `docker` checks. Two of them only fit Docker: the number of CPUs, and
@@ -75,14 +73,14 @@ Commands and files go through the agent in each sandbox. To add an action:
 
 Firecracker images contain the agent, so rebuild them afterwards. Snapshots and paused sandboxes keep the
 old agent, so the server should still understand its answers. Docker sandboxes use the binary from
-`BLOODBOX_AGENT`, so rebuilding that is enough.
+`SMORTBOX_AGENT`, so rebuilding that is enough.
 
 ## Use the API
 
 For Python, TypeScript and AI agents, there are [SDKs](../sdk/README.md).
 
 Everything the website does is available over HTTP. Send
-`Authorization: Bearer $BLOODBOX_API_KEY` with every request. Only `GET /healthz`, which shows that the
+`Authorization: Bearer $SMORTBOX_API_KEY` with every request. Only `GET /healthz`, which shows that the
 server is up, works without it.
 
 | Action | Route | Body |

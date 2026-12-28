@@ -1,26 +1,21 @@
-# Bloodbox v0.1 design
+# Smortbox Architecture & Design
 
-This is a proof of concept, not a production service. There are two versions, in Rust and in Blood, and both
-follow this design. File names below are those of the Rust version.
+Smortbox is an open-source cloud computer and multi-harness AI agent platform written in `#![forbid(unsafe_code)]` Rust (`smortbox`, `smortbox-agent`, `smortbox-cloud`, `smortbox-runner`) with a native desktop cockpit powered by [Mail-0/BloodUI](https://github.com/Mail-0/BloodUI) (`smortbox-desktop`).
 
 ## Goal
 
-A small open source sandbox that you host yourself. An AI agent or a person gets a private Linux
-microVM, runs code in it, and deletes it.
-
-The project also tests two things: how Blood compares with Rust for the same system, and what seven AI
-code reviewers catch, miss or get wrong on the same pull requests.
+Give every AI agent its own hardware-isolated Firecracker microVM (like InstaBox) and let developers orchestrate any coding agent harness locally, in Git worktrees, or in cloud microVMs with live Local ↔ Cloud Teleport (like Cloudroom).
 
 ## Decisions
 
 | Question | Decision |
 |---|---|
-| Host | One Linux server with KVM |
-| Isolation | One Firecracker microVM per sandbox. Docker containers are for development only. |
-| Users | One admin with one API key |
-| Website | A public landing page and a private control panel, made on the server. Only the terminal page needs JavaScript. |
-| Internet in sandboxes | On by default, with limits |
-| Languages | Everything is written twice, in Rust and in Blood. Firecracker and Linux are used as they are. |
+| Host | Linux KVM server(s) running `smortbox` (`smortbox-node`), orchestrated by `smortbox-cloud` |
+| Isolation | One Firecracker microVM per sandbox. Docker containers are for local development only. |
+| Users & Multi-Tenancy | Single-key self-hosted mode (`smortbox`), or multi-tenant Orgs/RBAC/Scoped `sbk_...` keys/Agent Self-Signup (`smortbox-cloud`) |
+| UI & Cockpit | Server-rendered admin panel (`/app`), `smortbox top` TUI, and native BloodUI Desktop Cockpit (`rust/desktop`) |
+| Internet in sandboxes | On by default with nftables closed-network rules; optional `allow_hosts` + AES-256-GCM encrypted `sbsec_...` proxy secrets |
+| Languages | Rust for server, agent, control plane, and multi-harness runner; BloodUI (Bloodlang + `gpui-compat`) for the native desktop cockpit |
 
 ## Parts
 

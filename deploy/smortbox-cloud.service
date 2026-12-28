@@ -1,0 +1,62 @@
+[Unit]
+Description=Smortbox Cloud multi-tenant control plane and hosted MCP server
+Documentation=https://smortbox.dev/llms.txt
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/smortbox-cloud
+
+[Service]
+Type=simple
+User=smortbox
+Group=smortbox
+
+# Safe defaults overridden by /etc/smortbox/cloud.env.
+# Required in cloud.env for production:
+#   SMORTBOX_CLOUD_MASTER_KEY=<64-char hex AES-256-GCM key>
+#   SMORTBOX_CLOUD_NODE_TOKEN=<shared secret for smortbox-node fleet auth>
+Environment="SMORTBOX_CLOUD_HOST=127.0.0.1"
+Environment="SMORTBOX_CLOUD_PORT=8090"
+Environment="SMORTBOX_CLOUD_DB=/var/lib/smortbox-cloud/cloud.db"
+EnvironmentFile=/etc/smortbox/cloud.env
+
+StateDirectory=smortbox-cloud
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/smortbox-cloud
+ExecStart=/usr/local/bin/smortbox-cloud serve \
+    --host ${SMORTBOX_CLOUD_HOST} \
+    --port ${SMORTBOX_CLOUD_PORT} \
+    --db ${SMORTBOX_CLOUD_DB}
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+KillMode=mixed
+LimitNOFILE=65536
+
+# Hardening — control plane runs completely unprivileged with no device access.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/smortbox-cloud
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+DevicePolicy=closed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

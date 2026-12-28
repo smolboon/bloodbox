@@ -1,13 +1,13 @@
 //! The HTML of the website. These functions only turn what they get into pages.
 
-use bloodbox_agent::protocol::Process;
 use maud::{DOCTYPE, Html, html};
+use smortbox_agent::protocol::Process;
 
 use crate::live::Output;
 use crate::sandboxes::{CommandResult, DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES, ServerInfo};
 use crate::store::{Sandbox, Snapshot, State as SandboxState};
 
-const REPOSITORY: &str = "https://github.com/tonychang04/bloodbox";
+const REPOSITORY: &str = "https://github.com/smolboon/smortbox";
 
 fn page(title: &str, signed_in: bool, body: &Html) -> Html {
     html! {
@@ -22,7 +22,7 @@ fn page(title: &str, signed_in: bool, body: &Html) -> Html {
             }
             body {
                 header.top {
-                    a.logo href="/" { "bloodbox" }
+                    a.logo href="/" { "smortbox" }
                     nav {
                         a href=(REPOSITORY) { "GitHub" }
                         @if signed_in {
@@ -45,21 +45,21 @@ pub(super) fn error(message: &str) -> Html {
         p.notice role="alert" { (message) }
         p { a href="/app" { "Back to your sandboxes" } }
     };
-    page("Error · bloodbox", false, &body)
+    page("Error · smortbox", false, &body)
 }
 
 pub(super) fn landing() -> Html {
     let example = r#"curl -X POST https://your-server/v1/sandboxes \
-  -H "Authorization: Bearer $BLOODBOX_API_KEY" -d '{"name":"demo"}'
+  -H "Authorization: Bearer $SMORTBOX_API_KEY" -d '{"name":"demo"}'
 
 curl -X POST https://your-server/v1/sandboxes/$ID/exec \
-  -H "Authorization: Bearer $BLOODBOX_API_KEY" \
+  -H "Authorization: Bearer $SMORTBOX_API_KEY" \
   -d '{"command":"python3 -c \"print(6 * 7)\""}'"#;
     let body = html! {
         section.hero {
             h1 { "Run code you don't trust on a server you own" }
             p.lead {
-                "bloodbox gives each AI agent its own Linux microVM. Start one, run commands in it, "
+                "smortbox gives each AI agent its own Linux microVM. Start one, run commands in it, "
                 "then throw it away."
             }
             p.actions {
@@ -87,13 +87,13 @@ curl -X POST https://your-server/v1/sandboxes/$ID/exec \
             }
             div {
                 h2 { "More from one server" }
-                p { "Idle sandboxes use little memory, so bloodbox can promise more than the server has." }
+                p { "Idle sandboxes use little memory, so smortbox can promise more than the server has." }
             }
         }
-        p.small { "bloodbox is an experiment. Don't use it for anything that matters yet." }
+        p.small { "smortbox is an experiment. Don't use it for anything that matters yet." }
     };
     page(
-        "bloodbox: self-hosted sandboxes for AI agents",
+        "smortbox: self-hosted sandboxes for AI agents",
         false,
         &body,
     )
@@ -107,12 +107,12 @@ pub(super) fn login(problem: Option<&str>) -> Html {
             form.stack method="post" action="/login" {
                 label for="key" { "API key" }
                 input #key type="password" name="key" required autofocus autocomplete="current-password";
-                p.small { "The value of " code { "BLOODBOX_API_KEY" } " on your server." }
+                p.small { "The value of " code { "SMORTBOX_API_KEY" } " on your server." }
                 button { "Sign in" }
             }
         }
     };
-    page("Sign in · bloodbox", false, &body)
+    page("Sign in · smortbox", false, &body)
 }
 
 pub(super) fn overview(info: &ServerInfo, all: &[Sandbox], snapshots: &[Snapshot]) -> Html {
@@ -182,7 +182,7 @@ pub(super) fn overview(info: &ServerInfo, all: &[Sandbox], snapshots: &[Snapshot
             }
         }
     };
-    page("Sandboxes · bloodbox", true, &body)
+    page("Sandboxes · smortbox", true, &body)
 }
 
 fn usage(info: &ServerInfo) -> Html {
@@ -328,7 +328,7 @@ pub(super) fn sandbox(
             p.small { "This deletes its files too, and can't be undone." }
         }
     };
-    page(&format!("{} · bloodbox", display_name(found)), true, &body)
+    page(&format!("{} · smortbox", display_name(found)), true, &body)
 }
 
 fn output(result: &CommandResult) -> Html {
@@ -439,7 +439,7 @@ pub(super) fn terminal(found: &Sandbox) -> Html {
         script src="/addon-fit.js" {}
         script src="/terminal.js" {}
     };
-    let title = format!("Terminal of {} · bloodbox", display_name(found));
+    let title = format!("Terminal of {} · smortbox", display_name(found));
     page(&title, true, &body)
 }
 
@@ -458,7 +458,7 @@ pub(super) fn process(found: &Sandbox, shown: &Output) -> Html {
             }
         }
     };
-    page("Background program · bloodbox", true, &body)
+    page("Background program · smortbox", true, &body)
 }
 
 fn badge(state: SandboxState) -> Html {

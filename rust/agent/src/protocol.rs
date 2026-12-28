@@ -16,8 +16,10 @@ pub const SETUP_PORT: u32 = 1000;
 pub const PROXY_PORT: u16 = 3128;
 /// The vsock port of the same proxy on the server's side.
 pub const PROXY_VSOCK_PORT: u32 = 1080;
-/// The largest file that can be read or written.
+/// The largest file that can be read or written in a single message.
 pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
+/// The largest chunk transferred per streaming file message.
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// How much of stdout and of stderr is kept.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// The most output of a background program in one answer.
@@ -35,6 +37,18 @@ pub enum Request {
     },
     WriteFile {
         path: String,
+    },
+    /// Reads a slice of a file at `offset`, enabling streaming large files beyond 5 MB.
+    ReadFileChunk {
+        path: String,
+        offset: u64,
+        max_bytes: u32,
+    },
+    /// Writes a chunk at `offset`, creating/truncating on the first chunk.
+    WriteFileChunk {
+        path: String,
+        offset: u64,
+        truncate: bool,
     },
     ListFiles {
         path: String,
@@ -66,6 +80,41 @@ pub enum Request {
     /// carries that program's bytes.
     Connect {
         port: u16,
+    },
+    /// Drives the graphical desktop (`agent-browser` / `android` templates).
+    Desktop(DesktopAction),
+    /// Controls or forwards API requests to Blood Browser inside the sandbox.
+    Browser(BrowserAction),
+}
+
+/// Computer-use and desktop control operations executed inside the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DesktopAction {
+    Start { width: u16, height: u16 },
+    Stop,
+    Screenshot,
+    Click { x: i32, y: i32, button: u8 },
+    Type { text: String },
+    Key { key: String },
+    Scroll { dx: i32, dy: i32 },
+}
+
+/// Headless Blood Browser lifecycle and loopback HTTP API actions executed inside the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserAction {
+    Start {
+        #[serde(default)]
+        modes: Vec<String>,
+    },
+    Stop,
+    Status,
+    Request {
+        method: String,
+        path: String,
+        #[serde(default)]
+        content_type: Option<String>,
     },
 }
 
@@ -104,8 +153,12 @@ pub struct Address {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
-    /// Run with `/bin/sh -c`.
+    /// Run with `/bin/sh -c` when `argv` is empty.
+    #[serde(default)]
     pub command: String,
+    /// When non-empty, executes `argv[0]` directly without a shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_seconds: u32,
@@ -125,6 +178,11 @@ pub enum Response {
     },
     /// The body is the file.
     File,
+    /// The body is one chunk of a streamed file.
+    FileChunk {
+        eof: bool,
+        total_bytes: u64,
+    },
     Written,
     Files {
         entries: Vec<FileEntry>,
@@ -138,6 +196,18 @@ pub enum Response {
         process: Process,
         /// Where the body starts. Later than what was asked for if older output is gone.
         offset: u64,
+    },
+    /// Result of a desktop action; for `Screenshot`, the body carries PNG bytes.
+    Desktop {
+        ok: bool,
+        details: String,
+    },
+    /// Result of a Blood Browser action or forwarded HTTP request; the body carries the payload.
+    Browser {
+        ok: bool,
+        status: u16,
+        content_type: String,
+        details: String,
     },
     /// From here on, the connection carries something else.
     Started,

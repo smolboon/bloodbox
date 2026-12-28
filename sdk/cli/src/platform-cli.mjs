@@ -1,0 +1,1797 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { DEFAULT_API_URL } from "./mcp-init.mjs";
+import { detectSkillTargets } from "./skills.mjs";
+
+export const DEFAULT_NODE_URL = "http://127.0.0.1:8080";
+export const DEFAULT_CLOUD_URL = DEFAULT_API_URL;
+export const DEFAULT_LOCAL_CLOUD_URL = "http://127.0.0.1:8090";
+export const DEFAULT_RUNNER_URL = "http://127.0.0.1:8095";
+
+const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const VALID_TELEPORT_MODES = new Set(["cloud", "local", "worktree"]);
+const VALID_MEMBER_ROLES = new Set(["owner", "admin", "member"]);
+const BROWSER_OP_MAP = new Map([
+  ["render", "render"],
+  ["markdown", "markdown"],
+  ["md", "markdown"],
+  ["html", "html"],
+  ["text", "text"],
+  ["links", "links"],
+  ["metadata", "metadata"],
+  ["meta", "metadata"],
+  ["tables", "tables"],
+  ["extract", "extract"],
+  ["eval", "evaluate"],
+  ["evaluate", "evaluate"],
+  ["screenshot", "screenshot"],
+  ["shot", "screenshot"],
+  ["pdf", "pdf"],
+]);
+const BINARY_BROWSER_OPS = new Set(["screenshot", "pdf"]);
+
+function credentialsFilePath(homeDir) {
+  return path.join(path.resolve(homeDir), ".config", "smortbox", "credentials.json");
+}
+
+function readSavedCredentials(homeDir) {
+  const filePath = credentialsFilePath(homeDir);
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function validateUrl(rawUrl, label = "URL") {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`invalid ${label}: ${rawUrl}`);
+  }
+  const local = parsed.protocol === "http:" && LOCAL_HOSTS.has(parsed.hostname);
+  if (parsed.protocol !== "https:" && !local) {
+    throw new Error(
+      `${label} must start with https:// (or http://localhost / http://127.0.0.1), got ${rawUrl}`,
+    );
+  }
+  return rawUrl.replace(/\/+$/, "");
+}
+
+function parseFlagValue(args, index, flag) {
+  const arg = args[index];
+  const eq = arg.indexOf("=");
+  if (eq !== -1) {
+    const value = arg.slice(eq + 1);
+    if (!value) throw new Error(`${flag} requires a value`);
+    return { value, consumed: 0 };
+  }
+  const next = args[index + 1];
+  if (next === undefined || next.startsWith("-")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return { value: next, consumed: 1 };
+}
+
+function matchFlag(arg, ...names) {
+  for (const name of names) {
+    if (arg === name || arg.startsWith(`${name}=`)) return name;
+  }
+  return null;
+}
+
+function parsePositiveInt(raw, flag) {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
+    throw new Error(`${flag} must be a positive integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
+function parsePositiveFloat(raw, flag) {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${flag} must be a positive number, got "${raw}"`);
+  }
+  return parsed;
+}
+
+function parseCsvList(raw) {
+  return String(raw)
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function resolveCloudAuth({ apiKey, cloudUrl, homeDir, env }) {
+  const saved = readSavedCredentials(homeDir);
+  const resolvedKey = apiKey ?? env.SMORTBOX_API_KEY ?? saved?.api_key ?? "";
+  const rawUrl = cloudUrl || env.SMORTBOX_CLOUD_URL || env.SMORTBOX_URL || saved?.url || DEFAULT_CLOUD_URL;
+  return {
+    baseUrl: validateUrl(rawUrl, "cloud URL"),
+    apiKey: resolvedKey,
+  };
+}
+
+function resolveRunnerAuth({ apiKey, runnerUrl, homeDir, env }) {
+  const saved = readSavedCredentials(homeDir);
+  const resolvedKey = apiKey ?? env.SMORTBOX_RUNNER_TOKEN ?? env.SMORTBOX_API_KEY ?? saved?.api_key ?? "";
+  const rawUrl = runnerUrl || env.SMORTBOX_RUNNER_URL || DEFAULT_RUNNER_URL;
+  return {
+    baseUrl: validateUrl(rawUrl, "runner URL"),
+    apiKey: resolvedKey,
+  };
+}
+
+function extractErrorMessage(data, fallback) {
+  if (!data || typeof data !== "object") return fallback;
+  if (data.error && typeof data.error === "object") {
+    const code = data.error.code ? `[${data.error.code}] ` : "";
+    return `${code}${data.error.message || fallback}`;
+  }
+  if (typeof data.error === "string") return data.error;
+  if (typeof data.message === "string") {
+    const code = data.code ? `[${data.code}] ` : "";
+    return `${code}${data.message}`;
+  }
+  return fallback;
+}
+
+async function apiJson({ baseUrl, method, apiPath, apiKey, body, requireAuth = false, headers = {} }) {
+  if (requireAuth && !apiKey) {
+    throw new Error(
+      "missing API key: set SMORTBOX_API_KEY, pass --api-key, or run `smortbox login`",
+    );
+  }
+  const reqHeaders = {
+    Accept: "application/json",
+    ...headers,
+  };
+  if (apiKey) {
+    reqHeaders.Authorization = `Bearer ${apiKey}`;
+    reqHeaders["X-API-Key"] = apiKey;
+  }
+  let payload;
+  if (body !== undefined) {
+    reqHeaders["Content-Type"] = "application/json";
+    const cleaned = {};
+    for (const [k, v] of Object.entries(body)) {
+      if (v !== undefined) cleaned[k] = v;
+    }
+    payload = JSON.stringify(cleaned);
+  }
+
+  const response = await fetch(`${baseUrl}${apiPath}`, {
+    method,
+    headers: reqHeaders,
+    body: payload,
+    redirect: "manual",
+  });
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`refused unexpected HTTP ${response.status} redirect from ${baseUrl}${apiPath}`);
+  }
+
+  const text = await response.text();
+  let data = {};
+  if (text.trim()) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { message: text.trim() };
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `request ${method} ${apiPath} failed (${response.status}): ${extractErrorMessage(data, response.statusText)}`,
+    );
+  }
+  return data;
+}
+
+async function apiRaw({
+  baseUrl,
+  method,
+  apiPath,
+  apiKey,
+  body,
+  requireAuth = false,
+  headers = {},
+  accept = "*/*",
+}) {
+  if (requireAuth && !apiKey) {
+    throw new Error(
+      "missing API key: set SMORTBOX_API_KEY, pass --api-key, or run `smortbox login`",
+    );
+  }
+  const reqHeaders = {
+    Accept: accept,
+    ...headers,
+  };
+  if (apiKey) {
+    reqHeaders.Authorization = `Bearer ${apiKey}`;
+    reqHeaders["X-API-Key"] = apiKey;
+  }
+  let payload;
+  if (body !== undefined) {
+    reqHeaders["Content-Type"] = "application/json";
+    const cleaned = {};
+    for (const [k, v] of Object.entries(body)) {
+      if (v !== undefined) cleaned[k] = v;
+    }
+    payload = JSON.stringify(cleaned);
+  }
+
+  const response = await fetch(`${baseUrl}${apiPath}`, {
+    method,
+    headers: reqHeaders,
+    body: payload,
+    redirect: "manual",
+  });
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`refused unexpected HTTP ${response.status} redirect from ${baseUrl}${apiPath}`);
+  }
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+  const contentType = response.headers.get("content-type") || "";
+
+  if (!response.ok) {
+    const text = buffer.toString("utf8");
+    let data = {};
+    if (text.trim()) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { message: text.trim() };
+      }
+    }
+    throw new Error(
+      `request ${method} ${apiPath} failed (${response.status}): ${extractErrorMessage(data, response.statusText)}`,
+    );
+  }
+
+  return { buffer, contentType };
+}
+
+async function resolveDefaultOrgId({ baseUrl, apiKey, explicitOrg }) {
+  if (explicitOrg) return explicitOrg;
+  try {
+    const usage = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: "/v1/usage",
+      apiKey,
+      requireAuth: true,
+    });
+    if (usage && typeof usage.org_id === "string" && usage.org_id) {
+      return usage.org_id;
+    }
+  } catch {
+    // Fall back to /v1/orgs lookup below.
+  }
+  const orgsRes = await apiJson({
+    baseUrl,
+    method: "GET",
+    apiPath: "/v1/orgs",
+    apiKey,
+    requireAuth: true,
+  });
+  const list = Array.isArray(orgsRes) ? orgsRes : (orgsRes.orgs ?? []);
+  const first = list[0];
+  if (first && (first.id || first.slug)) {
+    return first.id || first.slug;
+  }
+  throw new Error("could not determine organization ID; pass --org <id>");
+}
+
+// ---------------------------------------------------------------------------
+// 1. smortbox ssh <sandbox-id>
+// ---------------------------------------------------------------------------
+
+export function sshHelpText() {
+  return `Usage: smortbox ssh <sandbox-id> [options]
+
+Mint a short-lived Ed25519-signed SSH / Connect token via smortbox-cloud.
+
+Options:
+  --cloud-url <url>     Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --ttl <seconds>       Token TTL in seconds (default: 900, max: 3600)
+  --principal <user>    SSH principal username (default: root)
+  --print-only          Print token, expiry, and ready-to-run ssh command only
+  --api-key <key>       Override SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+`;
+}
+
+export async function runSshCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(sshHelpText());
+    return 0;
+  }
+
+  let sandboxId;
+  let cloudUrl;
+  let ttl = 900;
+  let principal = "root";
+  let printOnly = false;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      stdout.write(sshHelpText());
+      return 0;
+    }
+    if (arg === "--print-only") {
+      printOnly = true;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--cloud-url", "--url")) {
+      const parsed = parseFlagValue(args, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--ttl", "--ttl-seconds")) {
+      const parsed = parseFlagValue(args, i, "--ttl");
+      ttl = parsePositiveInt(parsed.value, "--ttl");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--principal")) {
+      const parsed = parseFlagValue(args, i, "--principal");
+      principal = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(args, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(args, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for ssh: ${arg}`);
+    } else if (!sandboxId) {
+      sandboxId = arg;
+    } else {
+      throw new Error(`unexpected argument for ssh: ${arg}`);
+    }
+  }
+
+  if (!sandboxId) {
+    throw new Error("missing <sandbox-id> (usage: smortbox ssh <sandbox-id>)");
+  }
+
+  const { baseUrl, apiKey: key } = resolveCloudAuth({ apiKey, cloudUrl, homeDir, env });
+  const data = await apiJson({
+    baseUrl,
+    method: "POST",
+    apiPath: `/v1/sandboxes/${encodeURIComponent(sandboxId)}/ssh-token`,
+    apiKey: key,
+    requireAuth: true,
+    body: {
+      ttl_seconds: ttl,
+      principal,
+    },
+  });
+
+  if (jsonOut) {
+    stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return 0;
+  }
+
+  const effectivePrincipal = data.principal || principal;
+  const sshCommand = data.ssh_command || `ssh ${effectivePrincipal}@${sandboxId}`;
+  stdout.write(`Sandbox:     ${data.sandbox_id || sandboxId}\n`);
+  stdout.write(`Principal:   ${effectivePrincipal}\n`);
+  stdout.write(`Token:       ${data.token}\n`);
+  stdout.write(`Expires:     ${data.expires_at}\n`);
+  if (data.connect_url) {
+    stdout.write(`Connect URL: ${data.connect_url}\n`);
+  }
+  stdout.write(`SSH Command: ${sshCommand}\n`);
+  if (printOnly) {
+    stdout.write(`(print-only mode: copy and run the SSH command above)\n`);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 2. smortbox claim <code>
+// ---------------------------------------------------------------------------
+
+export function claimHelpText() {
+  return `Usage: smortbox claim <code> [options]
+
+Approve or deny an autonomous agent self-signup claim code on smortbox-cloud.
+
+Options:
+  --approve             Approve the agent claim request (default)
+  --deny                Deny the agent claim request
+  --scopes <a,b>        Comma-separated scopes to grant (narrows requested scopes)
+  --cloud-url <url>     Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --api-key <key>       Override SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+`;
+}
+
+export async function runClaimCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(claimHelpText());
+    return 0;
+  }
+
+  let code;
+  let approveFlag = false;
+  let denyFlag = false;
+  let scopes;
+  let cloudUrl;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      stdout.write(claimHelpText());
+      return 0;
+    }
+    if (arg === "--approve") {
+      approveFlag = true;
+    } else if (arg === "--deny") {
+      denyFlag = true;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--scopes", "--scope")) {
+      const parsed = parseFlagValue(args, i, "--scopes");
+      const items = parseCsvList(parsed.value);
+      scopes = scopes ? [...scopes, ...items] : items;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cloud-url", "--url")) {
+      const parsed = parseFlagValue(args, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(args, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(args, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for claim: ${arg}`);
+    } else if (!code) {
+      code = arg;
+    } else {
+      throw new Error(`unexpected argument for claim: ${arg}`);
+    }
+  }
+
+  if (approveFlag && denyFlag) {
+    throw new Error("cannot specify both --approve and --deny");
+  }
+  if (!code) {
+    throw new Error("missing <code> (usage: smortbox claim <code> [--approve | --deny])");
+  }
+
+  const decision = denyFlag ? "deny" : "approve";
+  const { baseUrl, apiKey: key } = resolveCloudAuth({ apiKey, cloudUrl, homeDir, env });
+  const data = await apiJson({
+    baseUrl,
+    method: "POST",
+    apiPath: "/v1/agent-auth/claim",
+    apiKey: key,
+    requireAuth: true,
+    body: {
+      code,
+      decision,
+      scopes,
+    },
+  });
+
+  if (jsonOut) {
+    stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return 0;
+  }
+
+  const granted = Array.isArray(data.granted_scopes) && data.granted_scopes.length > 0
+    ? data.granted_scopes.join(", ")
+    : "none";
+  stdout.write(`Claim Code:     ${data.code || code}\n`);
+  stdout.write(`Status:         ${data.status || (decision === "deny" ? "denied" : "approved")}\n`);
+  if (data.org_id) {
+    stdout.write(`Organization:   ${data.org_id}\n`);
+  }
+  stdout.write(`Granted Scopes: ${granted}\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 3. smortbox org <usage|credits|audit|keys|members>
+// ---------------------------------------------------------------------------
+
+export function orgHelpText() {
+  return `Usage: smortbox org <subcommand> [options]
+
+Manage your Smortbox Cloud organization, billing credits, keys, members, and audit logs.
+
+Subcommands:
+  usage                 Show plan limits, credit balance, and active machines
+  credits               Show balance or add prepaid credits with --amount-usd <n>
+  audit                 Inspect immutable organization audit logs
+  keys [list|create|revoke]
+                        List, mint, or revoke scoped sbk_... API keys
+  members [list|add]    List or upsert organization team members and roles
+
+Common options:
+  --org <id>            Organization ID or slug (auto-detected if omitted)
+  --cloud-url <url>     Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --api-key <key>       Override SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+
+Subcommand options:
+  credits:  --amount-usd <n> [--description <text>] [--reference-id <id>]
+  audit:    [--action <event>] [--limit <n>]
+  keys:     create --name <name> [--scopes a,b] [--expires-in <seconds>]
+            revoke <key-id>
+  members:  add --role <owner|admin|member> [--email <addr>] [--user-id <id>] [--name <name>]
+`;
+}
+
+export async function runOrgCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(orgHelpText());
+    return 0;
+  }
+
+  const subcommand = args[0];
+  const rest = args.slice(1);
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    stdout.write(orgHelpText());
+    return 0;
+  }
+
+  let org;
+  let cloudUrl;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+
+  // Subcommand-specific options
+  let amountUsd;
+  let description;
+  let referenceId;
+  let actionFilter;
+  let limit;
+  let keyName;
+  let scopes;
+  let expiresIn;
+  let role;
+  let email;
+  let userId;
+  let memberName;
+  const positional = [];
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--org")) {
+      const parsed = parseFlagValue(rest, i, "--org");
+      org = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cloud-url", "--url")) {
+      const parsed = parseFlagValue(rest, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(rest, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(rest, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--amount-usd", "--amount")) {
+      const parsed = parseFlagValue(rest, i, "--amount-usd");
+      amountUsd = parsePositiveFloat(parsed.value, "--amount-usd");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--description")) {
+      const parsed = parseFlagValue(rest, i, "--description");
+      description = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--reference-id")) {
+      const parsed = parseFlagValue(rest, i, "--reference-id");
+      referenceId = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--action")) {
+      const parsed = parseFlagValue(rest, i, "--action");
+      actionFilter = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--limit")) {
+      const parsed = parseFlagValue(rest, i, "--limit");
+      limit = parsePositiveInt(parsed.value, "--limit");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--name")) {
+      const parsed = parseFlagValue(rest, i, "--name");
+      keyName = parsed.value;
+      memberName = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--scopes", "--scope")) {
+      const parsed = parseFlagValue(rest, i, "--scopes");
+      const items = parseCsvList(parsed.value);
+      scopes = scopes ? [...scopes, ...items] : items;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--expires-in", "--expires-in-seconds")) {
+      const parsed = parseFlagValue(rest, i, "--expires-in");
+      expiresIn = parsePositiveInt(parsed.value, "--expires-in");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--role")) {
+      const parsed = parseFlagValue(rest, i, "--role");
+      role = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--email")) {
+      const parsed = parseFlagValue(rest, i, "--email");
+      email = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--user-id")) {
+      const parsed = parseFlagValue(rest, i, "--user-id");
+      userId = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for org ${subcommand}: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const { baseUrl, apiKey: key } = resolveCloudAuth({ apiKey, cloudUrl, homeDir, env });
+
+  if (subcommand === "usage") {
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: "/v1/usage",
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const balance = typeof data.credit_balance_usd === "number"
+      ? `$${data.credit_balance_usd.toFixed(2)}`
+      : "$0.00";
+    stdout.write(`Organization: ${data.org_id}\n`);
+    stdout.write(`Plan:         ${data.plan}\n`);
+    stdout.write(`Credits:      ${balance}\n`);
+    stdout.write(`Machines:     ${data.running_machines ?? 0} running / ${data.total_machines ?? 0} total\n`);
+    if (data.totals && typeof data.totals.total_cost_usd === "number") {
+      stdout.write(`Metered Spend: $${data.totals.total_cost_usd.toFixed(4)}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "credits") {
+    if (amountUsd !== undefined) {
+      const data = await apiJson({
+        baseUrl,
+        method: "POST",
+        apiPath: "/v1/billing/credits",
+        apiKey: key,
+        requireAuth: true,
+        body: {
+          amount_usd: amountUsd,
+          description,
+          reference_id: referenceId,
+        },
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      const newBalance = typeof data.balance_usd === "number"
+        ? `$${data.balance_usd.toFixed(2)}`
+        : "updated";
+      stdout.write(`Added Credits: $${amountUsd.toFixed(2)}\n`);
+      stdout.write(`New Balance:   ${newBalance}\n`);
+      return 0;
+    }
+
+    const usage = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: "/v1/usage",
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(usage, null, 2)}\n`);
+      return 0;
+    }
+    const balance = typeof usage.credit_balance_usd === "number"
+      ? `$${usage.credit_balance_usd.toFixed(2)}`
+      : "$0.00";
+    stdout.write(`Organization: ${usage.org_id}\n`);
+    stdout.write(`Plan:         ${usage.plan}\n`);
+    stdout.write(`Balance:      ${balance}\n`);
+    const ledger = Array.isArray(usage.recent_ledger) ? usage.recent_ledger : [];
+    for (const entry of ledger) {
+      const delta = typeof entry.delta_usd === "number" ? entry.delta_usd.toFixed(2) : String(entry.delta_usd ?? "");
+      stdout.write(`  ${entry.created_at ?? ""}  ${entry.kind ?? "ledger"}  $${delta}  ${entry.description ?? ""}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "audit") {
+    const orgId = await resolveDefaultOrgId({ baseUrl, apiKey: key, explicitOrg: org });
+    const params = new URLSearchParams();
+    if (actionFilter) params.set("action", actionFilter);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const suffix = params.size > 0 ? `?${params.toString()}` : "";
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/orgs/${encodeURIComponent(orgId)}/audit-logs${suffix}`,
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const entries = Array.isArray(data)
+      ? data
+      : (data.audit_logs ?? data.logs ?? data.events ?? []);
+    stdout.write(`Audit Logs (${orgId}): ${entries.length} entries\n`);
+    for (const entry of entries) {
+      const target = entry.target_id ? ` target=${entry.target_id}` : "";
+      stdout.write(`  ${entry.created_at ?? ""}  ${entry.action}  actor=${entry.actor ?? "unknown"}${target}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "keys") {
+    const action = positional[0] || "list";
+    if (action === "list" || action === "ls") {
+      const data = await apiJson({
+        baseUrl,
+        method: "GET",
+        apiPath: "/v1/keys",
+        apiKey: key,
+        requireAuth: true,
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      const list = Array.isArray(data) ? data : (data.keys ?? []);
+      stdout.write(`API Keys: ${list.length}\n`);
+      for (const item of list) {
+        const keyScopes = Array.isArray(item.scopes) ? item.scopes.join(",") : "";
+        const status = item.revoked_at ? "revoked" : "active";
+        stdout.write(`  ${item.id}  ${item.name}  [${status}]  scopes=${keyScopes}\n`);
+      }
+      return 0;
+    }
+    if (action === "create") {
+      if (!keyName) {
+        throw new Error("org keys create requires --name <name>");
+      }
+      const data = await apiJson({
+        baseUrl,
+        method: "POST",
+        apiPath: "/v1/keys",
+        apiKey: key,
+        requireAuth: true,
+        body: {
+          name: keyName,
+          scopes: scopes && scopes.length > 0 ? scopes : ["*"],
+          expires_in_seconds: expiresIn,
+        },
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      stdout.write(`Key ID:  ${data.key?.id ?? ""}\n`);
+      stdout.write(`Name:    ${data.key?.name ?? keyName}\n`);
+      stdout.write(`API Key: ${data.api_key}\n`);
+      return 0;
+    }
+    if (action === "revoke" || action === "rm" || action === "delete") {
+      const keyId = positional[1];
+      if (!keyId) {
+        throw new Error("org keys revoke requires <key-id>");
+      }
+      const data = await apiJson({
+        baseUrl,
+        method: "DELETE",
+        apiPath: `/v1/keys/${encodeURIComponent(keyId)}`,
+        apiKey: key,
+        requireAuth: true,
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      stdout.write(`Revoked key ${keyId}\n`);
+      return 0;
+    }
+    throw new Error(`unknown org keys action: ${action} (expected list, create, or revoke)`);
+  }
+
+  if (subcommand === "members") {
+    const orgId = await resolveDefaultOrgId({ baseUrl, apiKey: key, explicitOrg: org });
+    const action = positional[0] || (role ? "add" : "list");
+    if (action === "list" || action === "ls") {
+      const data = await apiJson({
+        baseUrl,
+        method: "GET",
+        apiPath: `/v1/orgs/${encodeURIComponent(orgId)}/members`,
+        apiKey: key,
+        requireAuth: true,
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      const members = Array.isArray(data) ? data : (data.members ?? []);
+      stdout.write(`Members (${orgId}): ${members.length}\n`);
+      for (const m of members) {
+        stdout.write(`  ${m.user_id ?? ""}  ${m.email ?? ""}  ${m.name ?? ""}  role=${m.role}\n`);
+      }
+      return 0;
+    }
+    if (action === "add" || action === "upsert" || action === "set") {
+      if (!role || !VALID_MEMBER_ROLES.has(role)) {
+        throw new Error("org members add requires --role <owner|admin|member>");
+      }
+      if (!userId && !email) {
+        throw new Error("org members add requires --email <email> or --user-id <id>");
+      }
+      const data = await apiJson({
+        baseUrl,
+        method: "POST",
+        apiPath: `/v1/orgs/${encodeURIComponent(orgId)}/members`,
+        apiKey: key,
+        requireAuth: true,
+        body: {
+          user_id: userId,
+          email,
+          name: memberName,
+          role,
+        },
+      });
+      if (jsonOut) {
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+        return 0;
+      }
+      stdout.write(`Updated member ${data.email || data.user_id} in ${orgId}: role=${data.role}\n`);
+      return 0;
+    }
+    throw new Error(`unknown org members action: ${action} (expected list or add)`);
+  }
+
+  throw new Error(
+    `unknown org subcommand: ${subcommand} (expected usage, credits, audit, keys, or members)`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 4. smortbox teleport <thread-id> --to <cloud|local|worktree>
+// ---------------------------------------------------------------------------
+
+export function teleportHelpText() {
+  return `Usage: smortbox teleport <thread-id> --to <cloud|local|worktree> [options]
+
+Freeze a runner thread, bundle its transcript + uncommitted Git patch, and teleport it live.
+
+Options:
+  --to <mode>           Destination mode: cloud, local, or worktree
+  --runner-url <url>    Runner base URL (default: SMORTBOX_RUNNER_URL or ${DEFAULT_RUNNER_URL})
+  --workspace <path>    Target workspace path
+  --sandbox-id <id>     Existing target sandbox ID for cloud mode
+  --target-url <url>    Remote runner URL for cross-host teleport
+  --env <name>          Named cloud environment to attach
+  --export-only         Export Teleport bundle without importing into a target thread
+  --api-key <key>       Override SMORTBOX_RUNNER_TOKEN / SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+`;
+}
+
+export async function runTeleportCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(teleportHelpText());
+    return 0;
+  }
+
+  let threadId;
+  let targetMode;
+  let runnerUrl;
+  let targetWorkspacePath;
+  let targetSandboxId;
+  let targetUrl;
+  let targetEnvironmentName;
+  let exportOnly = false;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      stdout.write(teleportHelpText());
+      return 0;
+    }
+    if (arg === "--export-only") {
+      exportOnly = true;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--to", "--mode")) {
+      const parsed = parseFlagValue(args, i, "--to");
+      targetMode = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--runner-url")) {
+      const parsed = parseFlagValue(args, i, "--runner-url");
+      runnerUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--workspace", "--target-workspace")) {
+      const parsed = parseFlagValue(args, i, "--workspace");
+      targetWorkspacePath = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--sandbox-id", "--target-sandbox")) {
+      const parsed = parseFlagValue(args, i, "--sandbox-id");
+      targetSandboxId = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--target-url")) {
+      const parsed = parseFlagValue(args, i, "--target-url");
+      targetUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--env", "--environment")) {
+      const parsed = parseFlagValue(args, i, "--env");
+      targetEnvironmentName = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(args, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(args, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for teleport: ${arg}`);
+    } else if (!threadId) {
+      threadId = arg;
+    } else {
+      throw new Error(`unexpected argument for teleport: ${arg}`);
+    }
+  }
+
+  if (!threadId) {
+    throw new Error("missing <thread-id> (usage: smortbox teleport <thread-id> --to <cloud|local|worktree>)");
+  }
+  if (!exportOnly) {
+    if (!targetMode) {
+      throw new Error("teleport requires --to <cloud|local|worktree> (or --export-only)");
+    }
+    if (!VALID_TELEPORT_MODES.has(targetMode)) {
+      throw new Error(`invalid --to mode "${targetMode}" (expected cloud, local, or worktree)`);
+    }
+  } else if (targetMode && !VALID_TELEPORT_MODES.has(targetMode)) {
+    throw new Error(`invalid --to mode "${targetMode}" (expected cloud, local, or worktree)`);
+  }
+
+  const { baseUrl, apiKey: key } = resolveRunnerAuth({ apiKey, runnerUrl, homeDir, env });
+  const data = await apiJson({
+    baseUrl,
+    method: "POST",
+    apiPath: `/v1/threads/${encodeURIComponent(threadId)}/teleport`,
+    apiKey: key,
+    body: {
+      target_mode: targetMode,
+      target_workspace_path: targetWorkspacePath,
+      target_url: targetUrl,
+      target_sandbox_id: targetSandboxId,
+      target_environment_name: targetEnvironmentName,
+      export_only: exportOnly,
+    },
+  });
+
+  if (jsonOut) {
+    stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return 0;
+  }
+
+  const srcId = data.bundle?.thread?.id || threadId;
+  const target = data.target_thread;
+  stdout.write(`Source Thread: ${srcId} (state=${data.bundle?.thread?.state ?? "teleported"})\n`);
+  if (target) {
+    stdout.write(`Target Thread: ${target.id} (mode=${target.mode}, state=${target.state})\n`);
+    if (target.sandbox_id) {
+      stdout.write(`Sandbox:       ${target.sandbox_id}\n`);
+    }
+  } else {
+    stdout.write(`Exported Teleport bundle v${data.bundle?.version ?? 1} (export-only)\n`);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 5. smortbox swarm "<prompt>" --harnesses claude_code,codex
+// ---------------------------------------------------------------------------
+
+export function swarmHelpText() {
+  return `Usage: smortbox swarm "<prompt>" --harnesses claude_code,codex [options]
+
+Spawn a parallel Zerg multi-harness swarm (optionally VM-forked from a warm sandbox).
+
+Options:
+  --harnesses <a,b>     Comma-separated harnesses (e.g. claude_code,codex,opencode,pi,gemini,cursor,hermes)
+  --mode <mode>         Execution mode: cloud, worktree, or local
+  --fork-from <sbx-id>  Warm sandbox ID to live CoW-fork for parallel workers
+  --name <name>         Optional swarm display name
+  --workspace <path>    Workspace repository path
+  --model <model>       Optional model override for workers
+  --effort <level>      Reasoning effort: low, medium, high, or max
+  --image <name>        Sandbox template image when running in cloud mode
+  --cpus <n>            vCPUs per cloud swarm sandbox
+  --memory-mb <mb>      Memory in MB per cloud swarm sandbox
+  --runner-url <url>    Runner base URL (default: SMORTBOX_RUNNER_URL or ${DEFAULT_RUNNER_URL})
+  --api-key <key>       Override SMORTBOX_RUNNER_TOKEN / SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+`;
+}
+
+export async function runSwarmCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(swarmHelpText());
+    return 0;
+  }
+
+  const promptParts = [];
+  let harnesses = [];
+  let mode;
+  let forkFrom;
+  let name;
+  let workspacePath;
+  let model;
+  let effort;
+  let sandboxImage;
+  let sandboxCpus;
+  let sandboxMemoryMb;
+  let runnerUrl;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      stdout.write(swarmHelpText());
+      return 0;
+    }
+    if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--harnesses", "--harness")) {
+      const parsed = parseFlagValue(args, i, "--harnesses");
+      harnesses.push(...parseCsvList(parsed.value));
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--mode")) {
+      const parsed = parseFlagValue(args, i, "--mode");
+      if (!VALID_TELEPORT_MODES.has(parsed.value)) {
+        throw new Error(`invalid --mode "${parsed.value}" (expected cloud, worktree, or local)`);
+      }
+      mode = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--fork-from", "--source-sandbox-id")) {
+      const parsed = parseFlagValue(args, i, "--fork-from");
+      forkFrom = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--name")) {
+      const parsed = parseFlagValue(args, i, "--name");
+      name = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--workspace")) {
+      const parsed = parseFlagValue(args, i, "--workspace");
+      workspacePath = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--model")) {
+      const parsed = parseFlagValue(args, i, "--model");
+      model = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--effort")) {
+      const parsed = parseFlagValue(args, i, "--effort");
+      effort = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--image", "--template")) {
+      const parsed = parseFlagValue(args, i, "--image");
+      sandboxImage = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cpus")) {
+      const parsed = parseFlagValue(args, i, "--cpus");
+      sandboxCpus = parsePositiveInt(parsed.value, "--cpus");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--memory-mb", "--memory")) {
+      const parsed = parseFlagValue(args, i, "--memory-mb");
+      sandboxMemoryMb = parsePositiveInt(parsed.value, "--memory-mb");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--runner-url")) {
+      const parsed = parseFlagValue(args, i, "--runner-url");
+      runnerUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(args, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(args, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for swarm: ${arg}`);
+    } else {
+      promptParts.push(arg);
+    }
+  }
+
+  const prompt = promptParts.join(" ").trim();
+  if (!prompt) {
+    throw new Error("missing <prompt> (usage: smortbox swarm \"<prompt>\" --harnesses claude_code,codex)");
+  }
+  if (harnesses.length === 0) {
+    harnesses = ["claude_code", "codex"];
+  }
+
+  const targets = harnesses.map((harness) => {
+    const target = { harness };
+    if (mode) target.mode = mode;
+    if (model) target.model = model;
+    if (effort) target.effort = effort;
+    return target;
+  });
+
+  const { baseUrl, apiKey: key } = resolveRunnerAuth({ apiKey, runnerUrl, homeDir, env });
+  const data = await apiJson({
+    baseUrl,
+    method: "POST",
+    apiPath: "/v1/swarms",
+    apiKey: key,
+    body: {
+      name,
+      prompt,
+      mode,
+      source_sandbox_id: forkFrom,
+      workspace_path: workspacePath,
+      sandbox_image: sandboxImage,
+      sandbox_cpus: sandboxCpus,
+      sandbox_memory_mb: sandboxMemoryMb,
+      targets,
+    },
+  });
+
+  if (jsonOut) {
+    stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return 0;
+  }
+
+  stdout.write(`Swarm ID: ${data.swarm_id}\n`);
+  if (data.name) {
+    stdout.write(`Name:     ${data.name}\n`);
+  }
+  if (data.source_sandbox_id || forkFrom) {
+    stdout.write(`Forked:   ${data.source_sandbox_id || forkFrom}\n`);
+  }
+  if (Array.isArray(data.forked_sandbox_ids) && data.forked_sandbox_ids.length > 0) {
+    stdout.write(`VMs:      ${data.forked_sandbox_ids.join(", ")}\n`);
+  }
+  const results = Array.isArray(data.results) ? data.results : [];
+  stdout.write(`Workers:  ${results.length}\n`);
+  for (const worker of results) {
+    const tid = worker.thread?.id ?? "-";
+    const guard = worker.guard_blocked ? " [guard_blocked]" : "";
+    stdout.write(`  - ${worker.harness} (${worker.mode ?? mode ?? "local"}) thread=${tid}${guard}\n`);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 6. smortbox doctor
+// ---------------------------------------------------------------------------
+
+export function doctorHelpText() {
+  return `Usage: smortbox doctor [options]
+
+Inspect local Smortbox setup: credentials, agent skills, native binary, and service health.
+
+Options:
+  --home <path>         Override home directory for credentials & skills checks
+  --url <url>           Node API URL to probe /healthz (default: SMORTBOX_URL or ${DEFAULT_NODE_URL})
+  --cloud-url <url>     Cloud API URL to probe /healthz (default: SMORTBOX_CLOUD_URL or ${DEFAULT_LOCAL_CLOUD_URL})
+  --runner-url <url>    Runner URL to probe /healthz (default: SMORTBOX_RUNNER_URL or ${DEFAULT_RUNNER_URL})
+  --offline             Skip all network /healthz probes
+  --json                Output structured JSON report
+  -h, --help            Show this help
+`;
+}
+
+async function probeHealthz(rawUrl) {
+  const start = Date.now();
+  const baseUrl = rawUrl.replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${baseUrl}/healthz`, {
+      method: "GET",
+      headers: { Accept: "application/json, text/plain" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(2000),
+    });
+    const latencyMs = Date.now() - start;
+    if (res.ok) {
+      return {
+        status: "pass",
+        detail: `${baseUrl}/healthz (${res.status}, ${latencyMs}ms)`,
+      };
+    }
+    return {
+      status: "warn",
+      detail: `${baseUrl}/healthz returned HTTP ${res.status}`,
+    };
+  } catch (error) {
+    return {
+      status: "warn",
+      detail: `${baseUrl}/healthz unreachable (${error.message})`,
+    };
+  }
+}
+
+export async function runDoctorCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+  const findNativeBinary = io.findNativeBinary ?? (() => null);
+
+  let homeDir = os.homedir();
+  let nodeUrl = env.SMORTBOX_URL || DEFAULT_NODE_URL;
+  let cloudUrl = env.SMORTBOX_CLOUD_URL || DEFAULT_LOCAL_CLOUD_URL;
+  let runnerUrl = env.SMORTBOX_RUNNER_URL || DEFAULT_RUNNER_URL;
+  let offline = false;
+  let jsonOut = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      stdout.write(doctorHelpText());
+      return 0;
+    }
+    if (arg === "--offline") {
+      offline = true;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(args, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--url")) {
+      const parsed = parseFlagValue(args, i, "--url");
+      nodeUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cloud-url")) {
+      const parsed = parseFlagValue(args, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--runner-url")) {
+      const parsed = parseFlagValue(args, i, "--runner-url");
+      runnerUrl = parsed.value;
+      i += parsed.consumed;
+    } else {
+      throw new Error(`unknown option for doctor: ${arg}`);
+    }
+  }
+
+  const checks = [];
+
+  // 1. Credentials check (never prints secret material)
+  const saved = readSavedCredentials(homeDir);
+  if (env.SMORTBOX_API_KEY) {
+    checks.push({
+      name: "credentials",
+      status: "pass",
+      detail: "SMORTBOX_API_KEY set in environment",
+    });
+  } else if (saved?.api_key) {
+    checks.push({
+      name: "credentials",
+      status: "pass",
+      detail: `saved credentials at ${credentialsFilePath(homeDir)}`,
+    });
+  } else {
+    checks.push({
+      name: "credentials",
+      status: "warn",
+      detail: "no API key found (run `smortbox login --agent` or set SMORTBOX_API_KEY)",
+    });
+  }
+
+  // 2. Installed agent skills check
+  const skillTargets = detectSkillTargets({ homeDir, all: true });
+  const installedCount = skillTargets.filter((t) => fs.existsSync(t.filePath)).length;
+  if (installedCount > 0) {
+    checks.push({
+      name: "skills",
+      status: "pass",
+      detail: `${installedCount}/${skillTargets.length} agent skill directories installed`,
+    });
+  } else {
+    checks.push({
+      name: "skills",
+      status: "warn",
+      detail: `0/${skillTargets.length} agent skill directories installed (run \`smortbox skills install\`)`,
+    });
+  }
+
+  // 3. Native smortbox binary check
+  const nativeBin = findNativeBinary(env);
+  if (nativeBin) {
+    checks.push({
+      name: "binary",
+      status: "pass",
+      detail: `native binary found at ${nativeBin}`,
+    });
+  } else {
+    checks.push({
+      name: "binary",
+      status: "warn",
+      detail: "native `smortbox` binary not found on PATH (set SMORTBOX_BIN or install release)",
+    });
+  }
+
+  // 4. Service /healthz probes (node, cloud, runner)
+  const services = [
+    { name: "node", url: nodeUrl },
+    { name: "cloud", url: cloudUrl },
+    { name: "runner", url: runnerUrl },
+  ];
+
+  if (offline) {
+    for (const svc of services) {
+      checks.push({
+        name: svc.name,
+        status: "skip",
+        detail: `${svc.url}/healthz skipped (--offline)`,
+      });
+    }
+  } else {
+    const probed = await Promise.all(
+      services.map(async (svc) => ({
+        name: svc.name,
+        ...(await probeHealthz(svc.url)),
+      })),
+    );
+    checks.push(...probed);
+  }
+
+  const summary = {
+    passed: checks.filter((c) => c.status === "pass").length,
+    warnings: checks.filter((c) => c.status === "warn").length,
+    skipped: checks.filter((c) => c.status === "skip").length,
+  };
+
+  if (jsonOut) {
+    stdout.write(`${JSON.stringify({ checks, summary }, null, 2)}\n`);
+    return 0;
+  }
+
+  for (const check of checks) {
+    const badge = check.status === "pass" ? "PASS" : check.status === "warn" ? "WARN" : "SKIP";
+    stdout.write(`[${badge}] ${check.name.padEnd(12)} ${check.detail}\n`);
+  }
+  stdout.write(
+    `\nSummary: ${summary.passed} passed, ${summary.warnings} warning${summary.warnings === 1 ? "" : "s"}, ${summary.skipped} skipped\n`,
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 7. smortbox browser <op> [url|sandbox-id] [options]
+// ---------------------------------------------------------------------------
+
+export function browserHelpText() {
+  return `Usage: smortbox browser <subcommand> [url|sandbox-id] [options]
+
+Drive Blood Browser (26 MB · Zero Chromium) via Smortbox Cloud or an isolated Firecracker sandbox.
+
+Subcommands:
+  health                     Check Blood Browser gateway & pool readiness
+  render [url]               Multi-output render (markdown, html, text, screenshot, data)
+  markdown [url]             Render page with JS and output clean LLM-ready Markdown
+  html [url]                 Render page and output post-JS DOM HTML
+  text [url]                 Render page and output visible plain text
+  links [url]                Extract resolved hyperlinks (url, text, rel, internal)
+  metadata [url]             Extract title, meta tags, Open Graph & JSON-LD metadata
+  tables [url]               Extract HTML tables as JSON or CSV
+  extract [url] --spec JSON  Extract structured JSON using CSS selectors
+  eval [url] --script JS     Evaluate JavaScript on the rendered page
+  screenshot [url]           Capture PNG/JPEG screenshot (use -o to save to file)
+  pdf [url]                  Print rendered page to PDF (use -o to save to file)
+  cdp <sandbox-id>           Mint an ephemeral Ed25519 sbcdp_v1 CDP token for a sandbox
+
+Options:
+  --url <url>                Target HTTP(S) URL (or pass as positional argument)
+  --html <html>              Raw HTML document to render instead of fetching a URL
+  --spec <json>              JSON extraction spec for \`extract\`
+  --script <js>              JavaScript expression/script for \`eval\` (or \`render --outputs data\`)
+  --outputs <a,b>            Comma-separated outputs for \`render\` (markdown,html,text,screenshot,data)
+  --session <name>           Org-namespaced session name to persist cookies & HTTP cache
+  --sandbox <id>             Route browser op inside a specific Firecracker sandbox (or target for \`cdp\`)
+  --full-page                Capture full scrollable page height
+  --selector <css>           Scope capture/extraction to a CSS selector
+  --width <px>               Viewport width in pixels
+  --height <px>              Viewport height in pixels
+  --dark                     Emulate prefers-color-scheme: dark
+  --main-only                Extract primary content block only (markdown)
+  --paper <size>             Paper format for \`pdf\` (e.g. A4, Letter)
+  --landscape                Use landscape orientation for \`pdf\`
+  --format <fmt>             Output format (png/jpeg for screenshot; json/csv for tables)
+  --wait-until <state>       Readiness trigger: settled, load, domcontentloaded, networkidle
+  --wait-for <css>           CSS selector to wait for before capturing
+  --timeout-ms <ms>          Job timeout in milliseconds
+  -o, --out <path>           Write PNG, PDF, Markdown, HTML, or JSON output to file
+  --cloud-url <url>          Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --ttl <seconds>            CDP token TTL in seconds for \`cdp\` (default: 300, max: 3600)
+  --print-only               Print CDP token, expiry, and Playwright snippet only (\`cdp\`)
+  --api-key <key>            Override SMORTBOX_API_KEY
+  --home <path>              Override home directory for saved credentials
+  --json                     Request/output structured JSON envelope
+  -h, --help                 Show this help
+`;
+}
+
+export async function runBrowserCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(browserHelpText());
+    return 0;
+  }
+
+  const subcommand = args[0];
+  const rest = args.slice(1);
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    stdout.write(browserHelpText());
+    return 0;
+  }
+
+  let url;
+  let html;
+  let specRaw;
+  let script;
+  let outputs;
+  let session;
+  let sandboxId;
+  let fullPage = false;
+  let selector;
+  let width;
+  let height;
+  let dark = false;
+  let mainOnly = false;
+  let paper;
+  let landscape = false;
+  let format;
+  let waitUntil;
+  let waitFor;
+  let timeoutMs;
+  let outPath;
+  let cloudUrl;
+  let ttl;
+  let printOnly = false;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+  const positional = [];
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--full-page") {
+      fullPage = true;
+    } else if (arg === "--dark") {
+      dark = true;
+    } else if (arg === "--main-only") {
+      mainOnly = true;
+    } else if (arg === "--landscape") {
+      landscape = true;
+    } else if (arg === "--print-only") {
+      printOnly = true;
+    } else if (arg === "--json") {
+      jsonOut = true;
+    } else if (matchFlag(arg, "--url")) {
+      const parsed = parseFlagValue(rest, i, "--url");
+      url = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--html")) {
+      const parsed = parseFlagValue(rest, i, "--html");
+      html = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--spec")) {
+      const parsed = parseFlagValue(rest, i, "--spec");
+      specRaw = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--script")) {
+      const parsed = parseFlagValue(rest, i, "--script");
+      script = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--outputs", "--output-types")) {
+      const parsed = parseFlagValue(rest, i, "--outputs");
+      const items = parseCsvList(parsed.value);
+      outputs = outputs ? [...outputs, ...items] : items;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--session")) {
+      const parsed = parseFlagValue(rest, i, "--session");
+      session = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--sandbox", "--sandbox-id")) {
+      const parsed = parseFlagValue(rest, i, "--sandbox");
+      sandboxId = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--selector")) {
+      const parsed = parseFlagValue(rest, i, "--selector");
+      selector = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--width")) {
+      const parsed = parseFlagValue(rest, i, "--width");
+      width = parsePositiveInt(parsed.value, "--width");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--height")) {
+      const parsed = parseFlagValue(rest, i, "--height");
+      height = parsePositiveInt(parsed.value, "--height");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--paper")) {
+      const parsed = parseFlagValue(rest, i, "--paper");
+      paper = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--format")) {
+      const parsed = parseFlagValue(rest, i, "--format");
+      format = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--wait-until")) {
+      const parsed = parseFlagValue(rest, i, "--wait-until");
+      waitUntil = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--wait-for")) {
+      const parsed = parseFlagValue(rest, i, "--wait-for");
+      waitFor = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--timeout-ms", "--timeout")) {
+      const parsed = parseFlagValue(rest, i, "--timeout-ms");
+      timeoutMs = parsePositiveInt(parsed.value, "--timeout-ms");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "-o", "--out", "--output")) {
+      const parsed = parseFlagValue(rest, i, "-o/--out");
+      outPath = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cloud-url")) {
+      const parsed = parseFlagValue(rest, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--ttl", "--ttl-seconds")) {
+      const parsed = parseFlagValue(rest, i, "--ttl");
+      ttl = parsePositiveInt(parsed.value, "--ttl");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(rest, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(rest, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for browser ${subcommand}: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const { baseUrl, apiKey: key } = resolveCloudAuth({ apiKey, cloudUrl, homeDir, env });
+
+  if (subcommand === "health") {
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: "/v1/browser/health",
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const status = data.status ?? (data.healthy === false ? "degraded" : "ok");
+    stdout.write(`Blood Browser: ${status}\n`);
+    if (data.version) stdout.write(`Version:       ${data.version}\n`);
+    if (data.pool_configured !== undefined) {
+      stdout.write(`Pool:          ${data.pool_configured ? (data.pool_healthy === false ? "configured (unhealthy)" : "ready") : "disabled (sandbox-only)"}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "cdp") {
+    const targetSandbox = sandboxId || positional[0];
+    if (!targetSandbox) {
+      throw new Error("missing <sandbox-id> (usage: smortbox browser cdp <sandbox-id> [--ttl 300] [--print-only])");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: `/v1/sandboxes/${encodeURIComponent(targetSandbox)}/browser/cdp-token`,
+      apiKey: key,
+      requireAuth: true,
+      body: {
+        ttl_seconds: ttl,
+      },
+    });
+    if (jsonOut) {
+      const rendered = `${JSON.stringify(data, null, 2)}\n`;
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(outPath, rendered, "utf8");
+        stdout.write(`Wrote ${Buffer.byteLength(rendered)} bytes to ${outPath}\n`);
+      } else {
+        stdout.write(rendered);
+      }
+      return 0;
+    }
+    const cdpUrl = data.cdp_url || data.ws_url || data.http_url || "";
+    const lines = [
+      `Sandbox:    ${data.sandbox_id || targetSandbox}`,
+      `Token:      ${data.token}`,
+      `Expires:    ${data.expires_at}`,
+    ];
+    if (cdpUrl) {
+      lines.push(`CDP URL:    ${cdpUrl}`);
+      lines.push(`Playwright: await chromium.connectOverCDP(${JSON.stringify(cdpUrl)})`);
+    }
+    if (printOnly) {
+      lines.push("(print-only mode: pass the CDP URL above to Playwright or Puppeteer)");
+    }
+    const output = `${lines.join("\n")}\n`;
+    if (outPath) {
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+      fs.writeFileSync(outPath, output, "utf8");
+      stdout.write(`Wrote ${Buffer.byteLength(output)} bytes to ${outPath}\n`);
+    } else {
+      stdout.write(output);
+    }
+    return 0;
+  }
+
+  const apiOp = BROWSER_OP_MAP.get(subcommand);
+  if (!apiOp) {
+    throw new Error(
+      `unknown browser subcommand: ${subcommand} (expected health, render, markdown, html, text, links, metadata, tables, extract, eval, screenshot, pdf, or cdp)`,
+    );
+  }
+
+  if (!url && positional[0]) {
+    url = positional[0];
+  }
+  if (!url && !html) {
+    throw new Error(`browser ${subcommand} requires a <url>, --url <url>, or --html <html>`);
+  }
+
+  let spec;
+  if (specRaw !== undefined) {
+    try {
+      spec = JSON.parse(specRaw);
+    } catch (error) {
+      throw new Error(`invalid JSON for --spec: ${error.message}`);
+    }
+  }
+  if (apiOp === "extract" && spec === undefined) {
+    throw new Error("browser extract requires --spec <json>");
+  }
+  if (apiOp === "evaluate" && !script) {
+    throw new Error("browser eval requires --script <js>");
+  }
+
+  const body = {
+    url,
+    html,
+    sandbox_id: sandboxId,
+    session,
+    width,
+    height,
+    full_page: fullPage || undefined,
+    selector,
+    script,
+    spec,
+    outputs: outputs && outputs.length > 0 ? outputs : (apiOp === "render" ? ["markdown"] : undefined),
+    wait_until: waitUntil,
+    wait_for: waitFor,
+    timeout_ms: timeoutMs,
+    format,
+    dark: dark || undefined,
+    paper,
+    landscape: landscape || undefined,
+    main_only: mainOnly || undefined,
+    json: jsonOut || undefined,
+  };
+
+  const { buffer, contentType } = await apiRaw({
+    baseUrl,
+    method: "POST",
+    apiPath: `/v1/browser/${encodeURIComponent(apiOp)}`,
+    apiKey: key,
+    requireAuth: true,
+    body,
+    accept: "*/*",
+  });
+
+  const isBinary = BINARY_BROWSER_OPS.has(apiOp) && !jsonOut;
+  if (isBinary) {
+    if (outPath) {
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+      fs.writeFileSync(outPath, buffer);
+      stdout.write(`Wrote ${buffer.byteLength} bytes to ${outPath}\n`);
+    } else {
+      stdout.write(buffer);
+    }
+    return 0;
+  }
+
+  const mediaType = (contentType.split(";", 1)[0] || "").trim().toLowerCase();
+  const rawText = buffer.toString("utf8");
+  let formatted = rawText;
+  if (mediaType === "application/json" || mediaType.endsWith("+json") || jsonOut) {
+    try {
+      formatted = `${JSON.stringify(JSON.parse(rawText), null, 2)}\n`;
+    } catch {
+      formatted = rawText.endsWith("\n") ? rawText : `${rawText}\n`;
+    }
+  } else if (formatted && !formatted.endsWith("\n")) {
+    formatted = `${formatted}\n`;
+  }
+
+  if (outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    fs.writeFileSync(outPath, formatted, "utf8");
+    stdout.write(`Wrote ${Buffer.byteLength(formatted)} bytes to ${outPath}\n`);
+  } else {
+    stdout.write(formatted);
+  }
+  return 0;
+}

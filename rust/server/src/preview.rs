@@ -156,6 +156,13 @@ async fn show<O: Orchestrator>(
         .find_port(token)
         .await
         .map_err(|error| problem(&error))?;
+    // Auto-wake sandboxes that paused via idle auto-suspend when their preview URL is visited.
+    previews
+        .sandboxes
+        .wake_if_auto_paused(&shared.sandbox_id)
+        .await
+        .map_err(|error| problem(&error))?;
+    previews.sandboxes.touch_activity(&shared.sandbox_id);
     let port = shared.port;
     let open = Open::new(&previews.open, token).ok_or_else(|| {
         let message = "Too many people are using this link right now. Try again soon.".to_owned();
@@ -310,7 +317,7 @@ fn prepare(
 
 fn problem(error: &Error) -> (StatusCode, String) {
     if let Error::Internal(cause) = error {
-        eprintln!("bloodbox: {cause}");
+        eprintln!("smortbox: {cause}");
     }
     let status = match error {
         // Nobody can fix this by changing the request.

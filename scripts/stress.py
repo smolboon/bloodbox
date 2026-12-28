@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Puts a server under stress: many clients at once, broken and slow connections, and crashes.
 
-    scripts/stress.py path/to/bloodbox [SECONDS]              starts its own server with the fake backend
-    sudo --preserve-env=BLOODBOX_API_KEY scripts/stress.py --installed [SECONDS]
+    scripts/stress.py path/to/smortbox [SECONDS]              starts its own server with the fake backend
+    sudo --preserve-env=SMORTBOX_API_KEY scripts/stress.py --installed [SECONDS]
                                                               uses the installed server and real microVMs
 
 Fails if the server answers with an unexpected error, forgets or keeps something it shouldn't, breaks its limits,
@@ -24,7 +24,7 @@ from collections import Counter
 
 INSTALLED = sys.argv[1] == "--installed"
 SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
-KEY = os.environ["BLOODBOX_API_KEY"] if INSTALLED else "0123456789abcdef0123456789abcdef01234567"
+KEY = os.environ["SMORTBOX_API_KEY"] if INSTALLED else "0123456789abcdef0123456789abcdef01234567"
 PORT = int(os.environ.get("PORT", "8080"))
 URL = f"http://127.0.0.1:{PORT}"
 problems: list[str] = []
@@ -68,14 +68,14 @@ class Server:
 
     def start(self):
         if INSTALLED:
-            subprocess.run(["systemctl", "start", "bloodbox"], check=True)
+            subprocess.run(["systemctl", "start", "smortbox"], check=True)
         else:
             # Another server here could have sandboxes that matter, and this deletes all.
             with socket.socket() as probe:
                 if probe.connect_ex(("127.0.0.1", PORT)) == 0:
                     sys.exit(f"port {PORT} is already in use")
-            settings = {"BLOODBOX_API_KEY": KEY, "BLOODBOX_PORT": str(PORT), "BLOODBOX_DB": f"{self.folder}/test.db",
-                        "BLOODBOX_BACKEND": "fake", "BLOODBOX_MIN_FREE_MEMORY_MB": "0"}
+            settings = {"SMORTBOX_API_KEY": KEY, "SMORTBOX_PORT": str(PORT), "SMORTBOX_DB": f"{self.folder}/test.db",
+                        "SMORTBOX_BACKEND": "fake", "SMORTBOX_MIN_FREE_MEMORY_MB": "0"}
             self.process = subprocess.Popen([sys.argv[1]], env={**os.environ, **settings}, stderr=open(f"{self.folder}/log", "ab"))
         for _ in range(300):
             try:
@@ -87,7 +87,7 @@ class Server:
 
     def pid(self):
         if INSTALLED:
-            shown = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "bloodbox"], capture_output=True, text=True)
+            shown = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "smortbox"], capture_output=True, text=True)
             return int(shown.stdout)
         return self.process.pid
 
@@ -222,7 +222,7 @@ def delete_all(when):
     if INSTALLED:
         time.sleep(1)
         running = subprocess.run(["pgrep", "-xc", "firecracker"], capture_output=True, text=True).stdout.strip()
-        folders = os.listdir("/var/lib/bloodbox/vms") + os.listdir("/var/lib/bloodbox/saved")
+        folders = os.listdir("/var/lib/smortbox/vms") + os.listdir("/var/lib/smortbox/saved")
         if running != "0" or folders:
             problems.append(f"{when}: left behind: {running} microVMs and {folders}")
 

@@ -5,12 +5,12 @@ use std::future::ready;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use bloodbox_agent::protocol::{
-    Command, MAX_READ_BYTES, PROXY_PORT, Process, Request, Response, Size,
-};
 use futures_util::stream::{once, unfold};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use smortbox_agent::protocol::{
+    Command, MAX_READ_BYTES, PROXY_PORT, Process, Request, Response, Size,
+};
 use tokio::time::Instant;
 
 use crate::orchestrator::{self, Orchestrator};
@@ -51,6 +51,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     pub async fn start_process(&self, id: &str, new: NewProcess) -> Result<Process, Error> {
         let command = Command {
             command: new.command,
+            argv: Vec::new(),
             env: with_proxy(&self.running(id).await?, new.env),
             cwd: new.cwd,
             timeout_seconds: 0,

@@ -1,4 +1,4 @@
-//! The command-line client for a bloodbox server.
+//! The command-line client for a smortbox server.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -7,11 +7,11 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox_agent::protocol::{MAX_FILE_BYTES, Process};
 use clap::{Args, Subcommand};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use smortbox_agent::protocol::{MAX_FILE_BYTES, Process};
 use ureq::http::{Request, Response};
 use ureq::{Agent, Body};
 
@@ -19,7 +19,9 @@ use crate::live::Output;
 use crate::outbound::Secret;
 use crate::sandboxes::CommandResult;
 use crate::shell;
-use crate::store::{Sandbox, Snapshot};
+use crate::store::{OrgSecret, Sandbox, Snapshot};
+use crate::top;
+use crate::webhooks::Webhook;
 
 /// Longer than the longest command a server runs.
 const TIMEOUT: Duration = Duration::from_mins(11);
@@ -85,6 +87,35 @@ pub enum Command {
     /// Save, list and delete snapshots
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
+    /// Resize CPU or memory of a paused sandbox (or use --restart)
+    Resize {
+        id: String,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long)]
+        memory: Option<u32>,
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Restore a sandbox in place from a snapshot
+    Restore {
+        id: String,
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Configure idle auto-suspend timeout in minutes (0 disables)
+    AutoSuspend { id: String, idle_minutes: u32 },
+    /// Manage encrypted org secrets (`sbsec_...` placeholders)
+    #[command(subcommand)]
+    Secrets(SecretCommand),
+    /// Manage signed lifecycle webhooks
+    #[command(subcommand)]
+    Webhooks(WebhookCommand),
+    /// Control graphical desktop & computer-use inside a sandbox
+    #[command(subcommand)]
+    Desktop(DesktopCommand),
+    /// Interactive terminal dashboard showing live server usage and sandboxes
+    Top,
     /// Delete sandboxes
     Rm {
         #[arg(required = true)]
@@ -93,10 +124,68 @@ pub enum Command {
 }
 
 #[derive(Subcommand)]
+pub enum SecretCommand {
+    /// Save an org secret (value read from an env var) and print its `sbsec_...` placeholder
+    Set {
+        name: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value = "Authorization")]
+        header: String,
+        #[arg(long)]
+        env_var: String,
+    },
+    /// List org secrets
+    Ls,
+    /// Remove an org secret
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum WebhookCommand {
+    /// Register a signed webhook endpoint
+    Create {
+        url: String,
+        #[arg(long = "event", required = true)]
+        events: Vec<String>,
+    },
+    /// List webhooks
+    Ls,
+    /// Delete a webhook
+    Rm { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum DesktopCommand {
+    /// Start desktop session inside a sandbox
+    Start {
+        id: String,
+        #[arg(long, default_value_t = 1280)]
+        width: u16,
+        #[arg(long, default_value_t = 800)]
+        height: u16,
+    },
+    /// Stop desktop session
+    Stop { id: String },
+    /// Capture PNG screenshot to a file
+    Screenshot {
+        id: String,
+        #[arg(short, long)]
+        out: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum SnapshotCommand {
     /// Save a copy of a running sandbox and print the snapshot's ID
     Save {
         id: String,
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+    /// Import a Docker/OCI image reference into a bootable snapshot
+    Import {
+        image: String,
         #[arg(long, default_value = "")]
         name: String,
     },
@@ -155,6 +244,12 @@ pub struct Exec {
     /// Seconds until the command is stopped
     #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=600))]
     timeout: u32,
+    /// Automatically wake a paused sandbox before executing
+    #[arg(long)]
+    auto_wake: bool,
+    /// Execute directly as argv without a shell
+    #[arg(long)]
+    argv: bool,
     /// The command. Several words are run as they are; a single one can be a whole shell script
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -184,6 +279,7 @@ fn parse_secret(text: &str) -> Result<Secret, String> {
         host: host.to_owned(),
         header: header.to_owned(),
         value,
+        placeholder: None,
     })
 }
 
@@ -217,12 +313,12 @@ fn is_local(url: &str) -> bool {
 
 impl Client {
     fn from_env() -> Result<Self> {
-        let url = env::var("BLOODBOX_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-        let key = env::var("BLOODBOX_API_KEY")
-            .map_err(|_| "set BLOODBOX_API_KEY to your server's key")?;
+        let url = env::var("SMORTBOX_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+        let key = env::var("SMORTBOX_API_KEY")
+            .map_err(|_| "set SMORTBOX_API_KEY to your server's key")?;
         if !url.starts_with("https://") && !is_local(&url) {
             return Err(
-                "BLOODBOX_URL must start with https://, or your key could be read on the way"
+                "SMORTBOX_URL must start with https://, or your key could be read on the way"
                     .into(),
             );
         }
@@ -249,7 +345,7 @@ impl Client {
             .uri(format!("{}/v1{path}", self.url))
             .header("Authorization", format!("Bearer {}", self.key))
             .body(body)
-            .map_err(|error| format!("BLOODBOX_URL or BLOODBOX_API_KEY isn't valid: {error}"))?;
+            .map_err(|error| format!("SMORTBOX_URL or SMORTBOX_API_KEY isn't valid: {error}"))?;
         let mut response: Response<Body> = self
             .agent
             .run(request)
@@ -283,17 +379,17 @@ impl Client {
 }
 
 /// Runs a client command. `Serve` isn't one.
-#[must_use]
 pub fn run(command: Command) -> ExitCode {
     match try_run(command) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("bloodbox: {error}");
+            eprintln!("smortbox: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_run(command: Command) -> Result<ExitCode> {
     let client = Client::from_env()?;
     match command {
@@ -384,6 +480,104 @@ fn try_run(command: Command) -> Result<ExitCode> {
             }
         }
         Command::Snapshot(command) => snapshots(&client, command)?,
+        Command::Resize {
+            id,
+            cpus,
+            memory,
+            restart,
+        } => {
+            let body = json!({ "cpus": cpus, "memory_mb": memory, "restart": restart });
+            let updated: Sandbox =
+                client.json("POST", &format!("{}/resize", sandbox(&id)), &body)?;
+            println!(
+                "{} ({} vCPU / {} MB)",
+                updated.id, updated.cpus, updated.memory_mb
+            );
+        }
+        Command::Restore { id, snapshot } => {
+            let body = json!({ "snapshot": snapshot });
+            let restored: Sandbox =
+                client.json("POST", &format!("{}/restore", sandbox(&id)), &body)?;
+            println!("{}", restored.id);
+        }
+        Command::AutoSuspend { id, idle_minutes } => {
+            let res: Value = client.json(
+                "POST",
+                &format!("{}/auto-suspend", sandbox(&id)),
+                &json!({ "idle_minutes": idle_minutes }),
+            )?;
+            println!("auto-suspend set to {}m", res["idle_minutes"]);
+        }
+        Command::Secrets(cmd) => match cmd {
+            SecretCommand::Set {
+                name,
+                host,
+                header,
+                env_var,
+            } => {
+                let value = env::var(&env_var)
+                    .map_err(|_| format!("the environment variable {env_var} isn't set"))?;
+                let body = json!({ "name": name, "host": host, "header": header, "value": value });
+                let saved: OrgSecret = client.json("POST", "/secrets", &body)?;
+                println!("{} -> {}", saved.name, saved.placeholder);
+            }
+            SecretCommand::Ls => {
+                let all: Vec<OrgSecret> = client.json("GET", "/secrets", &Value::Null)?;
+                for s in all {
+                    println!(
+                        "{:<20}  {:<24}  {}  {}",
+                        s.name, s.host, s.header, s.placeholder
+                    );
+                }
+            }
+            SecretCommand::Rm { name } => {
+                client.send("DELETE", &format!("/secrets/{}", encode(&name)), &[])?;
+            }
+        },
+        Command::Webhooks(cmd) => match cmd {
+            WebhookCommand::Create { url, events } => {
+                let hook: Webhook = client.json(
+                    "POST",
+                    "/webhooks",
+                    &json!({ "url": url, "events": events }),
+                )?;
+                println!("{} secret={}", hook.id, hook.secret.unwrap_or_default());
+            }
+            WebhookCommand::Ls => {
+                let all: Vec<Webhook> = client.json("GET", "/webhooks", &Value::Null)?;
+                for h in all {
+                    println!("{}  {}  {}", h.id, h.url, h.events.join(","));
+                }
+            }
+            WebhookCommand::Rm { id } => {
+                client.send("DELETE", &format!("/webhooks/{}", encode(&id)), &[])?;
+            }
+        },
+        Command::Desktop(cmd) => match cmd {
+            DesktopCommand::Start { id, width, height } => {
+                let res: Value = client.json(
+                    "POST",
+                    &format!("{}/desktop/start", sandbox(&id)),
+                    &json!({ "width": width, "height": height }),
+                )?;
+                println!("{}", res["details"].as_str().unwrap_or("started"));
+            }
+            DesktopCommand::Stop { id } => {
+                let res: Value = client.json(
+                    "POST",
+                    &format!("{}/desktop/stop", sandbox(&id)),
+                    &Value::Null,
+                )?;
+                println!("{}", res["details"].as_str().unwrap_or("stopped"));
+            }
+            DesktopCommand::Screenshot { id, out } => {
+                let bytes =
+                    client.send("GET", &format!("{}/desktop/screenshot", sandbox(&id)), &[])?;
+                fs::write(&out, bytes).map_err(|e| format!("{out}: {e}"))?;
+                println!("saved {out}");
+            }
+        },
+        Command::Top => return top::run(&client.url, &client.key),
         Command::Rm { ids } => {
             for id in ids {
                 client.send("DELETE", &sandbox(&id), &[])?;
@@ -398,6 +592,14 @@ fn snapshots(client: &Client, command: SnapshotCommand) -> Result<()> {
         SnapshotCommand::Save { id, name } => {
             let path = format!("{}/snapshot", sandbox(&id));
             let made: Snapshot = client.json("POST", &path, &json!({ "name": name }))?;
+            println!("{}", made.id);
+        }
+        SnapshotCommand::Import { image, name } => {
+            let made: Snapshot = client.json(
+                "POST",
+                "/snapshots/import",
+                &json!({ "image": image, "name": name }),
+            )?;
             println!("{}", made.id);
         }
         SnapshotCommand::Ls => {
@@ -428,24 +630,28 @@ fn sandbox(id: &str) -> String {
 }
 
 fn run_command(client: &Client, exec: Exec) -> Result<ExitCode> {
-    let command = shell_command(&exec.command);
-    let body = json!({
-        "command": command,
+    let mut body = json!({
         "env": exec.env.into_iter().collect::<BTreeMap<_, _>>(),
         "cwd": exec.cwd,
         "timeout_seconds": exec.timeout,
+        "auto_wake": exec.auto_wake,
     });
+    if exec.argv {
+        body["argv"] = json!(exec.command);
+    } else {
+        body["command"] = json!(shell_command(&exec.command));
+    }
     let path = format!("{}/exec", sandbox(&exec.id));
     let result: CommandResult = client.json("POST", &path, &body)?;
     // Unlike `print!`, this doesn't panic if nobody reads the output anymore.
     print(io::stdout(), &result.stdout)?;
     print(io::stderr(), &result.stderr)?;
     if result.truncated {
-        eprintln!("bloodbox: some output was cut off");
+        eprintln!("smortbox: some output was cut off");
     }
     if result.timed_out {
         eprintln!(
-            "bloodbox: the command was stopped after {} seconds",
+            "smortbox: the command was stopped after {} seconds",
             exec.timeout
         );
         return Ok(ExitCode::from(124)); // Like timeout(1).

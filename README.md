@@ -1,156 +1,122 @@
-<p align="center"><a href="https://bloodbox.vercel.app"><img src="docs/banner.jpg" alt="bloodbox: run code you don't trust on a server you own" width="100%"></a></p>
+<p align="center"><a href="https://smortbox.dev"><img src="docs/banner.jpg" alt="smortbox: cloud computers & multi-harness AI agents" width="100%"></a></p>
 
-<p align="center"><b>Fast. Open source. Bring your own compute.</b><br>
-Sandboxes for AI agents. Each one is a real Linux microVM on your own server.</p>
+<p align="center"><b>Fast. Open source. Cloud computers + multi-harness AI agents.</b><br>
+Firecracker microVMs with sub-200ms resume, 1.5s live CoW fork, live Local ↔ Cloud Teleport, and a native BloodUI desktop cockpit.</p>
 
-<p align="center"><a href="#try-it">Try it</a> · <a href="docs/DEPLOY.md">Install it</a> · <a href="#how-fast-is-it">Numbers</a> · <a href="sdk">Python, TypeScript and MCP</a> · <a href="docs/EXTENDING.md">API</a></p>
+<p align="center">
+  <a href="#try-it">Try it</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="docs/CLOUD.md">Cloud Control Plane</a> ·
+  <a href="docs/BROWSER.md">Blood Browser</a> ·
+  <a href="docs/RUNNER.md">Multi-Harness Runner</a> ·
+  <a href="docs/DESKTOP.md">BloodUI Desktop</a> ·
+  <a href="docs/DEPLOY.md">Deploy on KVM</a> ·
+  <a href="sdk">SDKs, CLI &amp; 38-Tool MCP</a> ·
+  <a href="website/llms.txt">llms.txt</a>
+</p>
 
 ```console
-$ id=$(bloodbox create --name demo)
-$ bloodbox exec "$id" python3 -c 'print(6 * 7)'
+$ id=$(smortbox create --name agent-1 --cpus 4 --memory 4096)
+$ smortbox exec "$id" --auto-wake --argv python3 -c 'print(6 * 7)'
 42
-$ bloodbox rm "$id"
+$ smortbox fork "$id" --count 3
+$ smortbox top
 ```
 
-> **This is an experiment. Don't use it for anything that matters yet.** No person has done a
-> [security review](SECURITY.md) so far.
+## What's in Smortbox
+
+Smortbox fuses an **InstaBox-grade Firecracker microVM cloud computer platform** with a **Cloudroom-grade multi-harness AI coding agent cockpit**, all written in `#![forbid(unsafe_code)]` Rust plus a native **[Mail-0/BloodUI](https://github.com/Mail-0/BloodUI)** desktop app:
+
+| Crate / Surface | Path | What it does |
+|---|---|---|
+| **Node Engine (`smortbox`)** | [`rust/server`](rust/server) | Firecracker v1.19 microVM orchestrator with per-slot `jailer` chroot/UID/cgroupv2/seccomp isolation, 80–180ms RAM resume, idle auto-suspend & transparent auto-wake, 1.5s XFS CoW fork, OCI image→snapshot import, auto-registering fleet heartbeats, SSE/argv exec, 64 MiB chunked file streaming, in-place snapshot restore, resize, **Blood Browser** (`/v1/sandboxes/{id}/browser/*`) & Desktop APIs, AES-256-GCM Org Secrets (`sbsec_...`), HMAC-SHA256 webhooks, `smortbox top` TUI, CLI & web panel |
+| **Guest Agent (`smortbox-agent`)** | [`rust/agent`](rust/agent) | Static musl virtio-vsock guest agent (shell & shell-less `argv` exec, chunked files, rolling background processes, PTY terminal, port tunneling, **Blood Browser** & desktop helper RPC, host-CID-verified root clock/IP restore helper) |
+| **Cloud Control Plane (`smortbox-cloud`)** | [`rust/cloud`](rust/cloud) · [`docs/CLOUD.md`](docs/CLOUD.md) · [`docs/BROWSER.md`](docs/BROWSER.md) | Multi-tenant Users/Orgs/RBAC & team memberships, scoped `sbk_...` API keys, Agent Self-Signup Claim Flow + embedded `/claim` Approval UI & `/app` Cloud Console (with **Blood Browser Playground**), full live multi-node Sandbox Gateway proxy, **Hybrid Blood Browser Control Plane** (26 MB zero-Chromium engine: `/v1/browser/*` + `/v1/sandboxes/{id}/browser/*`, org-namespaced sessions, SSRF guard, ephemeral Ed25519 `sbcdp_v1` CDP tokens, microdollar metering), Ed25519 SSH CA (`sbssh_v1...`), verified idempotent Stripe billing webhook, immutable SQLite audit logs, async retrying HMAC-SHA256 webhooks, AES-256-GCM Org Secrets vault, Hosted Streamable HTTP MCP (`/mcp`), `/llms.txt` & OpenAPI 3.1 |
+| **Multi-Harness Runner (`smortbox-runner`)** | [`rust/runner`](rust/runner) · [`docs/RUNNER.md`](docs/RUNNER.md) | Durable session journal & real-time `?follow=1` broadcast SSE running **Claude Code, Codex, OpenCode, Pi, Gemini, Cursor & Hermes** with encrypted BYOS Credential Vault ($0 AI markup), Local / Git Worktree / live Cloud Sandbox modes, **Live Local ↔ Cloud Teleport** (chat transcript + uncommitted Git diff + `/work` file sync), Side Chats, VM-forked Zerg multi-agent swarms, Scheduled Loops, persisted Command Guard approvals + `/exec`, and Local + Cloud Sandbox Git `/diff` & Host-Only Ed25519 SSH Commit Signing (`git verify-commit`) |
+| **Native Cockpit (`smortbox-desktop`)** | [`rust/desktop`](rust/desktop) · [`docs/DESKTOP.md`](docs/DESKTOP.md) | Native macOS/Linux desktop cockpit built on **[Mail-0/BloodUI](https://github.com/Mail-0/BloodUI)** (`third_party/BloodUI`). 7 tabs (**Chat, Terminal, Diffs, Computer + Blood Browser, Fleet, Loops, Cloud**), keyboard-editable inputs across all 6 surfaces (Chat, Terminal, Side Chat, Commit Message, Claim Code, Browser URL), live HTTP sync (`LIVE` / `LOCAL DEMO`) across Node + Runner + Cloud, one-click Teleport, Zerg 3x swarm, live Command Guard approval/block resolution, syntax-colored Git Diffs + Sign & Commit, Blood Browser live render & CDP token minter, Streamer Mode redaction & `--headless` / `--headless-live` verification |
+| **Templates, SDKs, CLI, Deploy & Pricing** | [`images/`](images), [`sdk/`](sdk), [`deploy/`](deploy), [`website/`](website) | First-party `default`, ultra-light **`blood-browser`** (~30 MB, zero X11/Chromium/Playwright), `agent-browser` (Blood Browser + optional X11/noVNC), `android`, and `ci` templates; zero-dep Python (`Smortbox`, `CloudClient`, `RunnerClient`, **38-tool unified MCP**) & TypeScript SDKs; `npx smortbox` unified CLI (`sh`, `login`, `skills`, `mcp`, `browser`, `ssh`, `claim`, `org`, `teleport`, `swarm`, `doctor`); `deploy/compose.yml` (with hardened `blood-browser` service), `systemd` units & `Caddyfile.example`; landing & [`website/pricing.html`](website/pricing.html) |
+
+## Architecture
+
+```
+Desktop Cockpit (BloodUI) / Web / CLI (`npx smortbox`) / SDKs / MCP / CI
+                          │ HTTPS + API Key (`sbk_...`)
+┌─────────────────────────▼──────────────────────────────┐
+│ smortbox-cloud (Control Plane)                         │
+│  Orgs · Scoped Keys · Agent Claim · Fleet Scheduler    │
+│  AES-256-GCM Vault · Billing/Credits · Hosted MCP      │
+└─────────────────────────┬──────────────────────────────┘
+                          │ mTLS / HTTP / Auto-Wake
+┌─────────────────────────▼──────────────────────────────┐
+│ smortbox-node (Bare-Metal Linux KVM Host / Self-Host)  │
+│  Firecracker v1.19 · XFS CoW Fork · Outbound Proxy     │
+│  ┌──────────────────────┐  ┌────────────────────────┐  │
+│  │ MicroVM Sandbox      │  │ MicroVM Cloud Thread   │  │
+│  │  smortbox-agent      │  │  smortbox-agent        │  │
+│  │  Desktop/Chromium/ADB│  │  smortbox-runner (BYOS)│  │
+│  └──────────────────────┘  └────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
+```
 
 ## How fast is it?
 
-| | Rust version | Blood version |
-|---|---|---|
-| **Run a command** in a running sandbox | **2 to 3 ms** | **2 ms** |
-| **Resume** a paused sandbox, with its memory and programs | **0.08 to 0.18 s** | **0.08 to 0.19 s** |
-| Create a sandbox | 1.0 to 1.2 s | 1.0 to 1.2 s |
-| Create a sandbox, on XFS | 0.7 to 0.8 s | 0.7 to 0.8 s |
-| Run a small Python script | 31 to 41 ms | 32 to 43 ms |
-| Write a 1 MB file | 6 to 8 ms | 6 to 8 ms |
-| Pause, with 512 MB of memory | 1.4 to 2.8 s | 1.4 to 2.9 s |
-| Copy a running sandbox | 4.2 to 6.6 s | 4.2 to 7.6 s |
-| **Copy a running sandbox, on XFS** | **1.5 to 2.2 s** | **1.5 to 2.2 s** |
-| API requests per second | 2400 to 4100 | 2600 to 4400 |
-| **Memory of an idle sandbox** that was promised 512 MB | **61 to 63 MB** | **68 to 69 MB** |
-| Memory of the server itself | 15 to 20 MB | 85 to 100 MB |
+Measured with real Firecracker microVMs on 4 vCPU / 16 GB Linux KVM servers (30-round medians):
 
-Each number is the median of 30 rounds with real microVMs, and the range goes from the fastest to the slowest of the
-cloud machines, which all had 4 CPUs and 16 GB. The time is what a client on the same server
-waits, so add your network. Everything is on ext4, unless it says XFS. [XFS is faster](docs/DEPLOY.md#make-copying-faster)
-because it can share the content of disks.
+| Operation | Latency / Footprint |
+|---|---|
+| Run a command in a running microVM | **2 to 3 ms** |
+| Resume a paused microVM (RAM + processes intact) | **80 to 180 ms** |
+| Create a microVM (XFS reflink) | **0.7 to 0.8 s** |
+| CoW-fork a running microVM (XFS reflink) | **1.5 to 2.2 s** |
+| Idle memory of a 512 MB microVM | **61 to 63 MB** |
+| Server RSS | **15 to 20 MB** |
 
 Measure your own server with [`scripts/bench.py`](scripts/bench.py).
 
-## What's in the box
-
-| | |
-|---|---|
-| **Real microVMs** | Every sandbox has its own Linux kernel, with [Firecracker](https://firecracker-microvm.github.io) |
-| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later. With `--pause-on-timeout`, that also happens when its time is up, so no work is lost |
-| **Copy and save** | Start copies of a running sandbox, or new ones from a snapshot |
-| **Live terminal** | In your browser, or with `bloodbox shell` |
-| **Background programs** | Start a server, follow its output, and share it with a secret link |
-| **A closed network** | Sandboxes reach the internet, but not your server, each other or your private network |
-| **Limits and secrets** | Allow only some websites, and let code use an API without seeing its key |
-| **Overselling** | Promise more CPU and memory than the server has, with limits that protect it |
-| **Your own images** | An image is a Dockerfile |
-| **Many ways to use it** | HTTP API, control panel, command line, [Python, TypeScript and MCP](sdk) |
-
-Pausing, copying and the closed network need the Firecracker backend. There's also a Docker backend for machines without
-KVM, but only for code you trust.
-
-It doesn't have GPUs, user accounts or several servers.
-
 ## Try it
 
-You need [rustup](https://rustup.rs), Git and a C compiler. On Ubuntu or Debian,
-`sudo apt install build-essential git` installs the last two. This starts the whole server with a fake backend, which
-doesn't start VMs and only repeats your commands back:
+You need [rustup](https://rustup.rs), Git, and a C compiler. This starts the node server locally with the fake backend (no KVM required):
 
 ```sh
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/rust
-export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
-cargo run -p bloodbox
+git clone https://github.com/smolboon/smortbox && cd smortbox/rust
+export SMORTBOX_API_KEY="$(openssl rand -hex 32)" && echo "$SMORTBOX_API_KEY"
+cargo run -p smortbox
 ```
 
-Open <http://127.0.0.1:8080/app> and sign in with the key.
+Open <http://127.0.0.1:8080/app> and sign in with the key, or run the interactive TUI with `cargo run -p smortbox -- top`.
 
-**For real microVMs, follow [Run bloodbox on your own server](docs/DEPLOY.md).** It needs Linux with
-KVM.
-
-## How it works
-
-```
-Browser, command line or agent
-        | HTTP + API key
-+-------v--------------- your server ----------------+
-| bloodbox: API, website, limits, clean-up -- SQLite |
-|     | starts and stops         | commands, files   |
-| Firecracker microVM  ...  microVM                  |
-|   `- agent                  `- agent               |
-+----------------------------------------------------+
-```
-
-The server doesn't run as root. A small script sets up the network once, when the machine boots.
-
-- [Run it on your own server](docs/DEPLOY.md), including how much to oversell
-- [Use it from Python, TypeScript or an AI agent](sdk)
-- [Extend it](docs/EXTENDING.md) with images, backends and new actions, and the full API
-- [The design](docs/SPEC.md)
-
-## Two languages
-
-bloodbox is also a test of [Blood](https://blood-lang.org), a new programming language. The whole
-project exists twice: [`rust/`](rust) and [`blood/`](blood) each have a server, website, command line,
-agent, and Docker and Firecracker backends. **They're interchangeable.** They use the same API, database and
-files, and each one's command line works with the other's server. A paused Firecracker sandbox can even be
-resumed by the other version. Only with Docker, the Rust server needs the Rust agent.
-
-CI runs the same checks on both: more than 80 API checks, a comparison of every page of the website, the
-same agent tests, and the same tests with real microVMs.
-
-The Blood version also has `bloodbox top`, a terminal dashboard to watch and control all sandboxes. It works with
-either server.
-
-<img src="docs/top.png" alt="bloodbox top: server use, a list of sandboxes, and the output of a program" width="640">
-
-**For a real server, use the Rust version.** Blood is still pre-alpha. The Blood version also has a few limits:
-
-- Requests with secrets go through `openssl`, and the command line uses `curl`, because Blood's own TLS isn't
-  audited yet. `bloodbox shell` only works over an SSH tunnel.
-- The Docker backend needs Docker on Linux itself, not Docker Desktop. Delete Docker sandboxes before you switch
-  versions, because each version only finds its own containers.
-- It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
-  internet access can have 32 connections open, and all of them together 180.
-
-To try it, you need curl, Git and Clang 16 or newer: `sudo apt install clang curl git` on Ubuntu 24.04 or Debian 13. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
-line installs [Blood](https://github.com/anomalyco/blood) 0.0.25 in your home folder.
+### Run the Multi-Tenant Control Plane, Multi-Harness Runner & BloodUI Cockpit
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
-export PATH="$HOME/.blood/bin:$PATH"
+# 1. Multi-tenant control plane (orgs, scoped keys, agent claim, scheduler, billing, hosted MCP)
+cargo run --manifest-path rust/cloud/Cargo.toml -- serve --port 8090
 
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/blood
-export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
-blood pkg fetch
-blood run
+# 2. Multi-harness coding agent runner (Local / Worktree / Cloud + Live Teleport + Ed25519 signing)
+cargo run --manifest-path rust/runner/Cargo.toml -- serve --port 8095
+
+# 3. Native desktop cockpit on Mail-0/BloodUI (requires Blood 0.0.25 + submodule)
+git submodule update --init --recursive
+(cd third_party/BloodUI && blood pkg fetch)
+cargo run --manifest-path rust/desktop/Cargo.toml           # native macOS/Linux window
+cargo run --manifest-path rust/desktop/Cargo.toml -- --headless  # headless verification
 ```
 
-For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) has the steps.
+**For real Firecracker microVMs on Linux with KVM, follow [`docs/DEPLOY.md`](docs/DEPLOY.md).**
 
 ## Test it
 
-| What | Command |
+| Suite | Command |
 |---|---|
-| Rust | `cd rust && cargo test --workspace` |
-| Blood | `cd blood && blood pkg fetch && blood test` |
-| Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
-| Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
-| Many clients, broken connections and crashes | `scripts/stress.py path/to/bloodbox` |
-| Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
-| These guides | `scripts/test-docs.sh rust` or `scripts/test-docs.sh blood`, on a clean Ubuntu machine that you can throw away |
-| Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |
-
-CI runs all of them for every pull request, including real microVMs. [`scripts/bench.py`](scripts/bench.py) measures the
-speed.
+| Core node & guest agent (`smortbox` + `smortbox-agent`) | `cd rust && cargo test --workspace` |
+| Control plane (`smortbox-cloud`) | `cargo test --manifest-path rust/cloud/Cargo.toml` |
+| Multi-harness runner & Teleport (`smortbox-runner`) | `cargo test --manifest-path rust/runner/Cargo.toml` |
+| BloodUI Desktop Cockpit (`smortbox-desktop`) | `cargo test --manifest-path rust/desktop/Cargo.toml` |
+| Python SDK + MCP & TypeScript SDK | `sdk/test.sh rust/target/debug/smortbox` |
+| Node CLI wrapper & skill installer (`npx smortbox`) | `node --test sdk/cli/test/cli.test.mjs` |
+| HTTP API contract & chaos stress | `scripts/contract.sh rust/target/debug/smortbox` / `scripts/stress.py` |
+| Live 4-service full-stack E2E (`cloud` + `node` + `runner` + `desktop`) | `python3 scripts/e2e-platform.py` |
+| Full stack Docker Compose | `docker compose -f deploy/compose.yml up` |
+| Real KVM / Docker E2E | `scripts/e2e.sh firecracker` or `scripts/e2e.sh docker` |
 
 ## License
 

@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Tests a running bloodbox server with real sandboxes. Deletes the sandboxes it creates.
+# Tests a running smortbox server with real sandboxes. Deletes the sandboxes it creates.
 #
-#   BLOODBOX_API_KEY=... scripts/e2e.sh docker
-#   sudo BLOODBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes
+#   SMORTBOX_API_KEY=... scripts/e2e.sh docker
+#   sudo SMORTBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes
 #
-# The server must allow 5 sandboxes and must have none. Needs curl and jq. Set BLOODBOX_CLI to the
-# bloodbox binary to test the command line too.
+# The server must allow 5 sandboxes and must have none. Needs curl and jq. Set SMORTBOX_CLI to the
+# smortbox binary to test the command line too.
 set -euo pipefail
 
 backend=${1:?usage: e2e.sh docker|firecracker}
-url=${BLOODBOX_URL:-http://127.0.0.1:8080}
+url=${SMORTBOX_URL:-http://127.0.0.1:8080}
 failed=0
 
 check() { # name, wanted, got
   if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: wanted '$2', got '$3'"; failed=1; fi
 }
 api() { # method, path, curl options
-  curl -sS -m 90 -X "$1" -H "Authorization: Bearer $BLOODBOX_API_KEY" "${@:3}" "$url/v1$2"
+  curl -sS -m 90 -X "$1" -H "Authorization: Bearer $SMORTBOX_API_KEY" "${@:3}" "$url/v1$2"
 }
 status() { api "$@" -o /dev/null -w '%{http_code}'; }
 create() { # JSON; prints the ID
@@ -72,16 +72,16 @@ check "files are listed" 3000000 "$(api GET "/sandboxes/$first/files/list?path=/
 check "a system file can't be changed" invalid_request "$(api PUT "/sandboxes/$first/files?path=/etc/passwd" -d x | jq -r .code)"
 check "sandboxes don't share files" 404 "$(status GET "/sandboxes/$second/files?path=/work/data/file")"
 
-if [ -n "${BLOODBOX_CLI:-}" ]; then
-  export BLOODBOX_URL=$url BLOODBOX_API_KEY
-  cli=$("$BLOODBOX_CLI" create --name cli --memory 256)
+if [ -n "${SMORTBOX_CLI:-}" ]; then
+  export SMORTBOX_URL=$url SMORTBOX_API_KEY
+  cli=$("$SMORTBOX_CLI" create --name cli --memory 256)
   echo "$cli" >>"$work/created"
-  check "the command line runs commands" "a  b" "$("$BLOODBOX_CLI" exec -e "X=a  b" "$cli" printenv X)"
-  code=0; "$BLOODBOX_CLI" exec "$cli" 'exit 7' || code=$?
+  check "the command line runs commands" "a  b" "$("$SMORTBOX_CLI" exec -e "X=a  b" "$cli" printenv X)"
+  code=0; "$SMORTBOX_CLI" exec "$cli" 'exit 7' || code=$?
   check "and passes on exit codes" 7 "$code"
-  "$BLOODBOX_CLI" cp "$work/file" "$cli:/work/copy"
-  check "and copies files both ways" "$(sha256sum <"$work/file")" "$("$BLOODBOX_CLI" cp "$cli:/work/copy" - | sha256sum)"
-  "$BLOODBOX_CLI" rm "$cli"
+  "$SMORTBOX_CLI" cp "$work/file" "$cli:/work/copy"
+  check "and copies files both ways" "$(sha256sum <"$work/file")" "$("$SMORTBOX_CLI" cp "$cli:/work/copy" - | sha256sum)"
+  "$SMORTBOX_CLI" rm "$cli"
   check "and deletes" 404 "$(status GET "/sandboxes/$cli")"
 fi
 
@@ -100,16 +100,16 @@ check "it can be stopped" 502 "$(page)"
 check "and is listed as ended" false "$(api GET "/sandboxes/$first/processes" | jq '.[0].running')"
 api DELETE "/sandboxes/$first/ports/8000"
 check "a removed link doesn't work" 404 "$(page)"
-if [ -n "${BLOODBOX_CLI:-}" ]; then
+if [ -n "${SMORTBOX_CLI:-}" ]; then
   # `script` gives the command a terminal. Ctrl-C has to reach the program in the sandbox.
   code=0
   { sleep 3; printf 'tty; sleep 60\r'; sleep 2; printf '\003'; sleep 1; printf 'stty size; exit 9\r'; sleep 3; } |
-    timeout 30 script -qec "stty cols 101 rows 31; '$BLOODBOX_CLI' shell $first" /dev/null >"$work/shell" || code=$?
+    timeout 30 script -qec "stty cols 101 rows 31; '$SMORTBOX_CLI' shell $first" /dev/null >"$work/shell" || code=$?
   check "the shell passes on its exit code" 9 "$code"
   check "it is a real terminal" yes "$(grep -q '/dev/pts/[0-9]' "$work/shell" && echo yes)"
   check "it knows its size" yes "$(grep -q '31 101' "$work/shell" && echo yes)"
-  id=$("$BLOODBOX_CLI" start "$first" 'echo one; sleep 1; echo two')
-  check "the command line follows a program" "one two" "$("$BLOODBOX_CLI" logs -f "$first" "$id" | xargs)"
+  id=$("$SMORTBOX_CLI" start "$first" 'echo one; sleep 1; echo two')
+  check "the command line follows a program" "one two" "$("$SMORTBOX_CLI" logs -f "$first" "$id" | xargs)"
 fi
 
 reach() { run "$1" "curl -s -m 5 -o /dev/null $2 && echo reached || echo blocked" | head -1; }
@@ -232,7 +232,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   status DELETE "/sandboxes/$limited" >/dev/null
 
   limits=$(api GET /server)
-  real=$(sed -n 's/^BLOODBOX_MEMORY_MB=//p' /etc/bloodbox/bloodbox.env)
+  real=$(sed -n 's/^SMORTBOX_MEMORY_MB=//p' /etc/smortbox/smortbox.env)
   if [ -n "$real" ]; then
     third=$(create "{\"memory_mb\":$(jq '.limits.memory_mb - .used.memory_mb' <<<"$limits")}")
     check "memory is oversold" true "$(api GET /server | jq ".used.memory_mb > $real")"
@@ -243,7 +243,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
 
   pkill -KILL -f "firecracker.*$second"
   check "a crashed VM is noticed" failed "$(wait_for "$second" failed)"
-  systemctl restart bloodbox
+  systemctl restart smortbox
   for _ in $(seq 50); do curl -fs -o /dev/null "$url/healthz" && break; sleep 0.2; done
   check "a restart stops running sandboxes" failed "$(state "$first")"
   check "but not paused ones" paused "$(state "$base")"
@@ -265,8 +265,8 @@ remove_created
 check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
 if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
-  check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
+  check "no disk is left" "" "$(find /var/lib/smortbox/vms /var/lib/smortbox/saved -mindepth 1)"
 else
-  check "no container is left" "" "$(docker ps -aq --filter label=bloodbox)"
+  check "no container is left" "" "$(docker ps -aq --filter label=smortbox)"
 fi
 exit "$failed"

@@ -1,0 +1,25 @@
+#!/bin/sh
+# The first process in a microVM. Prepares the system, then runs the agent as the sandbox user.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=755 tmpfs /run
+ln -sf /proc/self/fd /dev/fd
+hostname sandbox
+ip link set lo up 2>/dev/null
+export HOME=/home/sandbox USER=sandbox
+# Lets the server correct the clock and the address after a pause. Only root can do that, so this starts
+# before the image's settings could choose what it runs.
+smortbox-agent --setup &
+# The ENV of the Dockerfile.
+. /etc/smortbox-env
+# The image's own PATH may not have the tools below.
+PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+. /etc/smortbox-workdir
+exec tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+  /usr/local/bin/smortbox-agent --vsock

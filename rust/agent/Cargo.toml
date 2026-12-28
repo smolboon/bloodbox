@@ -1,6 +1,6 @@
 [package]
-name = "bloodbox-agent"
-description = "Runs commands and handles files inside a bloodbox sandbox"
+name = "smortbox-agent"
+description = "Runs commands and handles files inside a smortbox sandbox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "smortbox-desktop"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+gpui = "=0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+
+[patch.crates-io]
+gpui = { path = "../../third_party/BloodUI/crates/gpui-compat" }
+
+[workspace]

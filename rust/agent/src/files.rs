@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::OFlags;
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::protocol::{FileEntry, MAX_FILE_BYTES, Reply, Response};
+use crate::protocol::{FileEntry, MAX_CHUNK_BYTES, MAX_FILE_BYTES, Reply, Response};
 
 const MAX_ENTRIES: usize = 1000;
 
@@ -82,7 +82,7 @@ pub async fn write(path: &str, body: &[u8]) -> io::Result<Reply> {
 async fn create_temporary(folder: &Path) -> io::Result<(PathBuf, fs::File)> {
     loop {
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = folder.join(format!(".bloodbox-{}-{count}", std::process::id()));
+        let path = folder.join(format!(".smortbox-{}-{count}", std::process::id()));
         let mut options = fs::OpenOptions::new();
         match options.write(true).create_new(true).open(&path).await {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -117,4 +117,65 @@ pub async fn list(path: &str) -> io::Result<Reply> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Reads up to `max_bytes` (capped at [`MAX_CHUNK_BYTES`]) starting at `offset`.
+pub async fn read_chunk(path: &str, offset: u64, max_bytes: u32) -> io::Result<Reply> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    let total_bytes = meta.len();
+    let limit = (max_bytes as usize).clamp(1, MAX_CHUNK_BYTES);
+    file.seek(io::SeekFrom::Start(offset)).await?;
+    let mut body = Vec::new();
+    file.take(limit as u64).read_to_end(&mut body).await?;
+    let eof = offset.saturating_add(body.len() as u64) >= total_bytes || body.is_empty();
+    Ok(Reply {
+        response: Response::FileChunk { eof, total_bytes },
+        body,
+    })
+}
+
+/// Writes a chunk at `offset`. When `truncate` is set, creates/truncates the file first.
+pub async fn write_chunk(
+    path: &str,
+    offset: u64,
+    truncate: bool,
+    body: &[u8],
+) -> io::Result<Reply> {
+    let resolved = match fs::canonicalize(path).await {
+        Ok(p) => p,
+        Err(_) if fs::symlink_metadata(path).await.is_ok() => {
+            return Err(invalid("the path is a broken link"));
+        }
+        Err(_) => PathBuf::from(path),
+    };
+    if let Ok(meta) = fs::metadata(&resolved).await
+        && !meta.is_file()
+    {
+        return Err(invalid("not a regular file"));
+    }
+    let (Some(folder), Some(_)) = (resolved.parent(), resolved.file_name()) else {
+        return Err(invalid("not a file name"));
+    };
+    fs::create_dir_all(folder).await?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(truncate)
+        .open(&resolved)
+        .await?;
+    file.seek(io::SeekFrom::Start(offset)).await?;
+    file.write_all(body).await?;
+    file.flush().await?;
+    Ok(Reply {
+        response: Response::Written,
+        body: Vec::new(),
+    })
 }

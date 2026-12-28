@@ -4,9 +4,9 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox_agent::protocol::Size;
 use futures_util::{SinkExt, StreamExt};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
+use smortbox_agent::protocol::Size;
 use tokio::io::AsyncReadExt;
 use tokio::time::interval;
 use tokio_tungstenite::connect_async;
@@ -43,7 +43,7 @@ fn size() -> Size {
 /// Runs until the shell ends.
 pub(crate) fn run(url: &str, key: &str, sandbox: &str) -> Result<ExitCode, String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("this needs a terminal. Use `bloodbox exec` in scripts".into());
+        return Err("this needs a terminal. Use `smortbox exec` in scripts".into());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -57,7 +57,7 @@ pub(crate) fn run(url: &str, key: &str, sandbox: &str) -> Result<ExitCode, Strin
         .strip_prefix("exit code ")
         .and_then(|code| code.parse().ok());
     if code.is_none() {
-        eprintln!("bloodbox: {reason}");
+        eprintln!("smortbox: {reason}");
     }
     Ok(code.map_or(ExitCode::FAILURE, ExitCode::from))
 }
@@ -73,9 +73,9 @@ async fn connect(url: &str, key: &str, sandbox: &str) -> Result<String, String> 
     );
     let mut request = address
         .into_client_request()
-        .map_err(|error| format!("BLOODBOX_URL isn't valid: {error}"))?;
+        .map_err(|error| format!("SMORTBOX_URL isn't valid: {error}"))?;
     let key = HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|_| "BLOODBOX_API_KEY isn't valid")?;
+        .map_err(|_| "SMORTBOX_API_KEY isn't valid")?;
     request.headers_mut().insert("Authorization", key);
     let (socket, _) = connect_async(request).await.map_err(explain)?;
     let (mut to_server, mut from_server) = socket.split();

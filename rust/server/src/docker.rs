@@ -14,10 +14,10 @@ use tokio::time::timeout;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 
 /// Images are Docker images with this name, and sandbox images are their tags.
-const IMAGE: &str = "bloodbox";
-const NETWORK: &str = "bloodbox";
-const PREFIX: &str = "bloodbox-";
-const AGENT: &str = "/usr/local/bin/bloodbox-agent";
+const IMAGE: &str = "smortbox";
+const NETWORK: &str = "smortbox";
+const PREFIX: &str = "smortbox-";
+const AGENT: &str = "/usr/local/bin/smortbox-agent";
 const TIMEOUT: Duration = Duration::from_mins(1);
 
 pub struct Docker {
@@ -42,7 +42,7 @@ impl Docker {
         }
         Ok(Self {
             agent_path,
-            label: format!("bloodbox={}", db_path.display()),
+            label: format!("smortbox={}", db_path.display()),
         })
     }
 }

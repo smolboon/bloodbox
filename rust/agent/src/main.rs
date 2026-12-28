@@ -4,13 +4,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bloodbox_agent::{Background, accept};
+use smortbox_agent::{Background, accept};
 use tokio::io::{AsyncWriteExt, copy, stdin, stdout};
 use tokio::net::{UnixListener, UnixStream};
 
 /// Where the agent of a container listens, unless the second argument is another path. Any user of the container may use it, because they are all
 /// the same person.
-const SOCKET: &str = "/tmp/.bloodbox-agent.sock";
+const SOCKET: &str = "/tmp/.smortbox-agent.sock";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -25,13 +25,13 @@ async fn main() -> ExitCode {
         // Waits until the agent of this container answers.
         Some("--check") => check().await,
         _ => Err(io::Error::other(
-            "usage: bloodbox-agent --vsock | --setup | --unix | --stdio | --check",
+            "usage: smortbox-agent --vsock | --setup | --unix | --stdio | --check",
         )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("bloodbox-agent: {error}");
+            eprintln!("smortbox-agent: {error}");
             ExitCode::FAILURE
         }
     }
@@ -53,8 +53,8 @@ async fn listen_unix() -> io::Result<()> {
         let (stream, _) = accept(|| listener.accept()).await;
         let background = background.clone();
         tokio::spawn(async move {
-            if let Err(error) = bloodbox_agent::serve(stream, &background).await {
-                eprintln!("bloodbox-agent: {error}");
+            if let Err(error) = smortbox_agent::serve(stream, &background).await {
+                eprintln!("smortbox-agent: {error}");
             }
         });
     }
@@ -96,7 +96,7 @@ async fn check() -> io::Result<()> {
 /// Only the server may change the clock and the address, not programs in the sandbox.
 #[cfg(target_os = "linux")]
 async fn listen_for_setup() -> io::Result<()> {
-    use bloodbox_agent::protocol::SETUP_PORT;
+    use smortbox_agent::protocol::SETUP_PORT;
     use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener};
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, SETUP_PORT))?;
@@ -107,8 +107,8 @@ async fn listen_for_setup() -> io::Result<()> {
         }
         // A connection from before a pause can look open forever, so it must not hold up the next one.
         tokio::spawn(async move {
-            if let Err(error) = bloodbox_agent::serve_setup(stream).await {
-                eprintln!("bloodbox-agent: {error}");
+            if let Err(error) = smortbox_agent::serve_setup(stream).await {
+                eprintln!("smortbox-agent: {error}");
             }
         });
     }
@@ -116,7 +116,7 @@ async fn listen_for_setup() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 async fn listen() -> io::Result<()> {
-    use bloodbox_agent::protocol::VSOCK_PORT;
+    use smortbox_agent::protocol::VSOCK_PORT;
     use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, VSOCK_PORT))?;
@@ -125,8 +125,8 @@ async fn listen() -> io::Result<()> {
         let (stream, _) = accept(|| listener.accept()).await;
         let background = background.clone();
         tokio::spawn(async move {
-            if let Err(error) = bloodbox_agent::serve(stream, &background).await {
-                eprintln!("bloodbox-agent: {error}");
+            if let Err(error) = smortbox_agent::serve(stream, &background).await {
+                eprintln!("smortbox-agent: {error}");
             }
         });
     }

@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Pricing — smortbox · Cloud computers &amp; multi-harness AI agents</title>
+  <link rel="stylesheet" href="style.css">
+  <meta name="description" content="Transparent hybrid pricing for Smortbox: Local & Worktree BloodUI Cockpit free forever, $0 AI subscription markup (BYOS), paused RAM free, and exact per-second Firecracker microVM billing.">
+  <meta property="og:title" content="Pricing — smortbox">
+  <meta property="og:description" content="Free local cockpit forever. Pay only for active Firecracker microVM seconds with $0 AI markup and free paused RAM.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://smortbox.dev/og.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <style>
+    .pricing-hero { padding-bottom: 2.75rem; margin-bottom: 2.25rem; }
+    .pricing-hero h1 { max-width: 18ch; }
+    .section-head { margin: 3rem 0 1.25rem; }
+    .section-head p { margin: .35rem 0 0; color: var(--muted); max-width: 44rem; }
+
+    .tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr)); gap: 1.15rem; margin: 1.5rem 0 2.5rem; }
+    .tier { display: flex; flex-direction: column; justify-content: space-between; position: relative; transition: border-color .15s ease; }
+    .tier.featured { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(191, 255, 0, 0.25), 0 14px 36px rgba(0, 0, 0, 0.45);
+      background: linear-gradient(180deg, rgba(191, 255, 0, 0.06) 0%, var(--card) 38%); }
+    .tier.enterprise { border-color: rgba(34, 211, 238, 0.45);
+      background: linear-gradient(180deg, rgba(34, 211, 238, 0.06) 0%, var(--card) 40%); }
+    .tier-badge { display: inline-block; font: 700 .7rem/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .06em;
+      text-transform: uppercase; padding: .28rem .55rem; border-radius: 999px; margin-bottom: .75rem;
+      border: 1px solid var(--line); color: var(--accent-alt); background: var(--code); }
+    .tier.featured .tier-badge { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+    .tier h2 { font-size: 1.15rem; margin: 0; }
+    .price { margin: .65rem 0 .25rem; font: 700 2.1rem/1.05 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: -.03em; color: var(--text); }
+    .price span { font-size: .85rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+    .tier-sub { font-size: .88rem; color: var(--muted); margin: 0 0 1rem; min-height: 2.7rem; }
+    .tier-credits { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; color: var(--accent);
+      background: var(--code); border: 1px solid var(--line); border-radius: .4rem; padding: .45rem .65rem; margin-bottom: 1rem; }
+    .tier.enterprise .tier-credits { color: var(--accent-alt); }
+    .tier ul { list-style: none; padding: 0; margin: 0 0 1.25rem; display: grid; gap: .48rem; font-size: .88rem; color: #cbd5e1; }
+    .tier li { padding-left: 1.15rem; position: relative; }
+    .tier li::before { content: "✓"; position: absolute; left: 0; color: var(--accent); font-weight: 700; }
+    .tier.enterprise li::before { color: var(--accent-alt); }
+    .tier .button { width: 100%; text-align: center; }
+
+    .table-wrap { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: .75rem; margin: 1.25rem 0 2rem; }
+    table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+    th, td { text-align: left; padding: .85rem 1rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    tr:last-child td { border-bottom: 0; }
+    th { font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--code); }
+    td.rate { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); white-space: nowrap; font-weight: 600; }
+    td.free-rate { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--good); white-space: nowrap; font-weight: 700; }
+    td.alt-rate { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent-alt); white-space: nowrap; font-weight: 600; }
+    td.note { color: var(--muted); font-size: .86rem; }
+
+    .byos-callout { border-color: rgba(191, 255, 0, 0.4); display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 1.5rem; align-items: center; margin: 2.5rem 0; }
+    @media (max-width: 44rem) { .byos-callout { grid-template-columns: minmax(0, 1fr); } }
+    .top nav a.active { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <a class="logo" href="/">smortbox</a>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/pricing" class="active">Pricing</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="https://github.com/smolboon/smortbox">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero pricing-hero">
+      <h1>Zero AI markup. Pay only for active compute.</h1>
+      <p class="lead">
+        The native BloodUI Cockpit for <strong>Local</strong> &amp; <strong>Git Worktree</strong> agent threads is
+        <strong>free forever</strong> (MIT open source). Scale seamlessly to hardware-isolated Firecracker cloud microVMs
+        with exact per-second metering, free paused RAM, and <strong>$0 BYOS AI markup</strong>.
+      </p>
+      <div class="pills">
+        <span class="pill">Local &amp; Worktree Free Forever</span>
+        <span class="pill">Blood Browser · 26 MB · 34× Less RAM</span>
+        <span class="pill">38 Unified MCP Tools</span>
+        <span class="pill">BYOS · $0 AI Markup</span>
+        <span class="pill">Paused RAM $0/sec</span>
+      </div>
+      <p class="actions">
+        <a class="button" href="https://github.com/smolboon/smortbox">Start Free (`npx smortbox sh`)</a>
+        <a class="button quiet" href="#unit-pricing">Inspect Per-Second Rates</a>
+      </p>
+    </section>
+
+    <section class="numbers">
+      <div><strong>$0</strong><p>Local &amp; Git Worktree cockpit — free forever, open source MIT</p></div>
+      <div><strong>0%</strong><p>AI markup with BYOS (Claude Code, Codex, OpenCode, Pi, Gemini, Cursor)</p></div>
+      <div><strong>$0/s</strong><p>compute &amp; RAM while a microVM is paused (wake in 80–180 ms)</p></div>
+      <div><strong>1s</strong><p>exact integer microdollar metering with zero floating-point drift</p></div>
+    </section>
+
+    <div class="section-head">
+      <h2>Hybrid Cockpit + Cloud Computer Plans</h2>
+      <p>Every paid plan includes more monthly compute credits than the subscription fee — use credits across CPU microVMs, 26 MB Blood Browser sandboxes (34× less RAM vs Chromium), XFS CoW forks, Android templates, and GPU workers.</p>
+    </div>
+
+    <section class="tiers">
+      <!-- Free -->
+      <article class="card tier">
+        <div>
+          <span class="tier-badge">Free Forever</span>
+          <h2>Free</h2>
+          <p class="price">$0<span> / month</span></p>
+          <p class="tier-sub">Full Local &amp; Git Worktree BloodUI Cockpit forever, plus cloud starter sandboxes.</p>
+          <div class="tier-credits">1 cloud box · 1,000 starter credits ($5)</div>
+          <ul>
+            <li>Unlimited Local &amp; Worktree agent threads</li>
+            <li>All 7 harnesses (BYOS · $0 AI markup)</li>
+            <li>Up to 5 saved / 2 burst running cloud boxes</li>
+            <li>Up to 2 vCPU, 2 GB RAM &amp; 10 GB disk per box</li>
+            <li>3 snapshots &amp; 10 GB monthly egress</li>
+            <li>26 MB Blood Browser (zero Chromium) &amp; 38 MCP tools</li>
+            <li>Autonomous agent signup (`smortbox login --agent`)</li>
+          </ul>
+        </div>
+        <a class="button quiet" href="https://github.com/smolboon/smortbox">Start Free</a>
+      </article>
+
+      <!-- Pro -->
+      <article class="card tier">
+        <div>
+          <span class="tier-badge">Individual</span>
+          <h2>Pro</h2>
+          <p class="price">$29<span> / month</span></p>
+          <p class="tier-sub">For solo engineers teleporting live sessions between laptop and cloud microVMs.</p>
+          <div class="tier-credits">$30 / mo included compute credits</div>
+          <ul>
+            <li>Everything in Free + Live Local ↔ Cloud Teleport</li>
+            <li>Up to 25 machines (10 concurrent running)</li>
+            <li>Up to 8 vCPU, 16 GB RAM &amp; 50 GB disk per box</li>
+            <li>25 snapshots &amp; 100 GB monthly egress</li>
+            <li>AES-256-GCM Org Secrets (`sbsec_...` proxy)</li>
+            <li>Server-side Ed25519 SSH commit signing</li>
+          </ul>
+        </div>
+        <a class="button quiet" href="https://github.com/smolboon/smortbox">Get Pro</a>
+      </article>
+
+      <!-- Builder -->
+      <article class="card tier featured">
+        <div>
+          <span class="tier-badge">Most Popular</span>
+          <h2>Builder</h2>
+          <p class="price">$99<span> / month</span></p>
+          <p class="tier-sub">For power builders running VM-forked Zerg swarms, Blood Browser/Android agents &amp; GPUs.</p>
+          <div class="tier-credits">$110 / mo included compute credits</div>
+          <ul>
+            <li>Everything in Pro + <strong>GPU microVMs unlocked</strong></li>
+            <li>Up to 100 machines (40 concurrent running)</li>
+            <li>Up to 16 vCPU, 32 GB RAM &amp; 100 GB disk per box</li>
+            <li>100 snapshots &amp; 500 GB monthly egress</li>
+            <li>Hybrid Blood Browser pool &amp; ephemeral <code>sbcdp_v1</code> CDP</li>
+            <li>1.5 s XFS CoW VM-Forked Zerg Swarms &amp; Loops</li>
+          </ul>
+        </div>
+        <a class="button" href="https://github.com/smolboon/smortbox">Start Building</a>
+      </article>
+
+      <!-- Team -->
+      <article class="card tier">
+        <div>
+          <span class="tier-badge">Organizations</span>
+          <h2>Team</h2>
+          <p class="price">$100<span> / seat</span></p>
+          <p class="tier-sub">Or <strong>$299/mo</strong> flat workspace bundle with shared org vault, RBAC &amp; hosted MCP.</p>
+          <div class="tier-credits">$350 / mo included workspace credits</div>
+          <ul>
+            <li>Up to 500 machines (200 concurrent running)</li>
+            <li>Up to 32 vCPU, 64 GB RAM &amp; 250 GB disk per box</li>
+            <li>500 snapshots &amp; 2 TB monthly egress</li>
+            <li>GPUs included (T4, L4, A10G, A100, H100)</li>
+            <li>Multi-user Orgs, RBAC &amp; scoped `sbk_...` keys</li>
+            <li>HMAC-SHA256 webhooks, Audit Logs &amp; Hosted MCP</li>
+          </ul>
+        </div>
+        <a class="button quiet" href="https://github.com/smolboon/smortbox">Launch Team Workspace</a>
+      </article>
+
+      <!-- Enterprise -->
+      <article class="card tier enterprise">
+        <div>
+          <span class="tier-badge">Custom / BYOC</span>
+          <h2>Enterprise</h2>
+          <p class="price">Custom<span> · BYOC</span></p>
+          <p class="tier-sub">Deploy `smortbox-node` on your own bare-metal Linux KVM fleet or dedicated VPC.</p>
+          <div class="tier-credits">$2,000+ baseline credits · Volume rates</div>
+          <ul>
+            <li>Up to 5,000 machines (2,000 running) per cluster</li>
+            <li>Up to 64 vCPU, 256 GB RAM &amp; 1 TB disk per VM</li>
+            <li>Dedicated Firecracker Jailer UID/GID chroot isolation</li>
+            <li>Bring Your Own Cloud (AWS, GCP, bare-metal KVM)</li>
+            <li>SSO / SAML, custom egress policies &amp; private peering</li>
+            <li>Dedicated Slack channel &amp; 99.95% uptime SLA</li>
+          </ul>
+        </div>
+        <a class="button quiet" href="https://github.com/smolboon/smortbox">Contact Enterprise</a>
+      </article>
+    </section>
+
+    <div class="section-head" id="unit-pricing">
+      <h2>Transparent Per-Second Unit Pricing</h2>
+      <p>Usage above included plan credits is metered by the exact second in integer microdollars (`1 USD = 1,000,000 µ$`). Pause idle microVMs automatically with `pause_on_timeout: true` and pay zero for paused RAM.</p>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Resource</th>
+            <th>Per-Second Rate</th>
+            <th>Equivalent Rate</th>
+            <th>Billing Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Active vCPU</strong></td>
+            <td class="rate">$0.000014 / vCPU-sec</td>
+            <td><code>$0.0504 / vCPU-hr</code></td>
+            <td class="note">Billed strictly while the Firecracker microVM is running.</td>
+          </tr>
+          <tr>
+            <td><strong>Active Memory (RAM)</strong></td>
+            <td class="rate">$0.000004 / GiB-sec</td>
+            <td><code>$0.0144 / GiB-hr</code></td>
+            <td class="note">Billed only while running. 26 MB Blood Browser uses ~29 MB RSS (34× less RAM than Chromium) — run browser agents in lean 512 MB microVMs.</td>
+          </tr>
+          <tr>
+            <td><strong>Paused RAM &amp; Stopped Compute</strong></td>
+            <td class="free-rate">$0.00 / sec (FREE)</td>
+            <td><code>$0.00 / hr</code></td>
+            <td class="note">Full RAM &amp; process state snapshotted to disk; auto-wakes in 80–180 ms on HTTP or exec.</td>
+          </tr>
+          <tr>
+            <td><strong>Persistent Disk &amp; Snapshots</strong></td>
+            <td class="rate">$0.00000005 / GiB-sec</td>
+            <td><code>~$0.13 / GiB-mo</code></td>
+            <td class="note">XFS CoW reflinks deduplicate forked disks &amp; shared snapshot layers.</td>
+          </tr>
+          <tr>
+            <td><strong>Outbound Internet Egress</strong></td>
+            <td class="alt-rate">$0.09 / GiB</td>
+            <td><code>over plan allowance</code></td>
+            <td class="note">10 GB – 20 TB included monthly depending on tier; intra-region transfers free.</td>
+          </tr>
+          <tr>
+            <td><strong>NVIDIA T4 GPU</strong> (16 GB)</td>
+            <td class="alt-rate">$0.000150 / GPU-sec</td>
+            <td><code>$0.54 / GPU-hr</code></td>
+            <td class="note">Available on Builder, Team &amp; Enterprise tiers.</td>
+          </tr>
+          <tr>
+            <td><strong>NVIDIA L4 GPU</strong> (24 GB)</td>
+            <td class="alt-rate">$0.000220 / GPU-sec</td>
+            <td><code>$0.79 / GPU-hr</code></td>
+            <td class="note">Ideal for vision, browser &amp; multimodal inference workloads.</td>
+          </tr>
+          <tr>
+            <td><strong>NVIDIA A10G GPU</strong> (24 GB)</td>
+            <td class="alt-rate">$0.000300 / GPU-sec</td>
+            <td><code>$1.08 / GPU-hr</code></td>
+            <td class="note">High-throughput code &amp; embedding inference.</td>
+          </tr>
+          <tr>
+            <td><strong>NVIDIA A100 GPU</strong> (80 GB)</td>
+            <td class="alt-rate">$0.000800 / GPU-sec</td>
+            <td><code>$2.88 / GPU-hr</code></td>
+            <td class="note">Large-context local model serving and fine-tuning.</td>
+          </tr>
+          <tr>
+            <td><strong>NVIDIA H100 GPU</strong> (80 GB)</td>
+            <td class="alt-rate">$0.001100 / GPU-sec</td>
+            <td><code>$3.96 / GPU-hr</code></td>
+            <td class="note">Maximum throughput RL, eval sweeps &amp; parallel agent inference.</td>
+          </tr>
+          <tr>
+            <td><strong>AI Harness Subscriptions (BYOS)</strong></td>
+            <td class="free-rate">$0.00 (0% Markup)</td>
+            <td><code>Bring Your Own Sub</code></td>
+            <td class="note">Run Claude Code, Codex, OpenCode, Pi, Gemini CLI, Cursor &amp; Hermes with your own login.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <section class="card byos-callout">
+      <div>
+        <h2>Self-Host Everything Under MIT — $0 License Fee</h2>
+        <p>
+          Want zero cloud bills? Run the exact same <code>smortbox</code> node engine, <code>smortbox-cloud</code>
+          control plane, <code>smortbox-runner</code>, and BloodUI desktop cockpit on any Linux KVM bare-metal server
+          in ~15 minutes.
+        </p>
+      </div>
+      <pre><code># Self-host on Linux KVM or try Cloud
+npx smortbox@latest sh --agent
+smortbox create --name dev --cpus 2 --memory 2048
+smortbox pause dev   # $0/sec while paused</code></pre>
+    </section>
+
+    <section class="features">
+      <div class="card">
+        <h3>Why is paused RAM free?</h3>
+        <p>Pausing flushes Firecracker VM memory to XFS storage and frees 100% of host vCPU and RAM immediately. You only pay tiny storage pennies until an HTTP preview or API call wakes it in ~100 ms.</p>
+      </div>
+      <div class="card">
+        <h3>How does BYOS $0 AI markup work?</h3>
+        <p>Smortbox never proxies or resells LLM tokens at a markup. Your coding harnesses authenticate with your existing subscriptions; transient sandbox auth lives strictly in tmpfs and is wiped before sleep.</p>
+      </div>
+      <div class="card">
+        <h3>Hard spend caps &amp; real-time metering</h3>
+        <p>Every organization gets an exact microdollar credit ledger via <code>GET /v1/usage</code> and Hosted MCP. When credits hit $0, scheduling halts cleanly with HTTP <code>402 insufficient_credits</code> — zero surprise bills.</p>
+      </div>
+    </section>
+
+    <p class="small">
+      All prices in USD. Open source under MIT. Inspect the billing engine directly in
+      <a href="https://github.com/smolboon/smortbox"><code>rust/cloud/src/billing.rs</code></a>
+      or read <a href="/llms.txt"><code>/llms.txt</code></a> for agent integration.
+    </p>
+  </main>
+</body>
+</html>
