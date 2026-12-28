@@ -929,7 +929,7 @@ async fn create_thread_internal(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map_or_else(
-            || format!("{} thread {}", req.harness.display_name(), &id),
+            || format!("{} thread {}", req.harness.display_name(), id),
             ToOwned::to_owned,
         );
 
@@ -2805,7 +2805,7 @@ async fn run_swarm(
         .targets
         .into_iter()
         .enumerate()
-        .zip(resolved_modes.into_iter().zip(target_sandbox_ids.into_iter()))
+        .zip(resolved_modes.into_iter().zip(target_sandbox_ids))
     {
         let worker = SwarmWorkerSpec {
             idx,
@@ -2995,7 +2995,7 @@ async fn provision_swarm_sandboxes(
         )));
     }
 
-    for (target_idx, sbx) in cloud_indices.into_iter().zip(forked.into_iter()) {
+    for (target_idx, sbx) in cloud_indices.into_iter().zip(forked) {
         assigned[target_idx] = Some(sbx.id);
     }
 
