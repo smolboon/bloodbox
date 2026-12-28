@@ -36,7 +36,7 @@ pub async fn claim_page(query: Result<Query<ClaimPageQuery>, QueryRejection>) ->
 
 /// Serves the Human Agent Self-Signup Approval UI with a path code (`GET /claim/{code}`).
 pub async fn claim_page_with_path(code: Result<Path<String>, PathRejection>) -> Response {
-    let prefill = code.ok().map(|Path(c)| c).unwrap_or_default();
+    let prefill = code.ok().map_or_default(|Path(c)| c);
     html_response(render_claim_html(&prefill))
 }
 

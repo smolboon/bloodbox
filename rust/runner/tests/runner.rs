@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(unknown_lints, clippy::assert_is_empty)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

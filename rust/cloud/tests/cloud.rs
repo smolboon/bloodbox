@@ -2350,7 +2350,7 @@ async fn ephemeral_ed25519_ssh_token_issue_verify_tamper_and_expiry() -> TestRes
     let signature = str_field(&issued, &["signature"])?;
     assert!(token.starts_with("sbssh_v1."));
     assert!(ca_pubkey.starts_with("ssh-ed25519 "));
-    assert!(!signature.is_empty());
+    assert_ne!(signature, "");
     assert!(str_field(&issued, &["ssh_command"])?.contains("dev@"));
     assert!(str_field(&issued, &["connect_url"])?.contains(&format!("/v1/sandboxes/{sbx_id}/terminal?token=")));
 

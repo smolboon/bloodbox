@@ -391,7 +391,8 @@ pub fn hex_decode(input: &str) -> Result<Vec<u8>, CryptoError> {
         return Err(CryptoError::InvalidHex("odd hex string length".into()));
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
+    let (pairs, _) = raw.as_chunks::<2>();
+    for pair in pairs {
         let hi = decode_nibble(pair[0])?;
         let lo = decode_nibble(pair[1])?;
         out.push((hi << 4) | lo);
