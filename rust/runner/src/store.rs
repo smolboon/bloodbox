@@ -439,6 +439,80 @@ pub struct ByosCredentialRecord {
     pub updated_at: String,
 }
 
+/// Storage kind of a persisted thread checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    GitRef,
+    WorkspaceBundle,
+    VmSnapshot,
+}
+
+impl CheckpointKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitRef => "git_ref",
+            Self::WorkspaceBundle => "workspace_bundle",
+            Self::VmSnapshot => "vm_snapshot",
+        }
+    }
+}
+
+impl fmt::Display for CheckpointKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CheckpointKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "git_ref" => Ok(Self::GitRef),
+            "workspace_bundle" => Ok(Self::WorkspaceBundle),
+            "vm_snapshot" => Ok(Self::VmSnapshot),
+            other => Err(format!("invalid checkpoint kind: {other}")),
+        }
+    }
+}
+
+/// Persisted point-in-time checkpoint for a thread workspace or cloud microVM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointRecord {
+    pub id: String,
+    pub thread_id: String,
+    pub label: String,
+    pub kind: CheckpointKind,
+    pub ref_value: String,
+    pub files_count: usize,
+    pub created_at: String,
+}
+
+/// Input parameters for inserting a persisted [`CheckpointRecord`].
+#[derive(Debug, Clone)]
+pub struct NewCheckpointInput<'a> {
+    pub thread_id: &'a str,
+    pub label: &'a str,
+    pub kind: CheckpointKind,
+    pub ref_value: &'a str,
+    pub files_count: usize,
+}
+
+/// Aggregated durable store metrics exposed via Prometheus `GET /metrics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerMetricsSnapshot {
+    pub threads_local: u64,
+    pub threads_worktree: u64,
+    pub threads_cloud: u64,
+    pub archived_threads_total: u64,
+    pub checkpoints_total: u64,
+    pub approvals_pending: u64,
+    pub automations_total: u64,
+    pub automation_runs_total: u64,
+}
+
 /// Store error variants.
 #[derive(Debug)]
 pub enum StoreError {
@@ -1448,6 +1522,120 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Persists a new checkpoint record for `input.thread_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the thread does not exist, or [`StoreError`] on DB failure.
+    pub fn insert_checkpoint(
+        &self,
+        input: &NewCheckpointInput<'_>,
+    ) -> Result<CheckpointRecord, StoreError> {
+        let id = generate_id("chk");
+        let created_at = now_rfc3339();
+        let files_count = i64::try_from(input.files_count).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let _ = get_thread_inner(conn, input.thread_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("thread {}", input.thread_id)))?;
+            conn.execute(
+                "INSERT INTO checkpoints (
+                    id, thread_id, label, kind, ref_value, files_count, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    input.thread_id,
+                    input.label,
+                    input.kind.as_str(),
+                    input.ref_value,
+                    files_count,
+                    created_at,
+                ],
+            )?;
+            get_checkpoint_inner(conn, input.thread_id, &id)?
+                .ok_or_else(|| StoreError::NotFound(format!("checkpoint {id}")))
+        })
+    }
+
+    /// Lists newest-first checkpoints belonging to `thread_id`, capped at `limit`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the thread does not exist, or [`StoreError`] on query failure.
+    pub fn list_checkpoints(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CheckpointRecord>, StoreError> {
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let _ = get_thread_inner(conn, thread_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("thread {thread_id}")))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, label, kind, ref_value, files_count, created_at
+                 FROM checkpoints
+                 WHERE thread_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id, limit_i64], checkpoint_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fetches a single checkpoint by `checkpoint_id` scoped to `thread_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if no matching checkpoint exists.
+    pub fn get_checkpoint(
+        &self,
+        thread_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointRecord, StoreError> {
+        self.with_conn(|conn| {
+            get_checkpoint_inner(conn, thread_id, checkpoint_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("checkpoint {checkpoint_id}")))
+        })
+    }
+
+    /// Computes an atomic snapshot of durable runner counts for Prometheus `GET /metrics`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if any database aggregation query fails.
+    pub fn metrics_snapshot(&self) -> Result<RunnerMetricsSnapshot, StoreError> {
+        self.with_conn(|conn| {
+            let mut snap = RunnerMetricsSnapshot::default();
+            {
+                let mut stmt = conn.prepare("SELECT mode, COUNT(*) FROM threads GROUP BY mode")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (mode, count) = row?;
+                    let count_u64 = u64::try_from(count.max(0)).unwrap_or(0);
+                    match mode.as_str() {
+                        "local" => snap.threads_local = count_u64,
+                        "worktree" => snap.threads_worktree = count_u64,
+                        "cloud" => snap.threads_cloud = count_u64,
+                        _ => {}
+                    }
+                }
+            }
+            snap.archived_threads_total =
+                query_count(conn, "SELECT COUNT(*) FROM threads WHERE archived != 0")?;
+            snap.checkpoints_total = query_count(conn, "SELECT COUNT(*) FROM checkpoints")?;
+            snap.approvals_pending = query_count(
+                conn,
+                "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending'",
+            )?;
+            snap.automations_total = query_count(conn, "SELECT COUNT(*) FROM automations")?;
+            snap.automation_runs_total =
+                query_count(conn, "SELECT COUNT(*) FROM automation_runs")?;
+            Ok(snap)
+        })
+    }
 }
 
 const INITIAL_SCHEMA_SQL: &str = "
@@ -1554,6 +1742,19 @@ const INITIAL_SCHEMA_SQL: &str = "
         payload_nonce BLOB NOT NULL,
         updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS checkpoints (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        ref_value TEXT NOT NULL,
+        files_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_checkpoints_thread_created
+        ON checkpoints(thread_id, created_at DESC);
 ";
 
 fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
@@ -1595,6 +1796,41 @@ fn get_approval_inner(conn: &Connection, id: &str) -> Result<Option<ApprovalReco
         .query_row(params![id], approval_from_row)
         .optional()?;
     Ok(rec)
+}
+
+fn get_checkpoint_inner(
+    conn: &Connection,
+    thread_id: &str,
+    checkpoint_id: &str,
+) -> Result<Option<CheckpointRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, label, kind, ref_value, files_count, created_at
+         FROM checkpoints
+         WHERE id = ?1 AND thread_id = ?2",
+    )?;
+    let rec = stmt
+        .query_row(params![checkpoint_id, thread_id], checkpoint_from_row)
+        .optional()?;
+    Ok(rec)
+}
+
+fn checkpoint_from_row(row: &Row<'_>) -> rusqlite::Result<CheckpointRecord> {
+    let kind_str: String = row.get("kind")?;
+    let files_raw: i64 = row.get("files_count")?;
+    Ok(CheckpointRecord {
+        id: row.get("id")?,
+        thread_id: row.get("thread_id")?,
+        label: row.get("label")?,
+        kind: parse_sql_enum(&kind_str, "kind")?,
+        ref_value: row.get("ref_value")?,
+        files_count: usize::try_from(files_raw.max(0)).unwrap_or(0),
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn query_count(conn: &Connection, sql: &str) -> Result<u64, StoreError> {
+    let raw: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(raw.max(0)).unwrap_or(0))
 }
 
 fn approval_from_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRecord> {
@@ -2008,6 +2244,57 @@ mod tests {
         assert!(!legacy.archived);
         let archived = store.update_thread("thr_legacy", None, None, None, None, Some(true))?;
         assert!(archived.archived);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoints_crud_and_metrics_snapshot_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let signer = CommitSigner::generate_ephemeral("test@local")?;
+        let store = Store::open_in_memory(signer)?;
+        let thread = store.create_thread(&NewThreadInput {
+            id: generate_id("thr"),
+            title: "Checkpoint Store Test".to_owned(),
+            harness: HarnessKind::Mock,
+            mode: ExecutionMode::Local,
+            model: "mock-v1".to_owned(),
+            effort: EffortLevel::Medium,
+            workspace_path: ".".to_owned(),
+            repo_root: None,
+            git_branch: None,
+            sandbox_id: None,
+            environment_name: None,
+            computer_access: ComputerAccess::Ask,
+            parent_thread_id: None,
+            is_side_chat: false,
+            state: ThreadState::Idle,
+            native_session_id: None,
+        })?;
+
+        let chk1 = store.insert_checkpoint(&NewCheckpointInput {
+            thread_id: &thread.id,
+            label: "first",
+            kind: CheckpointKind::WorkspaceBundle,
+            ref_value: r#"{"files":[]}"#,
+            files_count: 3,
+        })?;
+        let chk2 = store.insert_checkpoint(&NewCheckpointInput {
+            thread_id: &thread.id,
+            label: "second",
+            kind: CheckpointKind::VmSnapshot,
+            ref_value: "snap_123",
+            files_count: 0,
+        })?;
+
+        assert!(chk1.id.starts_with("chk_"));
+        assert_eq!(store.get_checkpoint(&thread.id, &chk1.id)?, chk1);
+        let listed = store.list_checkpoints(&thread.id, 10)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, chk2.id);
+        assert_eq!(listed[1].id, chk1.id);
+
+        let snap = store.metrics_snapshot()?;
+        assert_eq!(snap.threads_local, 1);
+        assert_eq!(snap.checkpoints_total, 2);
         Ok(())
     }
 }

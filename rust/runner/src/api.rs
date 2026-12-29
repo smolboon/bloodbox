@@ -6,12 +6,15 @@ use std::fmt::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use aws_lc_rs::constant_time;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -25,9 +28,10 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::git::{
-    GitDiffReport, GitError, SignedCommitOptions, SignedGitCommit, create_sandbox_signed_commit,
-    create_signed_commit, create_worktree, inspect_diff, inspect_repo, inspect_sandbox_diff,
-    is_git_repo, remove_worktree, validate_relative_path,
+    GitDiffReport, GitError, SignedCommitOptions, SignedGitCommit, apply_workspace_patch,
+    capture_workspace_patch, create_sandbox_signed_commit, create_signed_commit, create_worktree,
+    inspect_diff, inspect_repo, inspect_sandbox_diff, is_git_repo, remove_worktree,
+    validate_relative_path,
 };
 use crate::guard::{CommandGuard, ComputerAccess, GuardDecision, GuardVerdict};
 use crate::harness::{
@@ -41,13 +45,19 @@ use crate::sandbox_client::{
 use crate::signing::{CommitSigner, PublicKeyInfo, SignedCommitPayload, SigningError};
 use crate::store::{
     ApprovalRecord, ApprovalStatus, AutomationRecord, AutomationRunRecord, AutomationRunStatus,
-    AutomationTrigger, ByosCredentialRecord, EffortLevel, EnvironmentRecord, EventRecord,
-    ExecutionMode, NewAutomationInput, NewAutomationRunInput, NewThreadInput, Store, StoreError,
-    ThreadRecord, ThreadSearchHit, ThreadState, UpsertEnvironmentInput, generate_id, now_rfc3339,
+    AutomationTrigger, ByosCredentialRecord, CheckpointKind, CheckpointRecord, EffortLevel,
+    EnvironmentRecord, EventRecord, ExecutionMode, NewAutomationInput, NewAutomationRunInput,
+    NewCheckpointInput, NewThreadInput, Store, StoreError, ThreadRecord, ThreadSearchHit,
+    ThreadState, UpsertEnvironmentInput, generate_id, now_rfc3339,
 };
 use crate::teleport::{
     ImportOptions, RemoteImportPayload, SleepPrepReport, TeleportBundle, TeleportError,
     export_bundle_with_sandbox, import_bundle_with_sandbox, prepare_sleep, push_bundle_remote,
+};
+use crate::workspace::{
+    MAX_FILE_READ_BYTES, WorkspaceError, WorkspaceFileEntry, WorkspaceSnapshotBundle,
+    capture_workspace_bundle, copy_workspace_dir, list_workspace_dir, read_workspace_file,
+    resolve_cloud_path, restore_workspace_bundle,
 };
 
 const BROADCAST_CAPACITY: usize = 1024;
@@ -98,6 +108,7 @@ pub struct RunnerConfig {
     pub smortbox_api_key: Option<String>,
     pub blood_browser_url: Option<String>,
     pub blood_browser_token: Option<String>,
+    pub runner_token: Option<String>,
 }
 
 impl RunnerConfig {
@@ -119,6 +130,7 @@ impl RunnerConfig {
             smortbox_api_key: None,
             blood_browser_url: None,
             blood_browser_token: None,
+            runner_token: None,
         }
     }
 
@@ -151,6 +163,15 @@ impl RunnerConfig {
             .filter(|t| !t.is_empty());
         self
     }
+
+    /// Configures an optional bearer token gating HTTP API routes and `GET /metrics`.
+    #[must_use]
+    pub fn with_runner_token(mut self, token: Option<String>) -> Self {
+        self.runner_token = token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        self
+    }
 }
 
 /// Shared runtime state held by the Axum router and background automation scheduler.
@@ -170,6 +191,9 @@ struct RunnerInner {
     smortbox_api_key: Option<String>,
     blood_browser_url: Option<String>,
     blood_browser_token: Option<String>,
+    runner_token: Option<String>,
+    started_at: Instant,
+    http_requests_total: AtomicU64,
     event_tx: broadcast::Sender<ThreadEvent>,
     thread_sandbox_clients: Mutex<HashMap<String, SandboxClient>>,
     active_runs: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -211,6 +235,12 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let runner_token = config
+            .runner_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         Ok(Self {
             inner: Arc::new(RunnerInner {
@@ -224,6 +254,9 @@ impl AppState {
                 smortbox_api_key,
                 blood_browser_url,
                 blood_browser_token,
+                runner_token,
+                started_at: Instant::now(),
+                http_requests_total: AtomicU64::new(0),
                 event_tx,
                 thread_sandbox_clients: Mutex::new(HashMap::new()),
                 active_runs: Mutex::new(HashMap::new()),
@@ -361,8 +394,10 @@ impl AppState {
 
 /// Builds the complete `smortbox-runner` Axum HTTP + SSE [`Router`].
 pub fn router(state: AppState) -> Router {
+    let middleware_state = state.clone();
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/harnesses", get(list_harnesses))
         .route("/v1/threads", get(list_threads).post(create_thread))
         .route("/v1/threads/search", get(search_threads))
@@ -375,6 +410,17 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/threads/{id}/exec", post(exec_thread))
         .route("/v1/threads/{id}/browse", post(browse_thread))
         .route("/v1/threads/{id}/export", get(export_thread))
+        .route(
+            "/v1/threads/{id}/checkpoints",
+            get(list_checkpoints).post(create_checkpoint),
+        )
+        .route(
+            "/v1/threads/{id}/checkpoints/{checkpoint_id}/restore",
+            post(restore_checkpoint),
+        )
+        .route("/v1/threads/{id}/fork", post(fork_thread))
+        .route("/v1/threads/{id}/files", get(list_thread_files))
+        .route("/v1/threads/{id}/files/content", get(get_thread_file_content))
         .route("/v1/threads/{id}/approvals", get(list_thread_approvals))
         .route(
             "/v1/threads/{id}/approvals/{approval_id}",
@@ -410,6 +456,47 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/git/sign", post(git_sign))
         .route("/v1/git/verify", post(git_verify))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            middleware_state,
+            runner_request_middleware,
+        ))
+}
+
+async fn runner_request_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    state
+        .inner
+        .http_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    if req.uri().path() != "/healthz"
+        && let Some(expected) = state.inner.runner_token.as_deref()
+        && !is_authorized_runner_request(req.headers(), expected)
+    {
+        return ApiError::unauthorized("missing or invalid runner token").into_response();
+    }
+
+    next.run(req).await
+}
+
+fn is_authorized_runner_request(headers: &HeaderMap, expected_token: &str) -> bool {
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "))
+        .or_else(|| {
+            headers
+                .get("x-runner-token")
+                .and_then(|v| v.to_str().ok())
+        })
+        .map(str::trim);
+
+    supplied.is_some_and(|tok| {
+        constant_time::verify_slices_are_equal(tok.as_bytes(), expected_token.as_bytes()).is_ok()
+    })
 }
 
 /// Spawns a background loop that periodically runs enabled automations whose interval has elapsed.
@@ -480,6 +567,13 @@ impl ApiError {
         }
     }
 
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        }
+    }
+
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -487,9 +581,23 @@ impl ApiError {
         }
     }
 
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
             message: message.into(),
         }
     }
@@ -598,6 +706,21 @@ impl From<TeleportError> for ApiError {
                 message: msg,
             },
             TeleportError::Io(e) => Self::internal(e.to_string()),
+        }
+    }
+}
+
+impl From<WorkspaceError> for ApiError {
+    fn from(value: WorkspaceError) -> Self {
+        match value {
+            WorkspaceError::NotFound(msg) => Self::not_found(msg),
+            WorkspaceError::BadPath(msg)
+            | WorkspaceError::NotADirectory(msg)
+            | WorkspaceError::NotAFile(msg)
+            | WorkspaceError::InvalidBundle(msg) => Self::bad_request(msg),
+            WorkspaceError::SymlinkEscape(msg) => Self::forbidden(msg),
+            WorkspaceError::LimitExceeded(msg) => Self::payload_too_large(msg),
+            WorkspaceError::Io(err) => Self::internal(err.to_string()),
         }
     }
 }
@@ -1037,6 +1160,110 @@ pub struct GitVerifyResponse {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CreateCheckpointRequest {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListCheckpointsQuery {
+    #[serde(default = "default_checkpoints_limit")]
+    limit: usize,
+}
+
+const fn default_checkpoints_limit() -> usize {
+    50
+}
+
+/// Response envelope returned by `GET /v1/threads/{id}/checkpoints`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListCheckpointsResponse {
+    pub checkpoints: Vec<CheckpointRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RestoreCheckpointRequest {
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+/// Response returned by `POST /v1/threads/{id}/checkpoints/{checkpoint_id}/restore`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoreCheckpointResponse {
+    pub restored: bool,
+    pub checkpoint: CheckpointRecord,
+    pub files_restored: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ForkThreadRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    harness: Option<HarnessKind>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<EffortLevel>,
+    #[serde(default)]
+    up_to_event_id: Option<i64>,
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+/// Response returned by `POST /v1/threads/{id}/fork`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForkThreadResponse {
+    pub thread: ThreadRecord,
+    pub copied_events: usize,
+    pub forked_from: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListFilesQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+/// Response returned by `GET /v1/threads/{id}/files`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListFilesResponse {
+    pub path: String,
+    pub entries: Vec<WorkspaceFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileContentQuery {
+    path: String,
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+/// Response returned by `GET /v1/threads/{id}/files/content`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileContentResponse {
+    pub path: String,
+    pub content: Option<String>,
+    pub base64: Option<String>,
+    pub is_binary: bool,
+    pub bytes_len: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -1047,6 +1274,113 @@ async fn healthz() -> Json<Value> {
         "service": "smortbox-runner",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let snap = state.inner.store.metrics_snapshot()?;
+    let http_requests = state.inner.http_requests_total.load(Ordering::Relaxed);
+    let uptime_seconds = state.inner.started_at.elapsed().as_secs();
+
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_threads_total Total persisted threads grouped by execution mode."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_threads_total gauge");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_threads_total{{mode=\"local\"}} {}",
+        snap.threads_local
+    );
+    let _ = writeln!(
+        out,
+        "smortbox_runner_threads_total{{mode=\"worktree\"}} {}",
+        snap.threads_worktree
+    );
+    let _ = writeln!(
+        out,
+        "smortbox_runner_threads_total{{mode=\"cloud\"}} {}",
+        snap.threads_cloud
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_archived_threads_total Total archived threads."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_archived_threads_total gauge");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_archived_threads_total {}",
+        snap.archived_threads_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_checkpoints_total Total persisted thread checkpoints."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_checkpoints_total gauge");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_checkpoints_total {}",
+        snap.checkpoints_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_approvals_pending Pending Command Guard approval requests."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_approvals_pending gauge");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_approvals_pending {}",
+        snap.approvals_pending
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_automations_total Total configured scheduled automations."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_automations_total gauge");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_automations_total {}",
+        snap.automations_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_automation_runs_total Total recorded automation runs."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_automation_runs_total counter");
+    let _ = writeln!(
+        out,
+        "smortbox_runner_automation_runs_total {}",
+        snap.automation_runs_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_http_requests_total Total HTTP requests handled by smortbox-runner."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_http_requests_total counter");
+    let _ = writeln!(out, "smortbox_runner_http_requests_total {http_requests}");
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_runner_uptime_seconds Runner process uptime in seconds."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_runner_uptime_seconds gauge");
+    let _ = writeln!(out, "smortbox_runner_uptime_seconds {uptime_seconds}");
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response())
 }
 
 async fn list_harnesses() -> Json<Vec<HarnessDescriptor>> {
@@ -3158,6 +3492,503 @@ async fn create_side_chat(
             prompt_result,
         }),
     ))
+}
+
+async fn create_checkpoint(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<CheckpointRecord>), ApiError> {
+    let req: CreateCheckpointRequest = parse_optional_json(&body)?;
+    let thread = state.inner.store.get_thread(&id)?;
+    if thread.state == ThreadState::Closed {
+        return Err(ApiError::conflict(format!(
+            "thread {id} is closed and cannot create checkpoints"
+        )));
+    }
+
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || format!("Checkpoint {}", now_rfc3339()),
+            ToOwned::to_owned,
+        );
+
+    let (kind, ref_value, files_count, snapshot_id) = if thread.mode == ExecutionMode::Cloud
+        && let Some(sandbox_id) = thread.sandbox_id.clone()
+    {
+        let client = state
+            .resolve_sandbox_client(
+                Some(&thread.id),
+                req.smortbox_url.as_deref(),
+                req.smortbox_api_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                ApiError::service_unavailable(
+                    "cloud VM snapshot requires a configured smortbox server URL",
+                )
+            })?;
+        let snap_label = label.clone();
+        let snap = tokio::task::spawn_blocking(move || {
+            client.create_snapshot(&sandbox_id, Some(&snap_label))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("sandbox snapshot task panicked: {e}")))??;
+        let snap_id = snap.id;
+        (CheckpointKind::VmSnapshot, snap_id.clone(), 0, Some(snap_id))
+    } else {
+        let workspace = PathBuf::from(&thread.workspace_path);
+        let bundle = tokio::task::spawn_blocking(move || capture_workspace_bundle(&workspace))
+            .await
+            .map_err(|e| ApiError::internal(format!("checkpoint capture task panicked: {e}")))??;
+        let count = bundle.files.len();
+        let serialized = serde_json::to_string(&bundle)
+            .map_err(|e| ApiError::internal(format!("failed serializing checkpoint bundle: {e}")))?;
+        (CheckpointKind::WorkspaceBundle, serialized, count, None)
+    };
+
+    let record = state.inner.store.insert_checkpoint(&NewCheckpointInput {
+        thread_id: &id,
+        label: &label,
+        kind,
+        ref_value: &ref_value,
+        files_count,
+    })?;
+
+    let _ = state.emit_persisted_event(
+        &id,
+        "checkpoint.created",
+        &json!({
+            "checkpoint_id": record.id,
+            "label": record.label,
+            "kind": record.kind,
+            "files_count": record.files_count,
+            "snapshot_id": snapshot_id,
+            "sandbox_id": thread.sandbox_id,
+        }),
+    )?;
+
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn list_checkpoints(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ListCheckpointsQuery>,
+) -> Result<Json<ListCheckpointsResponse>, ApiError> {
+    let limit = query.limit.clamp(1, 200);
+    let checkpoints = state.inner.store.list_checkpoints(&id, limit)?;
+    Ok(Json(ListCheckpointsResponse { checkpoints }))
+}
+
+async fn restore_checkpoint(
+    State(state): State<AppState>,
+    Path((id, checkpoint_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<RestoreCheckpointResponse>, ApiError> {
+    let req: RestoreCheckpointRequest = parse_optional_json(&body)?;
+    let thread = state.inner.store.get_thread(&id)?;
+    if thread.state == ThreadState::Closed {
+        return Err(ApiError::conflict(format!(
+            "thread {id} is closed and cannot restore checkpoints"
+        )));
+    }
+    let checkpoint = state.inner.store.get_checkpoint(&id, &checkpoint_id)?;
+
+    let (files_restored, snapshot_id) = match checkpoint.kind {
+        CheckpointKind::VmSnapshot => {
+            let sandbox_id = thread.sandbox_id.clone().ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "thread {id} has no cloud sandbox_id bound for vm_snapshot restore"
+                ))
+            })?;
+            let client = state
+                .resolve_sandbox_client(
+                    Some(&thread.id),
+                    req.smortbox_url.as_deref(),
+                    req.smortbox_api_key.as_deref(),
+                )
+                .ok_or_else(|| {
+                    ApiError::service_unavailable(
+                        "cloud VM restore requires a configured smortbox server URL",
+                    )
+                })?;
+            let snap_ref = checkpoint.ref_value.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                client.restore_snapshot(&sandbox_id, &snap_ref)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("sandbox restore task panicked: {e}")))??;
+            (checkpoint.files_count, Some(checkpoint.ref_value.clone()))
+        }
+        CheckpointKind::WorkspaceBundle => {
+            let bundle: WorkspaceSnapshotBundle = serde_json::from_str(&checkpoint.ref_value)
+                .map_err(|e| {
+                    WorkspaceError::InvalidBundle(format!("corrupt workspace bundle JSON: {e}"))
+                })?;
+            let workspace = PathBuf::from(&thread.workspace_path);
+            let restored = tokio::task::spawn_blocking(move || {
+                restore_workspace_bundle(&workspace, &bundle)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("checkpoint restore task panicked: {e}")))??;
+            (restored, None)
+        }
+        CheckpointKind::GitRef => {
+            return Err(ApiError::bad_request(
+                "direct git_ref checkpoint restore is unsupported; use workspace_bundle or vm_snapshot",
+            ));
+        }
+    };
+
+    let _ = state.emit_persisted_event(
+        &id,
+        "checkpoint.restored",
+        &json!({
+            "checkpoint_id": checkpoint.id,
+            "label": checkpoint.label,
+            "kind": checkpoint.kind,
+            "files_restored": files_restored,
+            "snapshot_id": snapshot_id,
+            "sandbox_id": thread.sandbox_id,
+        }),
+    )?;
+
+    Ok(Json(RestoreCheckpointResponse {
+        restored: true,
+        checkpoint,
+        files_restored,
+    }))
+}
+
+struct ForkedTargetEnv {
+    mode: ExecutionMode,
+    workspace_path: String,
+    repo_root: Option<String>,
+    git_branch: Option<String>,
+    sandbox_id: Option<String>,
+    bound_client: Option<SandboxClient>,
+}
+
+async fn fork_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ForkThreadResponse>), ApiError> {
+    let req: ForkThreadRequest = parse_optional_json(&body)?;
+    let parent = state.inner.store.get_thread(&id)?;
+    let parent_events = state.inner.store.list_events(&id, None, req.up_to_event_id)?;
+
+    let new_id = generate_id("thr");
+    let harness = req.harness.unwrap_or(parent.harness);
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map_or_else(
+            || {
+                if harness == parent.harness {
+                    parent.model.clone()
+                } else {
+                    harness.default_model().to_owned()
+                }
+            },
+            ToOwned::to_owned,
+        );
+    let effort = req.effort.unwrap_or(parent.effort);
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| format!("Fork: {}", parent.title), ToOwned::to_owned);
+
+    let target = materialize_forked_environment(&state, &parent, &new_id, &req).await?;
+
+    let new_thread = state.inner.store.create_thread(&NewThreadInput {
+        id: new_id,
+        title,
+        harness,
+        mode: target.mode,
+        model,
+        effort,
+        workspace_path: target.workspace_path,
+        repo_root: target.repo_root,
+        git_branch: target.git_branch,
+        sandbox_id: target.sandbox_id,
+        environment_name: parent.environment_name.clone(),
+        computer_access: parent.computer_access,
+        parent_thread_id: Some(parent.id.clone()),
+        is_side_chat: false,
+        state: ThreadState::Idle,
+        native_session_id: None,
+    })?;
+
+    if let Some(client) = target.bound_client {
+        state.bind_thread_sandbox_client(&new_thread.id, client);
+    }
+
+    let copied_events = parent_events.len();
+    for ev in &parent_events {
+        state.inner.store.append_raw_event(
+            &new_thread.id,
+            &ev.kind,
+            &ev.payload_json,
+            &ev.created_at,
+        )?;
+    }
+
+    let fork_payload = json!({
+        "forked_from": parent.id,
+        "forked_thread_id": new_thread.id,
+        "title": new_thread.title,
+        "harness": new_thread.harness,
+        "mode": new_thread.mode,
+        "copied_events": copied_events,
+        "up_to_event_id": req.up_to_event_id,
+        "sandbox_id": new_thread.sandbox_id,
+        "git_branch": new_thread.git_branch,
+    });
+    let _ = state.emit_persisted_event(&parent.id, "thread.forked", &fork_payload)?;
+    let _ = state.emit_persisted_event(&new_thread.id, "thread.forked", &fork_payload)?;
+
+    let fresh_thread = state.inner.store.get_thread(&new_thread.id)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ForkThreadResponse {
+            thread: fresh_thread,
+            copied_events,
+            forked_from: parent.id,
+        }),
+    ))
+}
+
+async fn materialize_forked_environment(
+    state: &AppState,
+    parent: &ThreadRecord,
+    new_id: &str,
+    req: &ForkThreadRequest,
+) -> Result<ForkedTargetEnv, ApiError> {
+    if parent.mode == ExecutionMode::Cloud {
+        if let Some(source_sid) = parent.sandbox_id.clone() {
+            let client = state
+                .resolve_sandbox_client(
+                    Some(&parent.id),
+                    req.smortbox_url.as_deref(),
+                    req.smortbox_api_key.as_deref(),
+                )
+                .ok_or_else(|| {
+                    ApiError::service_unavailable(
+                        "cloud thread fork requires a configured smortbox server URL",
+                    )
+                })?;
+            let client_for_task = client.clone();
+            let fork_name = format!("fork-{new_id}");
+            let mut forked = tokio::task::spawn_blocking(move || {
+                client_for_task.fork_sandbox(&source_sid, 1, Some(&fork_name))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("sandbox fork task panicked: {e}")))??;
+            let child_sbx = forked.drain(..).next().ok_or_else(|| {
+                ApiError::internal("smortbox server returned no forked sandbox".to_owned())
+            })?;
+            return Ok(ForkedTargetEnv {
+                mode: ExecutionMode::Cloud,
+                workspace_path: parent.workspace_path.clone(),
+                repo_root: None,
+                git_branch: parent.git_branch.clone(),
+                sandbox_id: Some(child_sbx.id),
+                bound_client: Some(client),
+            });
+        }
+        return Ok(ForkedTargetEnv {
+            mode: ExecutionMode::Cloud,
+            workspace_path: parent.workspace_path.clone(),
+            repo_root: None,
+            git_branch: parent.git_branch.clone(),
+            sandbox_id: None,
+            bound_client: None,
+        });
+    }
+
+    let source_ws = PathBuf::from(&parent.workspace_path);
+    let parent_repo_root = parent.repo_root.clone().map(PathBuf::from);
+    let worktrees_dir = state.inner.worktrees_dir.clone();
+    let tid = new_id.to_owned();
+
+    tokio::task::spawn_blocking(move || -> Result<ForkedTargetEnv, ApiError> {
+        if is_git_repo(&source_ws) {
+            let mut patch = capture_workspace_patch(&source_ws)?;
+            if !patch.base_commit.is_empty() {
+                let repo_for_wt = parent_repo_root
+                    .filter(|p| is_git_repo(p))
+                    .unwrap_or_else(|| source_ws.clone());
+                let wt = create_worktree(
+                    &repo_for_wt,
+                    &worktrees_dir,
+                    &tid,
+                    None,
+                    Some(&patch.base_commit),
+                )?;
+                // Preserve the freshly minted worktree branch while carrying over uncommitted edits.
+                patch.branch.clone_from(&wt.branch);
+                apply_workspace_patch(&wt.path, &patch)?;
+                return Ok(ForkedTargetEnv {
+                    mode: ExecutionMode::Worktree,
+                    workspace_path: wt.path.to_string_lossy().into_owned(),
+                    repo_root: Some(wt.repo_root.to_string_lossy().into_owned()),
+                    git_branch: Some(wt.branch),
+                    sandbox_id: None,
+                    bound_client: None,
+                });
+            }
+        }
+
+        let fork_dir = worktrees_dir.join(&tid);
+        let _ = copy_workspace_dir(&source_ws, &fork_dir)?;
+        Ok(ForkedTargetEnv {
+            mode: ExecutionMode::Local,
+            workspace_path: fork_dir.to_string_lossy().into_owned(),
+            repo_root: None,
+            git_branch: None,
+            sandbox_id: None,
+            bound_client: None,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("workspace fork task panicked: {e}")))?
+}
+
+async fn list_thread_files(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ListFilesQuery>,
+) -> Result<Json<ListFilesResponse>, ApiError> {
+    let thread = state.inner.store.get_thread(&id)?;
+
+    if thread.mode == ExecutionMode::Cloud
+        && let Some(sandbox_id) = thread.sandbox_id.clone()
+    {
+        let client = state
+            .resolve_sandbox_client(
+                Some(&thread.id),
+                query.smortbox_url.as_deref(),
+                query.smortbox_api_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                ApiError::service_unavailable(
+                    "cloud file browser requires a configured smortbox server URL",
+                )
+            })?;
+        let remote_path = resolve_cloud_path(&thread.workspace_path, query.path.as_deref(), true)?;
+        let remote_for_task = remote_path.clone();
+        let raw_entries = tokio::task::spawn_blocking(move || {
+            client.list_files(&sandbox_id, &remote_for_task)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("sandbox list_files task panicked: {e}")))??;
+
+        let mut entries: Vec<WorkspaceFileEntry> = raw_entries
+            .into_iter()
+            .map(|e| {
+                let entry_path = if remote_path == "/" {
+                    format!("/{}", e.name)
+                } else {
+                    format!("{}/{}", remote_path.trim_end_matches('/'), e.name)
+                };
+                WorkspaceFileEntry {
+                    name: e.name,
+                    path: entry_path,
+                    is_dir: e.is_dir,
+                    size: e.bytes,
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        return Ok(Json(ListFilesResponse {
+            path: remote_path,
+            entries,
+        }));
+    }
+
+    let workspace = PathBuf::from(&thread.workspace_path);
+    let rel_path = query.path.unwrap_or_else(|| ".".to_owned());
+    let (path, entries) = tokio::task::spawn_blocking(move || {
+        list_workspace_dir(&workspace, &rel_path)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("list_files task panicked: {e}")))??;
+
+    Ok(Json(ListFilesResponse { path, entries }))
+}
+
+async fn get_thread_file_content(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FileContentQuery>,
+) -> Result<Json<FileContentResponse>, ApiError> {
+    let thread = state.inner.store.get_thread(&id)?;
+
+    let (resolved_path, bytes) = if thread.mode == ExecutionMode::Cloud
+        && let Some(sandbox_id) = thread.sandbox_id.clone()
+    {
+        let client = state
+            .resolve_sandbox_client(
+                Some(&thread.id),
+                query.smortbox_url.as_deref(),
+                query.smortbox_api_key.as_deref(),
+            )
+            .ok_or_else(|| {
+                ApiError::service_unavailable(
+                    "cloud file browser requires a configured smortbox server URL",
+                )
+            })?;
+        let remote_path = resolve_cloud_path(&thread.workspace_path, Some(&query.path), false)?;
+        let remote_for_task = remote_path.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            client.read_file(&sandbox_id, &remote_for_task)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("sandbox read_file task panicked: {e}")))??;
+        if bytes.len() > MAX_FILE_READ_BYTES {
+            return Err(ApiError::payload_too_large(format!(
+                "file `{remote_path}` is {} bytes, exceeding maximum of {MAX_FILE_READ_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        (remote_path, bytes)
+    } else {
+        let workspace = PathBuf::from(&thread.workspace_path);
+        let req_path = query.path;
+        tokio::task::spawn_blocking(move || read_workspace_file(&workspace, &req_path))
+            .await
+            .map_err(|e| ApiError::internal(format!("read_file task panicked: {e}")))??
+    };
+
+    let bytes_len = bytes.len();
+    let is_binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+    if is_binary {
+        Ok(Json(FileContentResponse {
+            path: resolved_path,
+            content: None,
+            base64: Some(BASE64_STANDARD.encode(&bytes)),
+            is_binary: true,
+            bytes_len,
+        }))
+    } else {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Json(FileContentResponse {
+            path: resolved_path,
+            content: Some(text),
+            base64: None,
+            is_binary: false,
+            bytes_len,
+        }))
+    }
 }
 
 async fn run_swarm(

@@ -62,6 +62,9 @@ enum Commands {
         /// Bearer token for the `blood-browser` pool (falls back to `SMORTBOX_BLOOD_BROWSER_TOKEN`).
         #[arg(long)]
         blood_browser_token: Option<String>,
+        /// Optional bearer token gating runner HTTP routes and `/metrics` (falls back to `RUNNER_TOKEN` / `SMORTBOX_RUNNER_TOKEN`).
+        #[arg(long)]
+        runner_token: Option<String>,
     },
 }
 
@@ -82,6 +85,7 @@ async fn main() -> ExitCode {
             smortbox_api_key,
             blood_browser_url,
             blood_browser_token,
+            runner_token,
         } => {
             if let Err(err) = run_serve(
                 &host,
@@ -96,6 +100,7 @@ async fn main() -> ExitCode {
                 smortbox_api_key,
                 blood_browser_url,
                 blood_browser_token,
+                runner_token,
             )
             .await
             {
@@ -121,6 +126,7 @@ async fn run_serve(
     smortbox_api_key: Option<String>,
     blood_browser_url: Option<String>,
     blood_browser_token: Option<String>,
+    runner_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = RunnerConfig::new(db, workspace);
     if let Some(dir) = worktrees_dir {
@@ -149,6 +155,11 @@ async fn run_serve(
         .or_else(|| std::env::var("SMORTBOX_BLOOD_BROWSER_TOKEN").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    config.runner_token = runner_token
+        .or_else(|| std::env::var("RUNNER_TOKEN").ok())
+        .or_else(|| std::env::var("SMORTBOX_RUNNER_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let state = AppState::from_config(&config)?;
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -166,6 +177,9 @@ async fn run_serve(
     }
     if let Some(url) = &config.blood_browser_url {
         eprintln!("  blood-browser: {url}");
+    }
+    if config.runner_token.is_some() {
+        eprintln!("  auth: runner token enabled");
     }
     eprintln!("  ssh-ed25519 fingerprint: {}", state.signer().fingerprint());
 

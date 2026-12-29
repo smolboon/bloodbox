@@ -12,8 +12,10 @@ pub mod sandbox_client;
 pub mod signing;
 pub mod store;
 pub mod teleport;
+pub mod workspace;
 
 pub use api::{AppState, RunnerConfig, ThreadEvent, router, spawn_automation_scheduler};
 pub use sandbox_client::{
     BrowserOpResult, ExecResult, SandboxClient, SandboxClientError, SandboxFileEntry, SandboxInfo,
+    SandboxSnapshotInfo,
 };

@@ -19,21 +19,22 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use smortbox_runner::api::{
-    AppState, AutomationRunResponse, CommitThreadResponse, GitVerifyResponse, PromptResponse,
-    ResolveApprovalResponse, RunnerConfig, SideChatResponse, SwarmResponse, TeleportResponse,
-    ThreadBrowseResponse, ThreadCommitResult, ThreadDiff, ThreadDiffResponse, ThreadExecResponse,
-    ThreadExportJson, router, spawn_automation_scheduler,
+    AppState, AutomationRunResponse, CommitThreadResponse, FileContentResponse, ForkThreadResponse,
+    GitVerifyResponse, ListCheckpointsResponse, ListFilesResponse, PromptResponse,
+    ResolveApprovalResponse, RestoreCheckpointResponse, RunnerConfig, SideChatResponse,
+    SwarmResponse, TeleportResponse, ThreadBrowseResponse, ThreadCommitResult, ThreadDiff,
+    ThreadDiffResponse, ThreadExecResponse, ThreadExportJson, router, spawn_automation_scheduler,
 };
 use smortbox_runner::guard::{ComputerAccess, GuardDecision, GuardVerdict};
 use smortbox_runner::harness::{HarnessDescriptor, HarnessKind};
 use smortbox_runner::sandbox_client::{
-    ExecResult, SandboxClient, SandboxFileEntry, SandboxInfo,
+    ExecResult, SandboxClient, SandboxFileEntry, SandboxInfo, SandboxSnapshotInfo,
 };
 use smortbox_runner::signing::{CommitSigner, PublicKeyInfo, SignedCommitPayload};
 use smortbox_runner::store::{
     ApprovalRecord, ApprovalStatus, AutomationRecord, AutomationRunRecord, AutomationRunStatus,
-    AutomationTrigger, ByosCredentialRecord, EffortLevel, EnvironmentRecord, ExecutionMode,
-    ThreadRecord, ThreadSearchHit, ThreadState,
+    AutomationTrigger, ByosCredentialRecord, CheckpointKind, CheckpointRecord, EffortLevel,
+    EnvironmentRecord, ExecutionMode, ThreadRecord, ThreadSearchHit, ThreadState,
 };
 use smortbox_runner::teleport::SleepPrepReport;
 use tempfile::TempDir;
@@ -899,6 +900,24 @@ struct RecordedBrowserOp {
 }
 
 #[derive(Debug, Clone)]
+struct RecordedSnapshot {
+    sandbox_id: String,
+    snapshot_id: String,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRestore {
+    sandbox_id: String,
+    snapshot_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockSnapshotRecord {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 struct MockSandboxRecord {
     info: SandboxInfo,
     files: BTreeMap<String, Vec<u8>>,
@@ -909,9 +928,13 @@ struct MockSmortboxInner {
     next_id: u64,
     expected_api_key: Option<String>,
     sandboxes: BTreeMap<String, MockSandboxRecord>,
+    snapshots: BTreeMap<String, MockSnapshotRecord>,
     exec_log: Vec<RecordedExec>,
     fork_log: Vec<RecordedFork>,
     browser_log: Vec<RecordedBrowserOp>,
+    snapshot_log: Vec<RecordedSnapshot>,
+    restore_log: Vec<RecordedRestore>,
+    list_files_log: Vec<(String, String)>,
     auto_wake_count: u64,
 }
 
@@ -951,6 +974,30 @@ impl MockSmortboxState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .browser_log
+            .clone()
+    }
+
+    fn snapshot_log(&self) -> Vec<RecordedSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_log
+            .clone()
+    }
+
+    fn restore_log(&self) -> Vec<RecordedRestore> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restore_log
+            .clone()
+    }
+
+    fn list_files_log(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_files_log
             .clone()
     }
 
@@ -1014,6 +1061,18 @@ struct MockExecReq {
 struct MockForkReq {
     count: Option<u32>,
     name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MockSnapshotReq {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MockRestoreReq {
+    snapshot: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1132,6 +1191,88 @@ async fn mock_resume_sandbox(
     let sbx = inner.sandboxes.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
     "running".clone_into(&mut sbx.info.state);
     Ok(Json(sbx.info.clone()))
+}
+
+async fn mock_create_snapshot(
+    AxumState(state): AxumState<MockSmortboxState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<SandboxSnapshotInfo>), StatusCode> {
+    let req: MockSnapshotReq = if body.is_empty() {
+        MockSnapshotReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    if req.name.len() > 40
+        || !req
+            .name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let mut inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_mock_auth(&inner, &headers)?;
+    let sbx = inner
+        .sandboxes
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    inner.next_id += 1;
+    let snap_id = format!("snap-mock-{}", inner.next_id);
+    let info = SandboxSnapshotInfo {
+        id: snap_id.clone(),
+        name: req.name.clone(),
+        created_at: "2026-12-29T23:00:00Z".to_owned(),
+        image: sbx.info.image.clone(),
+        cpus: sbx.info.cpus,
+        memory_mb: sbx.info.memory_mb,
+        internet: sbx.info.internet,
+    };
+    inner.snapshots.insert(
+        snap_id.clone(),
+        MockSnapshotRecord { files: sbx.files },
+    );
+    inner.snapshot_log.push(RecordedSnapshot {
+        sandbox_id: id,
+        snapshot_id: snap_id,
+        name: req.name,
+    });
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn mock_restore_sandbox(
+    AxumState(state): AxumState<MockSmortboxState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<MockRestoreReq>,
+) -> Result<Json<SandboxInfo>, StatusCode> {
+    let mut inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_mock_auth(&inner, &headers)?;
+    let snap = inner
+        .snapshots
+        .get(&req.snapshot)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let updated_info = {
+        let sbx = inner.sandboxes.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+        sbx.files = snap.files;
+        "running".clone_into(&mut sbx.info.state);
+        sbx.info.clone()
+    };
+    inner.restore_log.push(RecordedRestore {
+        sandbox_id: id,
+        snapshot_id: req.snapshot,
+    });
+    Ok(Json(updated_info))
 }
 
 async fn mock_fork_sandbox(
@@ -1298,13 +1439,14 @@ async fn mock_list_files(
     AxumPath(id): AxumPath<String>,
     AxumQuery(q): AxumQuery<MockPathQuery>,
 ) -> Result<Json<Vec<SandboxFileEntry>>, StatusCode> {
-    let inner = state
+    let mut inner = state
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     check_mock_auth(&inner, &headers)?;
-    let sbx = inner.sandboxes.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     let base = normalize_mock_path(&q.path);
+    inner.list_files_log.push((id.clone(), base.clone()));
+    let sbx = inner.sandboxes.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     let prefix = if base == "/" {
         "/".to_owned()
     } else {
@@ -1448,6 +1590,8 @@ async fn spawn_mock_smortbox_server(
         )
         .route("/v1/sandboxes/{id}/files/list", get(mock_list_files))
         .route("/v1/sandboxes/{id}/fork", post(mock_fork_sandbox))
+        .route("/v1/sandboxes/{id}/snapshot", post(mock_create_snapshot))
+        .route("/v1/sandboxes/{id}/restore", post(mock_restore_sandbox))
         .route("/v1/sandboxes/{id}/pause", post(mock_pause_sandbox))
         .route("/v1/sandboxes/{id}/resume", post(mock_resume_sandbox))
         .route(
@@ -3754,5 +3898,896 @@ async fn automation_run_history_records_manual_and_scheduled_executions() -> Tes
         StatusCode::NOT_FOUND,
     )
     .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6A Tests: Checkpoints & Rollback, Full Thread Forking, Unified File
+// Browser (Local Jail + Cloud Proxy), and Prometheus /metrics + Auth
+// ---------------------------------------------------------------------------
+
+async fn assert_local_and_nongit_checkpoints(
+    app: &axum::Router,
+    repo_dir: &Path,
+    plain_dir: &Path,
+    initial_sha: &str,
+) -> TestResult {
+    let local_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Local Checkpoint Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": repo_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let sse_handle = spawn_sse_collector(app, &local_thread.id).await?;
+
+    let chk1: CheckpointRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints", local_thread.id),
+        Some(json!({ "label": "before refactor" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    assert!(chk1.id.starts_with("chk_"));
+    assert_eq!(chk1.label, "before refactor");
+    assert_eq!(chk1.kind, CheckpointKind::WorkspaceBundle);
+    assert_eq!(chk1.files_count, 2);
+
+    // Mutate workspace heavily: edit tracked file, delete README, create extra nested files.
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn answer() -> u32 { 999 }\n")?;
+    fs::remove_file(repo_dir.join("README.md"))?;
+    fs::create_dir_all(repo_dir.join("scratch/nested"))?;
+    fs::write(repo_dir.join("scratch/nested/temp.txt"), "remove on rollback\n")?;
+
+    let chk2: CheckpointRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints", local_thread.id),
+        Some(json!({ "label": "mid refactor" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let listed: ListCheckpointsResponse = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/checkpoints", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(listed.checkpoints.len(), 2);
+    assert_eq!(listed.checkpoints[0].id, chk2.id);
+    assert_eq!(listed.checkpoints[1].id, chk1.id);
+
+    let restored: RestoreCheckpointResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints/{}/restore", local_thread.id, chk1.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(restored.restored);
+    assert_eq!(restored.checkpoint.id, chk1.id);
+    assert_eq!(restored.files_restored, 2);
+
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("src/lib.rs"))?,
+        "pub fn answer() -> u32 { 41 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("README.md"))?,
+        "# Smortbox Demo\nline two\n"
+    );
+    assert!(!repo_dir.join("scratch").exists());
+    assert_eq!(run_git(repo_dir, &["rev-parse", "HEAD"])?.trim(), initial_sha);
+
+    let _closed: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/close", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let sse_text = sse_handle.await??;
+    assert!(sse_text.contains("event: checkpoint.created"));
+    assert!(sse_text.contains("event: checkpoint.restored"));
+    assert_nongit_checkpoint_roundtrip(app, plain_dir).await
+}
+
+async fn assert_nongit_checkpoint_roundtrip(app: &axum::Router, plain_dir: &Path) -> TestResult {
+    // Plain non-git workspace checkpoint & rollback.
+    fs::write(plain_dir.join("notes.txt"), "v1 plain\n")?;
+    let plain_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Non-Git Checkpoint Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": plain_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let plain_chk: CheckpointRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints", plain_thread.id),
+        Some(json!({ "label": "clean plain" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    fs::write(plain_dir.join("notes.txt"), "v2 broken\n")?;
+    fs::write(plain_dir.join("stray.txt"), "unwanted\n")?;
+    let plain_restore: RestoreCheckpointResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints/{}/restore", plain_thread.id, plain_chk.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(plain_restore.restored);
+    assert_eq!(plain_restore.files_restored, 1);
+    assert_eq!(fs::read_to_string(plain_dir.join("notes.txt"))?, "v1 plain\n");
+    assert!(!plain_dir.join("stray.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoints_save_and_restore_local_workspace_and_cloud_vm_snapshot() -> TestResult {
+    let (sbx_addr, mock_state, sbx_task) =
+        spawn_mock_smortbox_server(Some(TEST_SMORTBOX_KEY)).await?;
+    let tmp = TempDir::new()?;
+    let repo_dir = tmp.path().join("repo");
+    let plain_dir = tmp.path().join("plain-ws");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&plain_dir)?;
+    let initial_sha = init_temp_git_repo(&repo_dir)?;
+
+    let app = build_test_app_with_smortbox(
+        &tmp,
+        &repo_dir,
+        false,
+        &format!("http://{sbx_addr}"),
+        Some(TEST_SMORTBOX_KEY),
+    )?;
+
+    assert_local_and_nongit_checkpoints(&app, &repo_dir, &plain_dir, &initial_sha).await?;
+
+    // Cloud Sandbox VM snapshot checkpoint & instant in-place restore.
+    let cloud_thread: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Cloud Snapshot Thread",
+            "harness": "mock",
+            "mode": "cloud",
+            "computer_access": "full"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let sandbox_id = cloud_thread.sandbox_id.clone().ok_or("expected sandbox_id")?;
+    mock_state.put_sandbox_file(&sandbox_id, "/work/app.rs", b"fn v() -> u32 { 1 }\n".to_vec());
+
+    let vm_chk: CheckpointRecord = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints", cloud_thread.id),
+        Some(json!({ "label": "Before Cloud Upgrade" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    assert!(vm_chk.id.starts_with("chk_"));
+    assert_eq!(vm_chk.kind, CheckpointKind::VmSnapshot);
+    assert!(vm_chk.ref_value.starts_with("snap-mock-"));
+
+    let snaps = mock_state.snapshot_log();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].sandbox_id, sandbox_id);
+    assert_eq!(snaps[0].snapshot_id, vm_chk.ref_value);
+    assert_eq!(snaps[0].name, "before-cloud-upgrade");
+
+    // Mutate cloud sandbox filesystem after snapshot, then roll back via restore.
+    mock_state.put_sandbox_file(&sandbox_id, "/work/app.rs", b"fn v() -> u32 { 2 }\n".to_vec());
+    mock_state.put_sandbox_file(&sandbox_id, "/work/extra.txt", b"post-snap\n".to_vec());
+
+    let vm_restore: RestoreCheckpointResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints/{}/restore", cloud_thread.id, vm_chk.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(vm_restore.restored);
+    assert_eq!(vm_restore.checkpoint.id, vm_chk.id);
+
+    let restores = mock_state.restore_log();
+    assert_eq!(restores.len(), 1);
+    assert_eq!(restores[0].sandbox_id, sandbox_id);
+    assert_eq!(restores[0].snapshot_id, vm_chk.ref_value);
+    assert_eq!(
+        mock_state.sandbox_file(&sandbox_id, "/work/app.rs"),
+        Some(b"fn v() -> u32 { 1 }\n".to_vec())
+    );
+    assert_eq!(mock_state.sandbox_file(&sandbox_id, "/work/extra.txt"), None);
+
+    sbx_task.abort();
+    Ok(())
+}
+
+async fn assert_git_worktree_thread_fork(app: &axum::Router, repo_dir: &Path) -> TestResult {
+    let parent: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Primary Refactor Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": repo_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let turn1: PromptResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/prompts", parent.id),
+        Some(json!({ "prompt": "Step one alpha baseline" })),
+        StatusCode::OK,
+    )
+    .await?;
+    let cutoff_seq = turn1
+        .events
+        .last()
+        .map(|e| e.seq)
+        .ok_or("expected turn1 events")?;
+
+    let _turn2: PromptResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/prompts", parent.id),
+        Some(json!({ "prompt": "Step two beta excluded from fork" })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    // Uncommitted working tree changes: staged + unstaged + untracked.
+    fs::write(repo_dir.join("README.md"), "# Smortbox Demo\nstaged fork line\n")?;
+    run_git(repo_dir, &["add", "README.md"])?;
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn answer() -> u32 { 88 }\n")?;
+    fs::create_dir_all(repo_dir.join("notes"))?;
+    fs::write(repo_dir.join("notes/fork-me.txt"), "carried into worktree fork\n")?;
+
+    let parent_sse = spawn_sse_collector(app, &parent.id).await?;
+
+    let forked: ForkThreadResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/fork", parent.id),
+        Some(json!({
+            "title": "Alternative Codex Strategy",
+            "harness": "codex",
+            "up_to_event_id": cutoff_seq
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    assert_eq!(forked.forked_from, parent.id);
+    assert!(!forked.thread.is_side_chat);
+    assert_eq!(forked.thread.parent_thread_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(forked.thread.title, "Alternative Codex Strategy");
+    assert_eq!(forked.thread.harness, HarnessKind::Codex);
+    assert_eq!(forked.thread.mode, ExecutionMode::Worktree);
+    assert_ne!(Path::new(&forked.thread.workspace_path), repo_dir);
+    assert!(
+        forked
+            .thread
+            .git_branch
+            .as_deref()
+            .is_some_and(|b| b.starts_with("smortbox/"))
+    );
+    assert!(forked.copied_events >= 2);
+
+    // First-class thread appears in default GET /v1/threads listing.
+    let active_threads: Vec<ThreadRecord> =
+        send_json(app, Method::GET, "/v1/threads", None, StatusCode::OK).await?;
+    assert!(active_threads.iter().any(|t| t.id == forked.thread.id));
+
+    assert_forked_worktree_files_and_events(app, repo_dir, &parent.id, &forked, parent_sse).await
+}
+
+async fn assert_forked_worktree_files_and_events(
+    app: &axum::Router,
+    repo_dir: &Path,
+    parent_id: &str,
+    forked: &ForkThreadResponse,
+    parent_sse: tokio::task::JoinHandle<TestResult<String>>,
+) -> TestResult {
+    // Verify forked worktree received exact uncommitted changes and is isolated from parent.
+    let wt_path = Path::new(&forked.thread.workspace_path);
+    assert_eq!(
+        fs::read_to_string(wt_path.join("README.md"))?,
+        "# Smortbox Demo\nstaged fork line\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("src/lib.rs"))?,
+        "pub fn answer() -> u32 { 88 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("notes/fork-me.txt"))?,
+        "carried into worktree fork\n"
+    );
+    fs::write(wt_path.join("src/lib.rs"), "pub fn answer() -> u32 { 101 }\n")?;
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("src/lib.rs"))?,
+        "pub fn answer() -> u32 { 88 }\n"
+    );
+
+    // Verify event history respects up_to_event_id and includes thread.forked.
+    let child_events_val: Value = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/events", forked.thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let child_events = child_events_val["events"].as_array().ok_or("events array")?;
+    assert!(child_events.iter().any(|e| {
+        e["payload_json"]
+            .as_str()
+            .is_some_and(|p| p.contains("Step one alpha baseline"))
+    }));
+    assert!(!child_events.iter().any(|e| {
+        e["payload_json"]
+            .as_str()
+            .is_some_and(|p| p.contains("Step two beta excluded from fork"))
+    }));
+    assert!(child_events.iter().any(|e| e["kind"] == "thread.forked"));
+
+    let _closed: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{parent_id}/close"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let parent_sse_text = parent_sse.await??;
+    assert!(parent_sse_text.contains("event: thread.forked"));
+    assert!(parent_sse_text.contains(&forked.thread.id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_thread_fork_clones_history_and_forks_git_worktree_and_cloud_vm() -> TestResult {
+    let (sbx_addr, mock_state, sbx_task) =
+        spawn_mock_smortbox_server(Some(TEST_SMORTBOX_KEY)).await?;
+    let tmp = TempDir::new()?;
+    let repo_dir = tmp.path().join("repo");
+    let plain_dir = tmp.path().join("plain");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&plain_dir)?;
+    let _sha = init_temp_git_repo(&repo_dir)?;
+
+    let app = build_test_app_with_smortbox(
+        &tmp,
+        &repo_dir,
+        true,
+        &format!("http://{sbx_addr}"),
+        Some(TEST_SMORTBOX_KEY),
+    )?;
+
+    assert_git_worktree_thread_fork(&app, &repo_dir).await?;
+
+    // Non-git plain directory fork copies workspace into isolated sibling dir.
+    fs::write(plain_dir.join("draft.txt"), "plain-workspace-content\n")?;
+    let plain_parent: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Plain Dir Parent",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": plain_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let plain_fork: ForkThreadResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/fork", plain_parent.id),
+        None,
+        StatusCode::CREATED,
+    )
+    .await?;
+    assert_eq!(plain_fork.thread.mode, ExecutionMode::Local);
+    assert_ne!(Path::new(&plain_fork.thread.workspace_path), plain_dir.as_path());
+    assert_eq!(
+        fs::read_to_string(Path::new(&plain_fork.thread.workspace_path).join("draft.txt"))?,
+        "plain-workspace-content\n"
+    );
+
+    // Cloud Sandbox thread fork invokes live POST /v1/sandboxes/{id}/fork (count=1).
+    let cloud_parent: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Cloud Parent VM",
+            "harness": "mock",
+            "mode": "cloud",
+            "computer_access": "full"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let parent_sid = cloud_parent.sandbox_id.clone().ok_or("expected cloud sandbox_id")?;
+    mock_state.put_sandbox_file(&parent_sid, "/work/state.txt", b"parent-vm-state\n".to_vec());
+
+    let cloud_fork: ForkThreadResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/fork", cloud_parent.id),
+        Some(json!({ "title": "Cloud Forked VM" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    assert!(!cloud_fork.thread.is_side_chat);
+    assert_eq!(cloud_fork.thread.mode, ExecutionMode::Cloud);
+    assert_eq!(cloud_fork.forked_from, cloud_parent.id);
+    let forked_sid = cloud_fork
+        .thread
+        .sandbox_id
+        .clone()
+        .ok_or("expected forked cloud sandbox_id")?;
+    assert_ne!(forked_sid, parent_sid);
+
+    let fork_log = mock_state.fork_log();
+    assert_eq!(fork_log.len(), 1);
+    assert_eq!(fork_log[0].parent_id, parent_sid);
+    assert_eq!(fork_log[0].count, 1);
+    assert_eq!(fork_log[0].child_ids, vec![forked_sid.clone()]);
+    assert_eq!(
+        mock_state.sandbox_file(&forked_sid, "/work/state.txt"),
+        Some(b"parent-vm-state\n".to_vec())
+    );
+    // Isolation: mutating forked VM does not alter parent VM.
+    mock_state.put_sandbox_file(&forked_sid, "/work/state.txt", b"forked-vm-state\n".to_vec());
+    assert_eq!(
+        mock_state.sandbox_file(&parent_sid, "/work/state.txt"),
+        Some(b"parent-vm-state\n".to_vec())
+    );
+
+    sbx_task.abort();
+    Ok(())
+}
+
+async fn assert_local_file_browser_and_jail(
+    app: &axum::Router,
+    ws: &Path,
+    outside_secret: &Path,
+) -> TestResult<String> {
+    fs::create_dir_all(ws.join("src"))?;
+    fs::create_dir_all(ws.join("assets"))?;
+    fs::write(ws.join("README.md"), "# Workspace Browser\n")?;
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"ok\"); }\n")?;
+    fs::write(ws.join("assets/logo.png"), TINY_PNG_BYTES)?;
+    fs::write(ws.join("huge.bin"), vec![b'A'; 2 * 1024 * 1024 + 1])?;
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside_secret, ws.join("escape_link"))?;
+
+    let local_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Local File Browser Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": ws,
+            "computer_access": "ask"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let root_listing: ListFilesResponse = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/files", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(root_listing.path, ".");
+    assert!(root_listing.entries.iter().any(|e| e.name == "src" && e.is_dir));
+    assert!(root_listing.entries.iter().any(|e| e.name == "README.md" && !e.is_dir));
+    assert!(!root_listing.entries.iter().any(|e| e.name == "escape_link"));
+
+    let src_listing: ListFilesResponse = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/files?path=src", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(src_listing.path, "src");
+    assert_eq!(src_listing.entries.len(), 1);
+    assert_eq!(src_listing.entries[0].path, "src/main.rs");
+
+    let text_file: FileContentResponse = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/files/content?path=src/main.rs", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!text_file.is_binary);
+    assert!(text_file.base64.is_none());
+    assert_eq!(
+        text_file.content.as_deref(),
+        Some("fn main() { println!(\"ok\"); }\n")
+    );
+
+    let bin_file: FileContentResponse = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{}/files/content?path=assets/logo.png", local_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(bin_file.is_binary);
+    assert!(bin_file.content.is_none());
+    assert_eq!(bin_file.bytes_len, TINY_PNG_BYTES.len());
+    let decoded = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        bin_file.base64.ok_or("expected base64 PNG")?,
+    )?;
+    assert_eq!(decoded, TINY_PNG_BYTES);
+
+    assert_local_file_jail_rejections(app, &local_thread.id).await?;
+    Ok(local_thread.id)
+}
+
+async fn assert_local_file_jail_rejections(app: &axum::Router, thread_id: &str) -> TestResult {
+    // Path traversal, absolute path, symlink escape, and 2 MiB size cap enforcement.
+    for bad_uri in [
+        format!("/v1/threads/{thread_id}/files?path=.."),
+        format!("/v1/threads/{thread_id}/files/content?path=../outside-secret.txt"),
+        format!("/v1/threads/{thread_id}/files/content?path=/etc/passwd"),
+    ] {
+        let _bad: Value =
+            send_json(app, Method::GET, &bad_uri, None, StatusCode::BAD_REQUEST).await?;
+    }
+
+    #[cfg(unix)]
+    {
+        let _esc: Value = send_json(
+            app,
+            Method::GET,
+            &format!("/v1/threads/{thread_id}/files/content?path=escape_link"),
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+    }
+
+    let _too_big: Value = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{thread_id}/files/content?path=huge.bin"),
+        None,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn fetch_metrics_raw(
+    app: &axum::Router,
+    auth_header: Option<(&str, &str)>,
+) -> TestResult<(StatusCode, String, String)> {
+    let mut builder = Request::builder().method(Method::GET).uri("/metrics");
+    if let Some((k, v)) = auth_header {
+        builder = builder.header(k, v);
+    }
+    let resp = app.clone().oneshot(builder.body(Body::empty())?).await?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let body = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
+    Ok((status, content_type, body))
+}
+
+fn parse_metric_u64(metrics: &str, metric_line_prefix: &str) -> TestResult<u64> {
+    let line = metrics
+        .lines()
+        .find(|l| l.starts_with(metric_line_prefix))
+        .ok_or_else(|| format!("missing metric `{metric_line_prefix}` in:\n{metrics}"))?;
+    let val_str = line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed metric line `{line}`"))?;
+    Ok(val_str.parse::<u64>()?)
+}
+
+async fn assert_prometheus_metrics_and_token_gate(
+    app: &axum::Router,
+    tmp: &TempDir,
+    repo_dir: &Path,
+    local_thread_id: &str,
+) -> TestResult {
+    // Seed worktree thread, archive it, create a checkpoint, pending approval, and automation run.
+    let wt_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Archived Worktree Metric Thread",
+            "harness": "mock",
+            "mode": "worktree",
+            "workspace_path": repo_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let _archived: ThreadRecord = send_json(
+        app,
+        Method::PATCH,
+        &format!("/v1/threads/{}", wt_thread.id),
+        Some(json!({ "archived": true })),
+        StatusCode::OK,
+    )
+    .await?;
+    let _chk: CheckpointRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/checkpoints", wt_thread.id),
+        Some(json!({ "label": "metrics-chk" })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let ask_exec: ThreadExecResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{local_thread_id}/exec"),
+        Some(json!({ "command": "touch metrics-pending-approval.txt" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(ask_exec.approval_required);
+
+    let auto: AutomationRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/automations",
+        Some(json!({
+            "name": "Metrics Probe Automation",
+            "harness": "mock",
+            "mode": "local",
+            "prompt": "Collect metrics probe",
+            "workspace_path": repo_dir,
+            "interval_seconds": 3600,
+            "enabled": true
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let _run: AutomationRunResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/automations/{}/run", auto.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let (status1, ct1, body1) = fetch_metrics_raw(app, None).await?;
+    assert_eq!(status1, StatusCode::OK);
+    assert_eq!(ct1, "text/plain; version=0.0.4; charset=utf-8");
+
+    assert!(parse_metric_u64(&body1, "smortbox_runner_threads_total{mode=\"local\"}")? >= 2);
+    assert_eq!(
+        parse_metric_u64(&body1, "smortbox_runner_threads_total{mode=\"worktree\"}")?,
+        1
+    );
+    assert_eq!(
+        parse_metric_u64(&body1, "smortbox_runner_threads_total{mode=\"cloud\"}")?,
+        1
+    );
+    assert_eq!(
+        parse_metric_u64(&body1, "smortbox_runner_archived_threads_total ")?,
+        1
+    );
+    assert_eq!(parse_metric_u64(&body1, "smortbox_runner_checkpoints_total ")?, 1);
+    assert_eq!(parse_metric_u64(&body1, "smortbox_runner_approvals_pending ")?, 1);
+    assert_eq!(parse_metric_u64(&body1, "smortbox_runner_automations_total ")?, 1);
+    assert_eq!(
+        parse_metric_u64(&body1, "smortbox_runner_automation_runs_total ")?,
+        1
+    );
+    let reqs1 = parse_metric_u64(&body1, "smortbox_runner_http_requests_total ")?;
+    assert!(reqs1 >= 8);
+    let _uptime = parse_metric_u64(&body1, "smortbox_runner_uptime_seconds ")?;
+
+    let (status2, _, body2) = fetch_metrics_raw(app, None).await?;
+    assert_eq!(status2, StatusCode::OK);
+    let reqs2 = parse_metric_u64(&body2, "smortbox_runner_http_requests_total ")?;
+    assert_eq!(reqs2, reqs1 + 1);
+
+    assert_metrics_runner_token_gate(tmp, repo_dir).await
+}
+
+async fn assert_metrics_runner_token_gate(tmp: &TempDir, repo_dir: &Path) -> TestResult {
+    // When RUNNER_TOKEN is configured, /metrics requires valid token while /healthz stays open.
+    let gated_cfg = RunnerConfig::new(tmp.path().join("gated.sqlite"), repo_dir.to_path_buf())
+        .with_runner_token(Some("runner-secret-tok-42".to_owned()));
+    let gated_app = router(AppState::from_config(&gated_cfg)?);
+
+    let health: Value =
+        send_json(&gated_app, Method::GET, "/healthz", None, StatusCode::OK).await?;
+    assert_eq!(health["status"], "ok");
+
+    let (unauth, _, _) = fetch_metrics_raw(&gated_app, None).await?;
+    assert_eq!(unauth, StatusCode::UNAUTHORIZED);
+    let (wrong, _, _) = fetch_metrics_raw(
+        &gated_app,
+        Some(("authorization", "Bearer wrong-token")),
+    )
+    .await?;
+    assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+    let (bearer_ok, bearer_ct, bearer_body) = fetch_metrics_raw(
+        &gated_app,
+        Some(("authorization", "Bearer runner-secret-tok-42")),
+    )
+    .await?;
+    assert_eq!(bearer_ok, StatusCode::OK);
+    assert_eq!(bearer_ct, "text/plain; version=0.0.4; charset=utf-8");
+    assert!(bearer_body.contains("smortbox_runner_http_requests_total "));
+
+    let (hdr_ok, _, _) = fetch_metrics_raw(
+        &gated_app,
+        Some(("x-runner-token", "runner-secret-tok-42")),
+    )
+    .await?;
+    assert_eq!(hdr_ok, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_file_browser_local_jail_and_cloud_proxy_plus_prometheus_metrics() -> TestResult {
+    let (sbx_addr, mock_state, sbx_task) =
+        spawn_mock_smortbox_server(Some(TEST_SMORTBOX_KEY)).await?;
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("browser-ws");
+    let repo_dir = tmp.path().join("metrics-repo");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&repo_dir)?;
+    let _sha = init_temp_git_repo(&repo_dir)?;
+    let outside_secret = tmp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "do-not-leak\n")?;
+
+    let app = build_test_app_with_smortbox(
+        &tmp,
+        &ws,
+        false,
+        &format!("http://{sbx_addr}"),
+        Some(TEST_SMORTBOX_KEY),
+    )?;
+
+    let local_thread_id = assert_local_file_browser_and_jail(&app, &ws, &outside_secret).await?;
+
+    // Cloud workspace file browser proxy through live SandboxClient.
+    let cloud_thread: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Cloud File Browser Thread",
+            "harness": "mock",
+            "mode": "cloud"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let sandbox_id = cloud_thread.sandbox_id.clone().ok_or("expected sandbox_id")?;
+    mock_state.put_sandbox_file(
+        &sandbox_id,
+        "/work/src/cloud.rs",
+        b"pub fn cloud() -> bool { true }\n".to_vec(),
+    );
+    mock_state.put_sandbox_file(&sandbox_id, "/work/img.png", TINY_PNG_BYTES.to_vec());
+
+    let cloud_root: ListFilesResponse = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/threads/{}/files", cloud_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(cloud_root.path, "/work");
+    assert!(cloud_root.entries.iter().any(|e| e.name == "src" && e.is_dir));
+    assert!(cloud_root.entries.iter().any(|e| e.name == "img.png" && !e.is_dir));
+    assert!(
+        mock_state
+            .list_files_log()
+            .iter()
+            .any(|(sid, p)| sid == &sandbox_id && p == "/work")
+    );
+
+    let cloud_text: FileContentResponse = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/threads/{}/files/content?path=src/cloud.rs", cloud_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!cloud_text.is_binary);
+    assert_eq!(cloud_text.path, "/work/src/cloud.rs");
+    assert_eq!(
+        cloud_text.content.as_deref(),
+        Some("pub fn cloud() -> bool { true }\n")
+    );
+
+    let cloud_bin: FileContentResponse = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/threads/{}/files/content?path=/work/img.png", cloud_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(cloud_bin.is_binary);
+    assert_eq!(cloud_bin.bytes_len, TINY_PNG_BYTES.len());
+    let cloud_png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        cloud_bin.base64.ok_or("expected cloud base64 PNG")?,
+    )?;
+    assert_eq!(cloud_png, TINY_PNG_BYTES);
+
+    let _bad_cloud: Value = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/threads/{}/files/content?path=../etc/passwd", cloud_thread.id),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+
+    assert_prometheus_metrics_and_token_gate(&app, &tmp, &repo_dir, &local_thread_id).await?;
+
+    sbx_task.abort();
     Ok(())
 }
