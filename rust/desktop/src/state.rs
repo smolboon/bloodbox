@@ -391,6 +391,10 @@ pub struct SideChatMessage {
     pub body: String,
 }
 
+const fn default_staged() -> bool {
+    true
+}
+
 /// Git diff entry for a thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffEntry {
@@ -402,6 +406,47 @@ pub struct DiffEntry {
     pub summary: String,
     #[serde(default)]
     pub lines: Vec<String>,
+    #[serde(default = "default_staged")]
+    pub staged: bool,
+}
+
+#[allow(dead_code)]
+pub type DiffFile = DiffEntry;
+
+/// Executable Command Palette action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    TeleportThread,
+    SpawnZergSwarm,
+    ToggleStreamerMode,
+    ToggleSideChat,
+    RunBloodBrowser,
+    MintCdpToken,
+    MintSshToken,
+    ExportThreadMarkdown,
+    RefreshLive,
+    NewThread,
+    SwitchTab(WorkspaceTab),
+    SelectThread(usize),
+}
+
+/// Single searchable item in the Command Palette (`Cmd/Ctrl+K`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub action: PaletteAction,
+}
+
+/// Encrypted BYOS credential metadata entry from `GET /v1/credentials` (never holds plaintext secret values).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByosCredentialEntry {
+    pub provider: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 /// An agent work thread.
@@ -1067,6 +1112,22 @@ impl SmortboxClient {
             .map_err(|err| err.to_string())
     }
 
+    fn delete_string(&self, url: &str) -> Result<String, String> {
+        let agent = Self::build_agent(url);
+        let mut req = agent.delete(url);
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", &auth);
+        }
+        if let Some(key) = self.config.api_key.as_deref() {
+            req = req.header("X-API-Key", key);
+        }
+        let response = req.call().map_err(|err| err.to_string())?;
+        response
+            .into_body()
+            .read_to_string()
+            .map_err(|err| err.to_string())
+    }
+
     fn post_json_allow_status(&self, url: &str, payload: &Value) -> Result<(u16, String), String> {
         let agent = Self::build_agent_allow_status(url);
         let body = payload.to_string();
@@ -1423,6 +1484,7 @@ impl SmortboxClient {
         &self,
         thread_id: &str,
         message: &str,
+        paths: &[String],
     ) -> Result<CommitRemoteResult, String> {
         let Some(base) = self.runner_url() else {
             return Err("no runner URL configured".into());
@@ -1430,6 +1492,7 @@ impl SmortboxClient {
         let payload = json!({
             "message": message,
             "sign": true,
+            "paths": paths,
         });
         let text = self.post_json(&format!("{base}/v1/threads/{thread_id}/commit"), &payload)?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
@@ -1455,6 +1518,119 @@ impl SmortboxClient {
             signed,
             summary,
         })
+    }
+
+    pub fn export_thread_markdown(&self, thread_id: &str) -> Result<String, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let text = self.get_string(&format!(
+            "{base}/v1/threads/{thread_id}/export?format=markdown"
+        ))?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && let Some(md) = parsed
+                .get("markdown")
+                .or_else(|| parsed.get("content"))
+                .or_else(|| parsed.get("export"))
+                .or_else(|| parsed.get("body"))
+                .and_then(Value::as_str)
+        {
+            return Ok(md.to_string());
+        }
+        Ok(text)
+    }
+
+    pub fn fetch_byos_credentials(&self) -> Result<Vec<ByosCredentialEntry>, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let text = self.get_string(&format!("{base}/v1/credentials"))?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let arr = if parsed.is_array() {
+            parsed
+        } else if let Some(inner) = parsed
+            .get("credentials")
+            .or_else(|| parsed.get("items"))
+        {
+            inner.clone()
+        } else {
+            return Err("unexpected /v1/credentials payload".into());
+        };
+        let items = arr
+            .as_array()
+            .ok_or_else(|| "credentials payload is not an array".to_string())?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let provider = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{provider} vault entry"));
+            let updated_at = item
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("live")
+                .to_string();
+            out.push(ByosCredentialEntry {
+                provider,
+                label,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_byos_credential(
+        &self,
+        provider: &str,
+        label: &str,
+        credentials: Value,
+    ) -> Result<ByosCredentialEntry, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let payload = json!({
+            "provider": provider,
+            "label": label,
+            "credentials": credentials,
+        });
+        let text = self.post_json(&format!("{base}/v1/credentials"), &payload)?;
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        let res_provider = parsed
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(provider)
+            .to_string();
+        let res_label = parsed
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(label)
+            .to_string();
+        let updated_at = parsed
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("just now")
+            .to_string();
+        Ok(ByosCredentialEntry {
+            provider: res_provider,
+            label: res_label,
+            updated_at,
+        })
+    }
+
+    pub fn delete_byos_credential(&self, provider: &str) -> Result<(), String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let _ = self.delete_string(&format!("{base}/v1/credentials/{provider}"))?;
+        Ok(())
     }
 
     pub fn fetch_automations(&self) -> Result<Vec<AutomationLoop>, String> {
@@ -2141,6 +2317,46 @@ impl SmortboxClient {
             used_cloud,
         ))
     }
+
+    pub fn set_browser_daemon_running(
+        &self,
+        sandbox_id: &str,
+        start: bool,
+    ) -> Result<(String, bool), String> {
+        let action = if start { "start" } else { "stop" };
+        let (text, used_cloud) = if let Some(cloud_base) = self.cloud_control_url() {
+            let text = self.post_cloud_json(
+                &format!("{cloud_base}/v1/sandboxes/{sandbox_id}/browser/{action}"),
+                &json!({}),
+            )?;
+            (text, true)
+        } else if let Some(node_base) = self.sandbox_url() {
+            let text = self.post_json(
+                &format!("{node_base}/v1/sandboxes/{sandbox_id}/browser/{action}"),
+                &json!({}),
+            )?;
+            (text, false)
+        } else {
+            return Err("no cloud control or node URL configured".into());
+        };
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && let Some(details) = parsed
+                .get("details")
+                .or_else(|| parsed.get("status"))
+                .or_else(|| parsed.get("message"))
+                .and_then(Value::as_str)
+        {
+            return Ok((details.to_string(), used_cloud));
+        }
+        Ok((
+            if start {
+                format!("Blood Browser daemon started on {sandbox_id}")
+            } else {
+                format!("Blood Browser daemon stopped on {sandbox_id}")
+            },
+            used_cloud,
+        ))
+    }
 }
 
 fn summarize_png_header(bytes: &[u8]) -> String {
@@ -2531,6 +2747,7 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffEntry> {
                 deletions: 0,
                 summary: "Live git diff from runner".into(),
                 lines: Vec::new(),
+                staged: true,
             });
         } else {
             if current.is_none()
@@ -2545,6 +2762,7 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffEntry> {
                     deletions: 0,
                     summary: "Live unified diff".into(),
                     lines: Vec::new(),
+                    staged: true,
                 });
             }
             if let Some(entry) = current.as_mut() {
@@ -3060,6 +3278,11 @@ pub struct CockpitState {
     pub browser_last_latency_ms: u64,
     pub browser_cdp_command: Option<String>,
     pub browser_engine_label: String,
+    pub browser_daemon_running: bool,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub last_export_preview: Option<String>,
+    pub byos_credentials: Vec<ByosCredentialEntry>,
     pub prompt_draft: String,
     pub terminal_draft: String,
     pub side_chat_draft: String,
@@ -3182,6 +3405,7 @@ impl CockpitState {
                             "         Ok(())".into(),
                             "     }".into(),
                         ],
+                        staged: true,
                     },
                     DiffEntry {
                         path: "rust/server/src/saving.rs".into(),
@@ -3197,6 +3421,7 @@ impl CockpitState {
                             "+    tracing::info!(?dst, cow = true, \"verified XFS reflink clone\");".into(),
                             "     Ok(())".into(),
                         ],
+                        staged: true,
                     },
                     DiffEntry {
                         path: "rust/desktop/src/ui.rs".into(),
@@ -3211,6 +3436,7 @@ impl CockpitState {
                             "+    div().child(line.to_string())".into(),
                             "+}".into(),
                         ],
+                        staged: true,
                     },
                 ],
             },
@@ -3267,6 +3493,7 @@ impl CockpitState {
                         "-CMD [\"chromium\", \"--headless\"]".into(),
                         "+CMD [\"chromium\", \"--headless=new\", \"--remote-debugging-port=9222\"]".into(),
                     ],
+                    staged: true,
                 }],
             },
             Thread {
@@ -3315,6 +3542,7 @@ impl CockpitState {
                         "         hdr.insert(AUTHORIZATION, secret_val);".into(),
                         "     }".into(),
                     ],
+                    staged: true,
                 }],
             },
         ];
@@ -3453,6 +3681,19 @@ impl CockpitState {
             },
         ];
 
+        let byos_credentials = vec![
+            ByosCredentialEntry {
+                provider: "claude_code".into(),
+                label: "Anthropic Max · Host Vault".into(),
+                updated_at: "2026-12-28T19:40:00Z".into(),
+            },
+            ByosCredentialEntry {
+                provider: "codex".into(),
+                label: "OpenAI Pro OAuth · Host Vault".into(),
+                updated_at: "2026-12-28T18:15:00Z".into(),
+            },
+        ];
+
         Self {
             active_env: Environment::Personal,
             active_tab: WorkspaceTab::Chat,
@@ -3481,6 +3722,11 @@ impl CockpitState {
             browser_last_latency_ms: 20,
             browser_cdp_command: None,
             browser_engine_label: "Blood Browser (26 MB · Zero Chromium)".into(),
+            browser_daemon_running: false,
+            palette_open: false,
+            palette_query: String::new(),
+            last_export_preview: None,
+            byos_credentials,
             prompt_draft: String::new(),
             terminal_draft: String::new(),
             side_chat_draft: String::new(),
@@ -3585,6 +3831,13 @@ impl CockpitState {
                     .min(self.loops.len().saturating_sub(1));
                 counts.push(format!("{count} loops"));
             }
+        }
+
+        // 4b. Live BYOS encrypted credential vault metadata (never includes secrets)
+        if let Ok(live_creds) = self.client.fetch_byos_credentials() {
+            any_live = true;
+            counts.push(format!("{} byos", live_creds.len()));
+            self.byos_credentials = live_creds;
         }
 
         // 5. Live Smortbox Cloud Control Plane (usage, fleet nodes, audit logs)
@@ -3757,6 +4010,7 @@ impl CockpitState {
         self.last_toast = format!("Blood Browser mode: {}", self.browser_op.label());
     }
 
+    #[allow(dead_code)]
     pub fn select_diff(&mut self, idx: usize) {
         let len = self.active_thread().diffs.len();
         if idx < len {
@@ -3764,6 +4018,300 @@ impl CockpitState {
             let path = self.active_thread().diffs[idx].path.clone();
             self.last_toast = format!("Inspecting diff: {path}");
         }
+    }
+
+    pub fn toggle_diff_file_staged(&mut self, index: usize) {
+        let len = self.active_thread().diffs.len();
+        if index < len {
+            self.selected_diff_idx = index;
+            let (path, staged) = {
+                let diff = &mut self.active_thread_mut().diffs[index];
+                diff.staged = !diff.staged;
+                (diff.path.clone(), diff.staged)
+            };
+            let staged_count = self
+                .active_thread()
+                .diffs
+                .iter()
+                .filter(|d| d.staged)
+                .count();
+            let status = if staged { "Staged" } else { "Unstaged" };
+            self.last_toast = format!("{status} {path} ({staged_count}/{len} staged)");
+        }
+    }
+
+    /// Exports the active thread as Markdown via live `GET /v1/threads/{id}/export?format=markdown`,
+    /// falling back to a crisp local Markdown transcript when offline.
+    pub fn export_active_thread_markdown(&mut self) {
+        let thread = self.active_thread().clone();
+        let (markdown, is_live) = match self.client.export_thread_markdown(&thread.id) {
+            Ok(md) if !md.trim().is_empty() => (md, true),
+            _ => (build_offline_markdown_export(&thread), false),
+        };
+        let line_count = markdown.lines().count();
+        let byte_len = markdown.len();
+        let summary_first_line = markdown
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("# Thread Export")
+            .trim()
+            .to_string();
+        self.last_export_preview = Some(markdown);
+        self.last_toast = if is_live {
+            format!(
+                "LIVE exported Markdown for {} ({line_count} lines, {byte_len} bytes) · {summary_first_line}",
+                thread.id
+            )
+        } else {
+            format!(
+                "Exported local Markdown transcript for {} ({line_count} lines, {byte_len} bytes) · {summary_first_line}",
+                thread.id
+            )
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // Command Palette (Cmd/Ctrl+K)
+    // -----------------------------------------------------------------------
+
+    pub fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.last_toast = "Command Palette opened · type to filter, Enter to execute".into();
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.clear();
+    }
+
+    pub fn push_palette_text(&mut self, text: &str) {
+        self.palette_query.push_str(text);
+    }
+
+    pub fn pop_palette_char(&mut self) {
+        self.palette_query.pop();
+    }
+
+    pub fn clear_palette_query(&mut self) {
+        self.palette_query.clear();
+        self.last_toast = "Cleared Command Palette filter".into();
+    }
+
+    pub fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries = vec![
+            PaletteEntry {
+                id: "act-teleport".into(),
+                label: "Teleport Thread".into(),
+                category: "Action".into(),
+                action: PaletteAction::TeleportThread,
+            },
+            PaletteEntry {
+                id: "act-zerg".into(),
+                label: "Spawn Zerg 3x Swarm".into(),
+                category: "Action".into(),
+                action: PaletteAction::SpawnZergSwarm,
+            },
+            PaletteEntry {
+                id: "act-streamer".into(),
+                label: "Toggle Streamer Mode".into(),
+                category: "Action".into(),
+                action: PaletteAction::ToggleStreamerMode,
+            },
+            PaletteEntry {
+                id: "act-side-chat".into(),
+                label: "Toggle Side Chat".into(),
+                category: "Action".into(),
+                action: PaletteAction::ToggleSideChat,
+            },
+            PaletteEntry {
+                id: "act-blood-browser".into(),
+                label: "Run Blood Browser".into(),
+                category: "Action".into(),
+                action: PaletteAction::RunBloodBrowser,
+            },
+            PaletteEntry {
+                id: "act-cdp-token".into(),
+                label: "Mint CDP Token".into(),
+                category: "Action".into(),
+                action: PaletteAction::MintCdpToken,
+            },
+            PaletteEntry {
+                id: "act-ssh-token".into(),
+                label: "Mint SSH Token".into(),
+                category: "Action".into(),
+                action: PaletteAction::MintSshToken,
+            },
+            PaletteEntry {
+                id: "act-export-md".into(),
+                label: "Export Thread Markdown".into(),
+                category: "Action".into(),
+                action: PaletteAction::ExportThreadMarkdown,
+            },
+            PaletteEntry {
+                id: "act-refresh-live".into(),
+                label: "Refresh Live".into(),
+                category: "Action".into(),
+                action: PaletteAction::RefreshLive,
+            },
+            PaletteEntry {
+                id: "act-new-thread".into(),
+                label: "New Thread".into(),
+                category: "Action".into(),
+                action: PaletteAction::NewThread,
+            },
+        ];
+
+        for tab in WorkspaceTab::ALL {
+            entries.push(PaletteEntry {
+                id: format!("jump-{}", tab.element_id()),
+                label: format!("Switch to {} Tab", tab.label()),
+                category: "Tab".into(),
+                action: PaletteAction::SwitchTab(tab),
+            });
+        }
+
+        for (idx, thread) in self.threads.iter().enumerate() {
+            entries.push(PaletteEntry {
+                id: format!("jump-thread-{}", thread.id),
+                label: format!(
+                    "{} ({} · {})",
+                    thread.title,
+                    thread.harness.label(),
+                    thread.mode.label()
+                ),
+                category: "Thread".into(),
+                action: PaletteAction::SelectThread(idx),
+            });
+        }
+
+        entries
+    }
+
+    pub fn filtered_palette_entries(&self) -> Vec<PaletteEntry> {
+        let query = self.palette_query.trim().to_ascii_lowercase();
+        self.palette_entries()
+            .into_iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.label.to_ascii_lowercase().contains(&query)
+                    || entry.category.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        match action {
+            PaletteAction::TeleportThread => self.teleport_active_thread(),
+            PaletteAction::SpawnZergSwarm => self.spawn_zerg_swarm(),
+            PaletteAction::ToggleStreamerMode => self.toggle_streamer_mode(),
+            PaletteAction::ToggleSideChat => self.toggle_side_chat(),
+            PaletteAction::RunBloodBrowser => {
+                self.active_tab = WorkspaceTab::Computer;
+                self.run_blood_browser();
+            }
+            PaletteAction::MintCdpToken => {
+                self.active_tab = WorkspaceTab::Computer;
+                self.mint_browser_cdp_token();
+            }
+            PaletteAction::MintSshToken => {
+                self.active_tab = WorkspaceTab::Cloud;
+                self.mint_selected_sandbox_ssh_token();
+            }
+            PaletteAction::ExportThreadMarkdown => self.export_active_thread_markdown(),
+            PaletteAction::RefreshLive => self.sync_all(),
+            PaletteAction::NewThread => self.create_new_thread(),
+            PaletteAction::SwitchTab(tab) => self.set_tab(tab),
+            PaletteAction::SelectThread(idx) => self.select_thread(idx),
+        }
+    }
+
+    pub fn execute_top_palette_entry(&mut self) -> bool {
+        if let Some(first) = self.filtered_palette_entries().into_iter().next() {
+            self.execute_palette_action(first.action);
+            true
+        } else {
+            self.last_toast = format!("No Command Palette match for '{}'", self.palette_query);
+            false
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // BYOS Encrypted Credential Vault (Cloud tab)
+    // -----------------------------------------------------------------------
+
+    pub fn add_demo_byos_credential(&mut self, provider: &str, label: &str) {
+        let payload = json!({
+            "source": "cockpit_byos_vault_demo",
+            "managed_by": "host_vault",
+        });
+        let (entry, is_live) = match self.client.upsert_byos_credential(provider, label, payload) {
+            Ok(live) => (live, true),
+            Err(_) => (
+                ByosCredentialEntry {
+                    provider: provider.to_string(),
+                    label: label.to_string(),
+                    updated_at: "just now".into(),
+                },
+                false,
+            ),
+        };
+        if let Some(existing) = self
+            .byos_credentials
+            .iter_mut()
+            .find(|c| c.provider == entry.provider)
+        {
+            *existing = entry.clone();
+        } else {
+            self.byos_credentials.insert(0, entry.clone());
+        }
+        self.cloud_audit_logs.insert(
+            0,
+            CloudAuditEntry {
+                action: "byos_credential.upserted".into(),
+                actor: "cockpit-operator".into(),
+                target_id: Some(entry.provider.clone()),
+                created_at: "just now".into(),
+            },
+        );
+        self.cloud_audit_logs.truncate(12);
+        self.last_toast = if is_live {
+            format!(
+                "LIVE stored BYOS key for {} in encrypted host vault",
+                entry.provider
+            )
+        } else {
+            format!(
+                "Stored demo BYOS key for {} in local vault (no plaintext exposed)",
+                entry.provider
+            )
+        };
+    }
+
+    pub fn revoke_byos_credential(&mut self, index: usize) {
+        if index >= self.byos_credentials.len() {
+            return;
+        }
+        let provider = self.byos_credentials[index].provider.clone();
+        let is_live = self.client.delete_byos_credential(&provider).is_ok();
+        self.byos_credentials.remove(index);
+        self.cloud_audit_logs.insert(
+            0,
+            CloudAuditEntry {
+                action: "byos_credential.revoked".into(),
+                actor: "cockpit-operator".into(),
+                target_id: Some(provider.clone()),
+                created_at: "just now".into(),
+            },
+        );
+        self.cloud_audit_logs.truncate(12);
+        self.last_toast = if is_live {
+            format!("LIVE revoked BYOS credential for {provider}")
+        } else {
+            format!("Revoked demo BYOS credential for {provider}")
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -4018,12 +4566,16 @@ impl CockpitState {
     }
 
     pub fn set_tab(&mut self, tab: WorkspaceTab) {
+        self.palette_open = false;
+        self.palette_query.clear();
         self.active_tab = tab;
         self.last_toast = format!("Opened {} workspace", tab.label());
     }
 
     pub fn select_thread(&mut self, idx: usize) {
         if idx < self.threads.len() {
+            self.palette_open = false;
+            self.palette_query.clear();
             self.active_thread_idx = idx;
             self.selected_diff_idx = 0;
             let thread_id = self.threads[idx].id.clone();
@@ -4107,6 +4659,7 @@ impl CockpitState {
                     "+    true".into(),
                     "+}".into(),
                 ],
+                staged: true,
             }],
         };
         self.threads.push(thread);
@@ -4212,6 +4765,7 @@ impl CockpitState {
                         format!("+// Zerg worker {seq} ({role_name})"),
                         "+pub fn apply_candidate() -> Result<()> { Ok(()) }".into(),
                     ],
+                    staged: true,
                 }],
             });
         }
@@ -4556,6 +5110,30 @@ impl CockpitState {
         }
     }
 
+    /// Starts or stops the per-sandbox isolated Blood Browser daemon via
+    /// live `POST /v1/sandboxes/{id}/browser/start` or `/stop`.
+    pub fn toggle_blood_browser_daemon(&mut self) {
+        let target_running = !self.browser_daemon_running;
+        let sandbox_id = self.selected_sandbox().id.clone();
+        let verb = if target_running { "started" } else { "stopped" };
+        let details = match self
+            .client
+            .set_browser_daemon_running(&sandbox_id, target_running)
+        {
+            Ok((live_details, used_cloud)) => {
+                if used_cloud {
+                    self.cloud_live = true;
+                }
+                format!("LIVE Blood Browser daemon {verb} on {sandbox_id} · {live_details}")
+            }
+            Err(_) => {
+                format!("Demo Blood Browser daemon {verb} on {sandbox_id} (offline)")
+            }
+        };
+        self.browser_daemon_running = target_running;
+        self.last_toast = details;
+    }
+
     /// Submits the typed `prompt_draft` (with Command Guard check + live HTTP dispatch),
     /// or sends a quick verification prompt if the draft is empty.
     pub fn submit_prompt(&mut self) {
@@ -4830,8 +5408,31 @@ impl CockpitState {
         self.execute_terminal_command_unchecked(&cmd);
     }
 
-    /// Signs and commits the active thread's diffs via `POST /v1/threads/{id}/commit` (with local fallback).
+    /// Backwards-compatible alias for signing & committing staged diff files.
+    #[allow(dead_code)]
+    pub fn commit_signed_diff(&mut self) {
+        self.commit_active_thread_diffs();
+    }
+
+    /// Signs and commits only the staged (`staged == true`) diffs of the active thread via
+    /// `POST /v1/threads/{id}/commit` (with local fallback). Warns cleanly if zero files are staged.
     pub fn commit_active_thread_diffs(&mut self) {
+        let staged_paths: Vec<String> = self
+            .active_thread()
+            .diffs
+            .iter()
+            .filter(|d| d.staged)
+            .map(|d| d.path.clone())
+            .collect();
+        if staged_paths.is_empty() {
+            self.last_toast =
+                "Warning: 0 files staged — click a diff file to stage ([x]) before committing"
+                    .into();
+            return;
+        }
+
+        let total_files = self.active_thread().diffs.len();
+        let staged_count = staged_paths.len();
         let seq = self.next_commit_seq;
         self.next_commit_seq += 1;
         let thread_id = self.active_thread().id.clone();
@@ -4844,25 +5445,36 @@ impl CockpitState {
             custom_msg
         };
 
-        let (sha, signed, summary) = match self.client.commit_thread(&thread_id, &msg) {
-            Ok(live) => (live.sha, live.signed, format!("LIVE · {}", live.summary)),
-            Err(_) => {
-                let sha = format!("c0mm1t{seq:02}");
-                (
-                    sha.clone(),
-                    true,
-                    format!("Signed local commit {sha} on {branch} (Ed25519 SSH)"),
-                )
-            }
-        };
+        let (sha, signed, summary) =
+            match self.client.commit_thread(&thread_id, &msg, &staged_paths) {
+                Ok(live) => (
+                    live.sha,
+                    live.signed,
+                    format!(
+                        "LIVE · {} ({staged_count}/{total_files} staged files)",
+                        live.summary
+                    ),
+                ),
+                Err(_) => {
+                    let sha = format!("c0mm1t{seq:02}");
+                    (
+                        sha.clone(),
+                        true,
+                        format!(
+                            "Signed local commit {sha} on {branch} ({staged_count}/{total_files} staged files · Ed25519 SSH)"
+                        ),
+                    )
+                }
+            };
 
         let thread = self.active_thread_mut();
         thread.ssh_signed = signed;
         thread.last_commit = Some(sha.clone());
         thread.last_commit_message = Some(msg.clone());
-        thread
-            .terminal_logs
-            .push(format!("$ git commit -S -m \"{msg}\"  # {sha}"));
+        thread.terminal_logs.push(format!(
+            "$ git commit -S -m \"{msg}\" -- {}  # {sha} ({staged_count}/{total_files} files)",
+            staged_paths.join(" ")
+        ));
         self.last_toast = summary;
     }
 
@@ -4991,4 +5603,40 @@ impl CockpitState {
         self.token_usage_k += 0.9;
         self.last_toast = format!("Triggered loop '{name}' (run #{count})");
     }
+}
+
+fn build_offline_markdown_export(thread: &Thread) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {} (`{}`)\n\n", thread.title, thread.id));
+    out.push_str(&format!(
+        "- **Environment**: {}\n- **Branch**: `{}`\n- **Harness**: {}\n- **Mode**: {}\n",
+        thread.environment.label(),
+        thread.branch,
+        thread.harness.label(),
+        thread.mode.label(),
+    ));
+    if let Some(ref vm) = thread.sandbox_id {
+        out.push_str(&format!("- **Sandbox**: `{vm}`\n"));
+    }
+    if let Some(ref sha) = thread.last_commit {
+        out.push_str(&format!("- **HEAD**: `{sha}`\n"));
+    }
+    out.push_str("\n## Transcript\n\n");
+    for msg in &thread.messages {
+        out.push_str(&format!(
+            "### {} ({})\n{}\n\n",
+            msg.author, msg.timestamp, msg.body
+        ));
+    }
+    if !thread.diffs.is_empty() {
+        out.push_str("## Diffs\n\n");
+        for diff in &thread.diffs {
+            let mark = if diff.staged { "[x]" } else { "[ ]" };
+            out.push_str(&format!(
+                "- {mark} `{}` ({}) +{} / -{}\n",
+                diff.path, diff.status, diff.additions, diff.deletions
+            ));
+        }
+    }
+    out
 }
