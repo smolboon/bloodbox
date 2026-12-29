@@ -50,6 +50,9 @@ enum Command {
         /// Bearer token sent to the shared `blood-browser` worker pool (or `SMORTBOX_BLOOD_BROWSER_TOKEN`).
         #[arg(long)]
         blood_browser_token: Option<String>,
+        /// Override per-organization rate limit in requests per minute (or `SMORTBOX_CLOUD_RATE_LIMIT_RPM`).
+        #[arg(long)]
+        rate_limit_rpm: Option<u32>,
     },
 }
 
@@ -62,6 +65,7 @@ struct ServeConfig {
     stripe_webhook_secret: Option<String>,
     blood_browser_url: Option<String>,
     blood_browser_token: Option<String>,
+    rate_limit_rpm: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -87,6 +91,7 @@ fn main() -> ExitCode {
             stripe_webhook_secret,
             blood_browser_url,
             blood_browser_token,
+            rate_limit_rpm,
         } => runtime.block_on(serve(ServeConfig {
             host,
             port,
@@ -96,6 +101,7 @@ fn main() -> ExitCode {
             stripe_webhook_secret,
             blood_browser_url,
             blood_browser_token,
+            rate_limit_rpm,
         })),
     };
 
@@ -147,6 +153,18 @@ async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn Error>> {
         if !url.trim().is_empty() {
             state = state.with_blood_browser(url, token);
         }
+    }
+    let rate_limit_rpm = match cfg.rate_limit_rpm {
+        Some(rpm) => Some(rpm),
+        None => match env::var("SMORTBOX_CLOUD_RATE_LIMIT_RPM") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().map_err(|err| {
+                format!("invalid SMORTBOX_CLOUD_RATE_LIMIT_RPM value '{raw}': {err}")
+            })?),
+            _ => None,
+        },
+    };
+    if rate_limit_rpm.is_some() {
+        state = state.with_rate_limit_rpm(rate_limit_rpm);
     }
 
     let listener = TcpListener::bind((cfg.host, cfg.port)).await?;
