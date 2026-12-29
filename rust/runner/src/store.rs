@@ -165,10 +165,21 @@ pub struct ThreadRecord {
     pub computer_access: ComputerAccess,
     pub parent_thread_id: Option<String>,
     pub is_side_chat: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub state: ThreadState,
     pub native_session_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Full-text search match across thread metadata and durable event journals.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadSearchHit {
+    pub thread: ThreadRecord,
+    pub matched_fields: Vec<String>,
+    pub matching_events_count: usize,
+    pub snippet: Option<String>,
 }
 
 /// Parameters for inserting a new thread record.
@@ -266,6 +277,103 @@ pub struct NewAutomationInput {
     pub computer_access: ComputerAccess,
     pub interval_seconds: u64,
     pub enabled: bool,
+}
+
+/// Trigger source for a persisted automation execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationTrigger {
+    Manual,
+    Scheduled,
+}
+
+impl AutomationTrigger {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Scheduled => "scheduled",
+        }
+    }
+}
+
+impl fmt::Display for AutomationTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AutomationTrigger {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "manual" => Ok(Self::Manual),
+            "scheduled" => Ok(Self::Scheduled),
+            other => Err(format!("invalid automation trigger: {other}")),
+        }
+    }
+}
+
+/// Final outcome status for a persisted automation run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationRunStatus {
+    Ok,
+    Failed,
+}
+
+impl AutomationRunStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for AutomationRunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AutomationRunStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ok" => Ok(Self::Ok),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("invalid automation run status: {other}")),
+        }
+    }
+}
+
+/// Persisted execution history record for a scheduled or manual automation run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutomationRunRecord {
+    pub id: String,
+    pub automation_id: String,
+    pub thread_id: Option<String>,
+    pub trigger: AutomationTrigger,
+    pub status: AutomationRunStatus,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+/// Input parameters for inserting a persisted [`AutomationRunRecord`].
+#[derive(Debug, Clone)]
+pub struct NewAutomationRunInput<'a> {
+    pub automation_id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub trigger: AutomationTrigger,
+    pub status: AutomationRunStatus,
+    pub error: Option<&'a str>,
+    pub started_at: &'a str,
+    pub finished_at: &'a str,
 }
 
 /// Resolution status for a persisted Command Guard approval request.
@@ -479,15 +587,35 @@ impl Store {
     }
 
     /// Lists threads ordered newest-first, optionally including hidden side chats.
+    /// Archived threads are excluded by default; use [`Self::list_threads_filtered`] to include them.
     ///
     /// # Errors
     /// Returns [`StoreError`] on database query failure.
     pub fn list_threads(&self, include_side_chats: bool) -> Result<Vec<ThreadRecord>, StoreError> {
+        self.list_threads_filtered(include_side_chats, false)
+    }
+
+    /// Lists threads ordered newest-first with optional inclusion of side chats and archived threads.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database query failure.
+    pub fn list_threads_filtered(
+        &self,
+        include_side_chats: bool,
+        include_archived: bool,
+    ) -> Result<Vec<ThreadRecord>, StoreError> {
         self.with_conn(|conn| {
-            let sql = if include_side_chats {
-                "SELECT * FROM threads ORDER BY created_at DESC, rowid DESC"
-            } else {
-                "SELECT * FROM threads WHERE is_side_chat = 0 ORDER BY created_at DESC, rowid DESC"
+            let sql = match (include_side_chats, include_archived) {
+                (true, true) => "SELECT * FROM threads ORDER BY created_at DESC, rowid DESC",
+                (true, false) => {
+                    "SELECT * FROM threads WHERE archived = 0 ORDER BY created_at DESC, rowid DESC"
+                }
+                (false, true) => {
+                    "SELECT * FROM threads WHERE is_side_chat = 0 ORDER BY created_at DESC, rowid DESC"
+                }
+                (false, false) => {
+                    "SELECT * FROM threads WHERE is_side_chat = 0 AND archived = 0 ORDER BY created_at DESC, rowid DESC"
+                }
             };
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map([], thread_from_row)?;
@@ -496,6 +624,134 @@ impl Store {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    /// Updates any combination of a thread's title, model, effort, computer access, and archive flag.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the thread does not exist, or [`StoreError::InvalidData`]
+    /// if an explicit `title` or `model` is blank.
+    pub fn update_thread(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        model: Option<&str>,
+        effort: Option<EffortLevel>,
+        computer_access: Option<ComputerAccess>,
+        archived: Option<bool>,
+    ) -> Result<ThreadRecord, StoreError> {
+        let cleaned_title = match title {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(StoreError::InvalidData(
+                        "thread title must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let cleaned_model = match model {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(StoreError::InvalidData(
+                        "thread model must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let now = now_rfc3339();
+        self.with_conn(|conn| {
+            let current = get_thread_inner(conn, id)?
+                .ok_or_else(|| StoreError::NotFound(format!("thread {id}")))?;
+            let next_title = cleaned_title.as_deref().unwrap_or(&current.title);
+            let next_model = cleaned_model.as_deref().unwrap_or(&current.model);
+            let next_effort = effort.unwrap_or(current.effort);
+            let next_access = computer_access.unwrap_or(current.computer_access);
+            let next_archived = archived.unwrap_or(current.archived);
+
+            conn.execute(
+                "UPDATE threads
+                 SET title = ?1, model = ?2, effort = ?3, computer_access = ?4, archived = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    next_title,
+                    next_model,
+                    next_effort.as_str(),
+                    next_access.as_str(),
+                    i32::from(next_archived),
+                    now,
+                    id,
+                ],
+            )?;
+            get_thread_inner(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("thread {id}")))
+        })
+    }
+
+    /// Searches across `threads.title`, `threads.git_branch`, `threads.harness`, and
+    /// `events.payload_json`, returning matching threads with event counts and snippets.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database query failure.
+    pub fn search_threads(
+        &self,
+        query: &str,
+        include_archived: bool,
+        limit: usize,
+    ) -> Result<Vec<ThreadSearchHit>, StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let needle_lower = trimmed.to_ascii_lowercase();
+        let like_pattern = escape_like_pattern(&needle_lower);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.*
+                 FROM threads t
+                 WHERE (?2 = 1 OR t.archived = 0)
+                   AND (
+                       LOWER(t.title) LIKE ?1 ESCAPE '\\'
+                       OR LOWER(COALESCE(t.git_branch, '')) LIKE ?1 ESCAPE '\\'
+                       OR LOWER(t.harness) LIKE ?1 ESCAPE '\\'
+                       OR EXISTS (
+                           SELECT 1 FROM events e
+                           WHERE e.thread_id = t.id
+                             AND LOWER(e.payload_json) LIKE ?1 ESCAPE '\\'
+                       )
+                   )
+                 ORDER BY
+                   CASE
+                     WHEN LOWER(t.title) LIKE ?1 ESCAPE '\\' THEN 0
+                     WHEN LOWER(COALESCE(t.git_branch, '')) LIKE ?1 ESCAPE '\\'
+                       OR LOWER(t.harness) LIKE ?1 ESCAPE '\\' THEN 1
+                     ELSE 2
+                   END ASC,
+                   t.updated_at DESC,
+                   t.rowid DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![like_pattern, i32::from(include_archived), limit_i64],
+                thread_from_row,
+            )?;
+
+            let mut hits = Vec::new();
+            for row in rows {
+                let thread = row?;
+                let hit = build_search_hit(conn, thread, &needle_lower, &like_pattern)?;
+                hits.push(hit);
+            }
+            Ok(hits)
         })
     }
 
@@ -858,6 +1114,65 @@ impl Store {
         })
     }
 
+    /// Inserts a persisted execution record into `automation_runs`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the database insert fails.
+    pub fn insert_automation_run(
+        &self,
+        input: &NewAutomationRunInput<'_>,
+    ) -> Result<AutomationRunRecord, StoreError> {
+        let id = generate_id("run");
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO automation_runs (
+                    id, automation_id, thread_id, trigger, status, error, started_at, finished_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    input.automation_id,
+                    input.thread_id,
+                    input.trigger.as_str(),
+                    input.status.as_str(),
+                    input.error,
+                    input.started_at,
+                    input.finished_at,
+                ],
+            )?;
+            let mut stmt = conn.prepare("SELECT * FROM automation_runs WHERE id = ?1")?;
+            let rec = stmt.query_row(params![id], automation_run_from_row)?;
+            Ok(rec)
+        })
+    }
+
+    /// Lists newest-first persisted runs for `automation_id`, capped at `limit`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the automation does not exist, or [`StoreError`] on query failure.
+    pub fn list_automation_runs(
+        &self,
+        automation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AutomationRunRecord>, StoreError> {
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let _ = get_automation_inner(conn, automation_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("automation {automation_id}")))?;
+            let mut stmt = conn.prepare(
+                "SELECT * FROM automation_runs
+                 WHERE automation_id = ?1
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![automation_id, limit_i64], automation_run_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Creates a persisted `pending` Command Guard approval record for `thread_id`.
     ///
     /// # Errors
@@ -1135,97 +1450,138 @@ impl Store {
     }
 }
 
+const INITIAL_SCHEMA_SQL: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+
+    CREATE TABLE IF NOT EXISTS threads (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        repo_root TEXT,
+        git_branch TEXT,
+        sandbox_id TEXT,
+        environment_name TEXT,
+        computer_access TEXT NOT NULL,
+        parent_thread_id TEXT,
+        is_side_chat INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        native_session_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_events_thread_seq
+        ON events(thread_id, seq);
+
+    CREATE TABLE IF NOT EXISTS environments (
+        name TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        default_computer_access TEXT NOT NULL,
+        default_mode TEXT NOT NULL,
+        env_vars_encrypted TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        environment_name TEXT,
+        computer_access TEXT NOT NULL,
+        interval_seconds INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+        thread_id TEXT,
+        trigger TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_started
+        ON automation_runs(automation_id, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS pending_approvals (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        command TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        rule TEXT,
+        status TEXT NOT NULL,
+        output TEXT,
+        exit_code INTEGER,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pending_approvals_thread_created
+        ON pending_approvals(thread_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS byos_credentials (
+        provider TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        payload_enc BLOB NOT NULL,
+        payload_nonce BLOB NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+";
+
 fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(INITIAL_SCHEMA_SQL)?;
+    ensure_threads_archived_column(conn)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
-
-         CREATE TABLE IF NOT EXISTS threads (
-             id TEXT PRIMARY KEY,
-             title TEXT NOT NULL,
-             harness TEXT NOT NULL,
-             mode TEXT NOT NULL,
-             model TEXT NOT NULL,
-             effort TEXT NOT NULL,
-             workspace_path TEXT NOT NULL,
-             repo_root TEXT,
-             git_branch TEXT,
-             sandbox_id TEXT,
-             environment_name TEXT,
-             computer_access TEXT NOT NULL,
-             parent_thread_id TEXT,
-             is_side_chat INTEGER NOT NULL DEFAULT 0,
-             state TEXT NOT NULL,
-             native_session_id TEXT,
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS events (
-             seq INTEGER PRIMARY KEY AUTOINCREMENT,
-             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-             kind TEXT NOT NULL,
-             payload_json TEXT NOT NULL,
-             created_at TEXT NOT NULL
-         );
-
-         CREATE INDEX IF NOT EXISTS idx_events_thread_seq
-             ON events(thread_id, seq);
-
-         CREATE TABLE IF NOT EXISTS environments (
-             name TEXT PRIMARY KEY,
-             description TEXT NOT NULL,
-             default_computer_access TEXT NOT NULL,
-             default_mode TEXT NOT NULL,
-             env_vars_encrypted TEXT NOT NULL,
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS automations (
-             id TEXT PRIMARY KEY,
-             name TEXT NOT NULL,
-             harness TEXT NOT NULL,
-             mode TEXT NOT NULL,
-             model TEXT NOT NULL,
-             effort TEXT NOT NULL,
-             prompt TEXT NOT NULL,
-             workspace_path TEXT NOT NULL,
-             environment_name TEXT,
-             computer_access TEXT NOT NULL,
-             interval_seconds INTEGER NOT NULL,
-             enabled INTEGER NOT NULL DEFAULT 1,
-             last_run_at TEXT,
-             run_count INTEGER NOT NULL DEFAULT 0,
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS pending_approvals (
-             id TEXT PRIMARY KEY,
-             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-             command TEXT NOT NULL,
-             reason TEXT NOT NULL,
-             rule TEXT,
-             status TEXT NOT NULL,
-             output TEXT,
-             exit_code INTEGER,
-             created_at TEXT NOT NULL,
-             resolved_at TEXT
-         );
-
-         CREATE INDEX IF NOT EXISTS idx_pending_approvals_thread_created
-             ON pending_approvals(thread_id, created_at DESC);
-
-         CREATE TABLE IF NOT EXISTS byos_credentials (
-             provider TEXT PRIMARY KEY,
-             label TEXT NOT NULL,
-             payload_enc BLOB NOT NULL,
-             payload_nonce BLOB NOT NULL,
-             updated_at TEXT NOT NULL
-         );",
+        "CREATE INDEX IF NOT EXISTS idx_threads_archived_created
+             ON threads(archived, created_at DESC);",
     )?;
+    Ok(())
+}
+
+fn ensure_threads_archived_column(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut has_archived = false;
+    for col in cols {
+        if col? == "archived" {
+            has_archived = true;
+            break;
+        }
+    }
+    if !has_archived {
+        conn.execute(
+            "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1353,6 +1709,7 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     let access_str: String = row.get("computer_access")?;
     let state_str: String = row.get("state")?;
     let is_side_chat: i64 = row.get("is_side_chat")?;
+    let archived_raw: i64 = row.get("archived")?;
 
     Ok(ThreadRecord {
         id: row.get("id")?,
@@ -1369,11 +1726,171 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
         computer_access: parse_sql_enum(&access_str, "computer_access")?,
         parent_thread_id: row.get("parent_thread_id")?,
         is_side_chat: is_side_chat != 0,
+        archived: archived_raw != 0,
         state: parse_sql_enum(&state_str, "state")?,
         native_session_id: row.get("native_session_id")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
+}
+
+fn automation_run_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRunRecord> {
+    let trigger_str: String = row.get("trigger")?;
+    let status_str: String = row.get("status")?;
+    Ok(AutomationRunRecord {
+        id: row.get("id")?,
+        automation_id: row.get("automation_id")?,
+        thread_id: row.get("thread_id")?,
+        trigger: parse_sql_enum(&trigger_str, "trigger")?,
+        status: parse_sql_enum(&status_str, "status")?,
+        error: row.get("error")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+    })
+}
+
+fn build_search_hit(
+    conn: &Connection,
+    thread: ThreadRecord,
+    needle_lower: &str,
+    like_pattern: &str,
+) -> Result<ThreadSearchHit, StoreError> {
+    let mut matched_fields = Vec::new();
+    if thread.title.to_ascii_lowercase().contains(needle_lower) {
+        matched_fields.push("title".to_owned());
+    }
+    if thread
+        .git_branch
+        .as_deref()
+        .is_some_and(|b| b.to_ascii_lowercase().contains(needle_lower))
+    {
+        matched_fields.push("git_branch".to_owned());
+    }
+    if thread.harness.as_str().contains(needle_lower) {
+        matched_fields.push("harness".to_owned());
+    }
+
+    let count_raw: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND LOWER(payload_json) LIKE ?2 ESCAPE '\\'",
+        params![thread.id, like_pattern],
+        |row| row.get(0),
+    )?;
+    let matching_events_count = usize::try_from(count_raw.max(0)).unwrap_or(0);
+
+    let snippet = if matching_events_count > 0 {
+        matched_fields.push("events".to_owned());
+        let latest_payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM events
+                 WHERE thread_id = ?1 AND LOWER(payload_json) LIKE ?2 ESCAPE '\\'
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![thread.id, like_pattern],
+                |row| row.get(0),
+            )
+            .optional()?;
+        latest_payload.map(|raw| extract_event_snippet(&raw, needle_lower))
+    } else {
+        None
+    };
+
+    Ok(ThreadSearchHit {
+        thread,
+        matched_fields,
+        matching_events_count,
+        snippet,
+    })
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn extract_event_snippet(payload_json: &str, needle_lower: &str) -> String {
+    let source = serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|val| find_matching_json_string(&val, needle_lower))
+        .unwrap_or_else(|| payload_json.to_owned());
+    build_match_snippet(&source, needle_lower, 160)
+}
+
+fn find_matching_json_string(val: &Value, needle_lower: &str) -> Option<String> {
+    const PREFERRED_KEYS: &[&str] = &[
+        "prompt", "text", "output", "command", "summary", "message", "reason", "title", "url",
+    ];
+    if let Value::Object(map) = val {
+        for key in PREFERRED_KEYS {
+            if let Some(Value::String(s)) = map.get(*key)
+                && s.to_ascii_lowercase().contains(needle_lower)
+            {
+                return Some(s.clone());
+            }
+        }
+        for v in map.values() {
+            if let Some(found) = find_matching_json_string(v, needle_lower) {
+                return Some(found);
+            }
+        }
+    } else if let Value::Array(items) = val {
+        for item in items {
+            if let Some(found) = find_matching_json_string(item, needle_lower) {
+                return Some(found);
+            }
+        }
+    } else if let Value::String(s) = val
+        && s.to_ascii_lowercase().contains(needle_lower)
+    {
+        return Some(s.clone());
+    }
+    None
+}
+
+fn build_match_snippet(text: &str, needle_lower: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= max_chars {
+        return collapsed;
+    }
+
+    let lower_chars: Vec<char> = collapsed.to_ascii_lowercase().chars().collect();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let match_pos = if needle_chars.is_empty() || needle_chars.len() > lower_chars.len() {
+        0
+    } else {
+        lower_chars
+            .windows(needle_chars.len())
+            .position(|w| w == needle_chars.as_slice())
+            .unwrap_or(0)
+    };
+
+    let half = max_chars / 2;
+    let start = match_pos.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let adjusted_start = end.saturating_sub(max_chars);
+
+    let mut out = String::new();
+    if adjusted_start > 0 {
+        out.push_str("...");
+    }
+    for ch in &chars[adjusted_start..end] {
+        out.push(*ch);
+    }
+    if end < chars.len() {
+        out.push_str("...");
+    }
+    out
 }
 
 fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRecord> {
@@ -1442,4 +1959,55 @@ pub fn generate_id(prefix: &str) -> String {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_threads_table_missing_archived_column() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let db_path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    harness TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    effort TEXT NOT NULL,
+                    workspace_path TEXT NOT NULL,
+                    repo_root TEXT,
+                    git_branch TEXT,
+                    sandbox_id TEXT,
+                    environment_name TEXT,
+                    computer_access TEXT NOT NULL,
+                    parent_thread_id TEXT,
+                    is_side_chat INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL,
+                    native_session_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO threads (
+                    id, title, harness, mode, model, effort, workspace_path,
+                    computer_access, is_side_chat, state, created_at, updated_at
+                 ) VALUES (
+                    'thr_legacy', 'Legacy Thread', 'mock', 'local', 'mock-v1', 'medium', '.',
+                    'ask', 0, 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                 );",
+            )?;
+        }
+
+        let signer = CommitSigner::generate_ephemeral("test@local")?;
+        let store = Store::open(&db_path, signer)?;
+        let legacy = store.get_thread("thr_legacy")?;
+        assert!(!legacy.archived);
+        let archived = store.update_thread("thr_legacy", None, None, None, None, Some(true))?;
+        assert!(archived.archived);
+        Ok(())
+    }
 }

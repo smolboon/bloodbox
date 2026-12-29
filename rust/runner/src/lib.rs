@@ -15,5 +15,5 @@ pub mod teleport;
 
 pub use api::{AppState, RunnerConfig, ThreadEvent, router, spawn_automation_scheduler};
 pub use sandbox_client::{
-    ExecResult, SandboxClient, SandboxClientError, SandboxFileEntry, SandboxInfo,
+    BrowserOpResult, ExecResult, SandboxClient, SandboxClientError, SandboxFileEntry, SandboxInfo,
 };

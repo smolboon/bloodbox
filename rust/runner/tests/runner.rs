@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use smortbox_runner::api::{
     AppState, AutomationRunResponse, CommitThreadResponse, GitVerifyResponse, PromptResponse,
     ResolveApprovalResponse, RunnerConfig, SideChatResponse, SwarmResponse, TeleportResponse,
-    ThreadCommitResult, ThreadDiff, ThreadDiffResponse, ThreadExecResponse, router,
+    ThreadBrowseResponse, ThreadCommitResult, ThreadDiff, ThreadDiffResponse, ThreadExecResponse,
+    ThreadExportJson, router, spawn_automation_scheduler,
 };
 use smortbox_runner::guard::{ComputerAccess, GuardDecision, GuardVerdict};
 use smortbox_runner::harness::{HarnessDescriptor, HarnessKind};
@@ -30,8 +31,9 @@ use smortbox_runner::sandbox_client::{
 };
 use smortbox_runner::signing::{CommitSigner, PublicKeyInfo, SignedCommitPayload};
 use smortbox_runner::store::{
-    ApprovalRecord, ApprovalStatus, AutomationRecord, ByosCredentialRecord, EnvironmentRecord,
-    ExecutionMode, ThreadRecord, ThreadState,
+    ApprovalRecord, ApprovalStatus, AutomationRecord, AutomationRunRecord, AutomationRunStatus,
+    AutomationTrigger, ByosCredentialRecord, EffortLevel, EnvironmentRecord, ExecutionMode,
+    ThreadRecord, ThreadSearchHit, ThreadState,
 };
 use smortbox_runner::teleport::SleepPrepReport;
 use tempfile::TempDir;
@@ -889,6 +891,14 @@ struct RecordedFork {
 }
 
 #[derive(Debug, Clone)]
+struct RecordedBrowserOp {
+    sandbox_id: String,
+    op: String,
+    auto_wake: bool,
+    payload: Value,
+}
+
+#[derive(Debug, Clone)]
 struct MockSandboxRecord {
     info: SandboxInfo,
     files: BTreeMap<String, Vec<u8>>,
@@ -901,6 +911,7 @@ struct MockSmortboxInner {
     sandboxes: BTreeMap<String, MockSandboxRecord>,
     exec_log: Vec<RecordedExec>,
     fork_log: Vec<RecordedFork>,
+    browser_log: Vec<RecordedBrowserOp>,
     auto_wake_count: u64,
 }
 
@@ -932,6 +943,14 @@ impl MockSmortboxState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fork_log
+            .clone()
+    }
+
+    fn browser_log(&self) -> Vec<RecordedBrowserOp> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .browser_log
             .clone()
     }
 
@@ -1342,6 +1361,79 @@ async fn mock_desktop_screenshot(
     ))
 }
 
+async fn mock_sandbox_browser_op(
+    AxumState(state): AxumState<MockSmortboxState>,
+    headers: HeaderMap,
+    AxumPath((id, op)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<([(header::HeaderName, &'static str); 1], Bytes), StatusCode> {
+    let mut inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_mock_auth(&inner, &headers)?;
+    let auto_wake = headers
+        .get("x-auto-wake")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut woke = false;
+    {
+        let sbx = inner.sandboxes.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+        if sbx.info.state == "paused" {
+            if !auto_wake {
+                return Err(StatusCode::CONFLICT);
+            }
+            "running".clone_into(&mut sbx.info.state);
+            woke = true;
+        }
+    }
+    if woke {
+        inner.auto_wake_count += 1;
+    }
+    inner.browser_log.push(RecordedBrowserOp {
+        sandbox_id: id,
+        op: op.clone(),
+        auto_wake,
+        payload: payload.clone(),
+    });
+    Ok(render_mock_browser_response(&op, &payload, "sandbox"))
+}
+
+fn render_mock_browser_response(
+    op: &str,
+    payload: &Value,
+    source: &str,
+) -> ([(header::HeaderName, &'static str); 1], Bytes) {
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("inline-html");
+    match op {
+        "screenshot" => (
+            [(header::CONTENT_TYPE, "image/png")],
+            Bytes::from_static(TINY_PNG_BYTES),
+        ),
+        "pdf" => (
+            [(header::CONTENT_TYPE, "application/pdf")],
+            Bytes::from_static(b"%PDF-1.4\n%mock-blood-browser-pdf\n%%EOF\n"),
+        ),
+        "links" | "metadata" | "tables" | "extract" | "evaluate" => {
+            let body = serde_json::to_vec(&json!({
+                "source": source,
+                "op": op,
+                "url": url,
+                "items": ["https://rust-lang.org/learn", "https://docs.rs"],
+            }))
+            .unwrap_or_default();
+            ([(header::CONTENT_TYPE, "application/json")], Bytes::from(body))
+        }
+        _ => (
+            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            Bytes::from(format!("# Mock {source} {op}\n\nFetched `{url}` cleanly.\n")),
+        ),
+    }
+}
+
 async fn spawn_mock_smortbox_server(
     expected_api_key: Option<&str>,
 ) -> TestResult<(SocketAddr, MockSmortboxState, tokio::task::JoinHandle<()>)> {
@@ -1361,6 +1453,10 @@ async fn spawn_mock_smortbox_server(
         .route(
             "/v1/sandboxes/{id}/desktop/screenshot",
             get(mock_desktop_screenshot),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/{op}",
+            post(mock_sandbox_browser_op),
         )
         .with_state(state.clone());
 
@@ -2902,5 +2998,761 @@ async fn byos_credential_vault_crud_redaction_and_encryption_roundtrip() -> Test
 
     assert_encrypted_credential_at_rest(&db_path, &state, secret_token, refresh_token)?;
     assert_credential_deletion(&app).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5 Tests: Blood Browser Tool, Thread Patch/Search/Export, Automation Runs
+// ---------------------------------------------------------------------------
+
+const TEST_BLOOD_BROWSER_TOKEN: &str = "bb-test-secret-token-xyz";
+
+#[derive(Debug, Clone)]
+struct RecordedPoolBrowserCall {
+    op: String,
+    payload: Value,
+}
+
+#[derive(Clone)]
+struct MockBloodBrowserPoolState {
+    expected_token: String,
+    calls: Arc<Mutex<Vec<RecordedPoolBrowserCall>>>,
+}
+
+impl MockBloodBrowserPoolState {
+    fn new(expected_token: &str) -> Self {
+        Self {
+            expected_token: expected_token.to_owned(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedPoolBrowserCall> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+async fn mock_blood_browser_pool_op(
+    AxumState(state): AxumState<MockBloodBrowserPoolState>,
+    headers: HeaderMap,
+    AxumPath(op): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<([(header::HeaderName, &'static str); 1], Bytes), StatusCode> {
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "));
+    if supplied != Some(state.expected_token.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(RecordedPoolBrowserCall {
+            op: op.clone(),
+            payload: payload.clone(),
+        });
+    Ok(render_mock_browser_response(&op, &payload, "pool"))
+}
+
+async fn spawn_mock_blood_browser_pool(
+    expected_token: &str,
+) -> TestResult<(
+    SocketAddr,
+    MockBloodBrowserPoolState,
+    tokio::task::JoinHandle<()>,
+)> {
+    let state = MockBloodBrowserPoolState::new(expected_token);
+    let app = Router::new()
+        .route("/v1/{op}", post(mock_blood_browser_pool_op))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((addr, state, handle))
+}
+
+async fn assert_browse_validation_and_guards(
+    app: &axum::Router,
+    unconfigured_app: &axum::Router,
+    local_ws: &Path,
+    thread_id: &str,
+) -> TestResult {
+    for bad_url in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://example.com/archive.tar",
+    ] {
+        let _bad: Value = send_json(
+            app,
+            Method::POST,
+            &format!("/v1/threads/{thread_id}/browse"),
+            Some(json!({ "op": "markdown", "url": bad_url })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+    }
+
+    let _bad_op: Value = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{thread_id}/browse"),
+        Some(json!({ "op": "arbitrary_exec", "url": "https://example.com" })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+
+    let off_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Off-Access Browser Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": local_ws,
+            "computer_access": "off"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let _forbidden: Value = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/browse", off_thread.id),
+        Some(json!({
+            "op": "evaluate",
+            "url": "https://example.com",
+            "script": "document.title"
+        })),
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    let unconfigured_thread: ThreadRecord = send_json(
+        unconfigured_app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "No Browser Configured",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": local_ws
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let unavail: Value = send_json(
+        unconfigured_app,
+        Method::POST,
+        &format!("/v1/threads/{}/browse", unconfigured_thread.id),
+        Some(json!({ "op": "markdown", "url": "https://example.com" })),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
+    assert!(
+        unavail["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--blood-browser-url"))
+    );
+    Ok(())
+}
+
+async fn assert_cloud_sandbox_browse_and_sse(
+    app: &axum::Router,
+    mock_smortbox: &MockSmortboxState,
+) -> TestResult {
+    let cloud_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Cloud Blood Browser Thread",
+            "harness": "mock",
+            "mode": "cloud",
+            "computer_access": "full"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let sandbox_id = cloud_thread.sandbox_id.clone().ok_or("expected sandbox_id")?;
+    let browse_uri = format!("/v1/threads/{}/browse", cloud_thread.id);
+    let sse_handle = spawn_sse_collector(app, &cloud_thread.id).await?;
+
+    // Markdown operation hits mock smortbox-node sandbox with X-Auto-Wake: true.
+    let md_resp: ThreadBrowseResponse = send_json(
+        app,
+        Method::POST,
+        &browse_uri,
+        Some(json!({ "op": "markdown", "url": "https://docs.example.com/guide" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(md_resp.ok && md_resp.op == "markdown" && md_resp.base64.is_none());
+    assert!(md_resp.bytes_len > 0);
+    assert!(
+        md_resp
+            .content
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("Mock sandbox markdown") && s.contains("docs.example.com"))
+    );
+
+    // Screenshot operation returns PNG base64 output.
+    let png_resp: ThreadBrowseResponse = send_json(
+        app,
+        Method::POST,
+        &browse_uri,
+        Some(json!({ "op": "screenshot", "url": "https://docs.example.com/guide" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(png_resp.ok && png_resp.op == "screenshot" && png_resp.content.is_none());
+    assert_eq!(png_resp.content_type, "image/png");
+    let decoded_png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        png_resp.base64.ok_or("expected base64 PNG")?,
+    )?;
+    assert_eq!(decoded_png, TINY_PNG_BYTES);
+    assert_eq!(png_resp.bytes_len, TINY_PNG_BYTES.len());
+
+    // BROWSE: directive inside a cloud prompt turn executes cleanly through sandbox.
+    let prompt_resp: PromptResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/prompts", cloud_thread.id),
+        Some(json!({ "prompt": "BROWSE: markdown https://docs.example.com/directive" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(prompt_resp.events.iter().any(|e| {
+        e.kind == "tool.call" && e.payload_json.contains("\"blood_browser\"")
+    }));
+    assert!(prompt_resp.events.iter().any(|e| {
+        e.kind == "tool.result" && e.payload_json.contains("docs.example.com/directive")
+    }));
+
+    let browser_log = mock_smortbox.browser_log();
+    assert_eq!(browser_log.len(), 3);
+    assert!(browser_log.iter().all(|rec| rec.sandbox_id == sandbox_id && rec.auto_wake));
+    assert_eq!(browser_log[0].op, "markdown");
+    assert_eq!(browser_log[0].payload["url"], "https://docs.example.com/guide");
+    assert_eq!(browser_log[1].op, "screenshot");
+    assert_eq!(browser_log[2].op, "markdown");
+    assert_eq!(browser_log[2].payload["url"], "https://docs.example.com/directive");
+
+    let _closed: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/close", cloud_thread.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    let sse_text = sse_handle.await??;
+    assert!(sse_text.contains("event: tool.call") && sse_text.contains("blood_browser"));
+    assert!(sse_text.contains("event: tool.result"));
+    Ok(())
+}
+
+async fn assert_local_pool_browse_and_env_isolation(
+    app: &axum::Router,
+    mock_pool: &MockBloodBrowserPoolState,
+    ws: &Path,
+) -> TestResult<String> {
+    let local_thread: ThreadRecord = send_json(
+        app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Local Blood Browser Thread",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": ws,
+            "computer_access": "full"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let links_resp: ThreadBrowseResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/browse", local_thread.id),
+        Some(json!({
+            "op": "links",
+            "url": "https://rust-lang.org",
+            "selector": "a"
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(links_resp.ok);
+    assert_eq!(links_resp.op, "links");
+    assert!(links_resp.base64.is_none());
+    let parsed_links = links_resp.content.ok_or("expected JSON content for links")?;
+    assert_eq!(parsed_links["source"], "pool");
+    assert_eq!(parsed_links["url"], "https://rust-lang.org");
+
+    let pdf_resp: ThreadBrowseResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/browse", local_thread.id),
+        Some(json!({ "op": "pdf", "url": "https://rust-lang.org" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(pdf_resp.ok);
+    assert_eq!(pdf_resp.content_type, "application/pdf");
+    assert!(pdf_resp.content.is_none());
+    let pdf_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        pdf_resp.base64.ok_or("expected base64 PDF")?,
+    )?;
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+
+    // Local BROWSE: prompt directive routes through the configured pool before turn.completed.
+    let local_prompt: PromptResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/prompts", local_thread.id),
+        Some(json!({ "prompt": "BROWSE: markdown https://rust-lang.org/learn" })),
+        StatusCode::OK,
+    )
+    .await?;
+    let tool_idx = local_prompt
+        .events
+        .iter()
+        .position(|e| e.kind == "tool.result" && e.payload_json.contains("rust-lang.org/learn"))
+        .ok_or("expected blood_browser tool.result event")?;
+    let done_idx = local_prompt
+        .events
+        .iter()
+        .position(|e| e.kind == "turn.completed")
+        .ok_or("expected turn.completed event")?;
+    assert!(tool_idx < done_idx);
+
+    let pool_calls = mock_pool.calls();
+    assert_eq!(pool_calls.len(), 3);
+    assert_eq!(pool_calls[0].op, "links");
+    assert_eq!(pool_calls[0].payload["selector"], "a");
+    assert_eq!(pool_calls[1].op, "pdf");
+    assert_eq!(pool_calls[2].op, "markdown");
+    assert_eq!(pool_calls[2].payload["url"], "https://rust-lang.org/learn");
+
+    // Untrusted shell exec must NEVER receive SMORTBOX_BLOOD_BROWSER_TOKEN.
+    let exec_resp: ThreadExecResponse = send_json(
+        app,
+        Method::POST,
+        &format!("/v1/threads/{}/exec", local_thread.id),
+        Some(json!({ "command": "printf '%s' \"$SMORTBOX_BLOOD_BROWSER_TOKEN\"" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(exec_resp.ok);
+    assert!(exec_resp.stdout.is_empty());
+    Ok(local_thread.id)
+}
+
+#[tokio::test]
+async fn blood_browser_cloud_sandbox_and_local_pool_with_sse_and_security_guards() -> TestResult {
+    let (sbx_addr, mock_smortbox, sbx_task) =
+        spawn_mock_smortbox_server(Some(TEST_SMORTBOX_KEY)).await?;
+    let (pool_addr, mock_pool, pool_task) =
+        spawn_mock_blood_browser_pool(TEST_BLOOD_BROWSER_TOKEN).await?;
+
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+
+    let cfg = RunnerConfig::new(tmp.path().join("runner.sqlite"), ws.clone())
+        .with_smortbox(
+            format!("http://{sbx_addr}"),
+            Some(TEST_SMORTBOX_KEY.to_owned()),
+        )
+        .with_blood_browser(
+            format!("http://{pool_addr}"),
+            Some(TEST_BLOOD_BROWSER_TOKEN.to_owned()),
+        );
+    let app = router(AppState::from_config(&cfg)?);
+
+    let unconfigured_tmp = TempDir::new()?;
+    let unconfigured_app = build_test_app(&unconfigured_tmp, &ws, false)?;
+
+    assert_cloud_sandbox_browse_and_sse(&app, &mock_smortbox).await?;
+    let local_thread_id =
+        assert_local_pool_browse_and_env_isolation(&app, &mock_pool, &ws).await?;
+    assert_browse_validation_and_guards(&app, &unconfigured_app, &ws, &local_thread_id).await?;
+
+    sbx_task.abort();
+    pool_task.abort();
+    Ok(())
+}
+
+async fn assert_patch_and_archive_filtering(
+    app: &axum::Router,
+    thread_id: &str,
+    other_thread_id: &str,
+) -> TestResult {
+    let patched: ThreadRecord = send_json(
+        app,
+        Method::PATCH,
+        &format!("/v1/threads/{thread_id}"),
+        Some(json!({
+            "title": "Renamed Telemetry Refactor",
+            "model": "claude-opus-4-6",
+            "effort": "max",
+            "computer_access": "full",
+            "archived": true
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(patched.title, "Renamed Telemetry Refactor");
+    assert_eq!(patched.model, "claude-opus-4-6");
+    assert_eq!(patched.effort, EffortLevel::Max);
+    assert_eq!(patched.computer_access, ComputerAccess::Full);
+    assert!(patched.archived);
+
+    // Blank title is rejected with 400.
+    let _blank: Value = send_json(
+        app,
+        Method::PATCH,
+        &format!("/v1/threads/{thread_id}"),
+        Some(json!({ "title": "   " })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+
+    // Default GET /v1/threads hides archived threads; ?include_archived=true reveals them.
+    let active_list: Vec<ThreadRecord> =
+        send_json(app, Method::GET, "/v1/threads", None, StatusCode::OK).await?;
+    assert!(!active_list.iter().any(|t| t.id == thread_id));
+    assert!(active_list.iter().any(|t| t.id == other_thread_id));
+
+    let full_list: Vec<ThreadRecord> = send_json(
+        app,
+        Method::GET,
+        "/v1/threads?include_archived=true",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(full_list.iter().any(|t| t.id == thread_id && t.archived));
+
+    // Verify `thread.updated` event persisted in journal.
+    let evs_val: Value = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{thread_id}/events"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(
+        evs_val["events"]
+            .as_array()
+            .ok_or("events array")?
+            .iter()
+            .any(|e| e["kind"] == "thread.updated"
+                && e["payload_json"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("Renamed Telemetry Refactor")))
+    );
+    Ok(())
+}
+
+async fn assert_search_and_export(
+    app: &axum::Router,
+    primary_id: &str,
+    archived_id: &str,
+    commit_sha: &str,
+) -> TestResult {
+    // Archived thread hidden from search unless include_archived=true.
+    let hidden_hits: Vec<ThreadSearchHit> = send_json(
+        app,
+        Method::GET,
+        "/v1/threads/search?q=Telemetry",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(hidden_hits.is_empty());
+
+    let archived_hits: Vec<ThreadSearchHit> = send_json(
+        app,
+        Method::GET,
+        "/v1/threads/search?q=Telemetry&include_archived=true",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(archived_hits.len(), 1);
+    assert_eq!(archived_hits[0].thread.id, archived_id);
+    assert!(archived_hits[0].matched_fields.iter().any(|f| f == "title"));
+
+    // Search matching inside event journal payload returns snippet & match count.
+    let event_hits: Vec<ThreadSearchHit> = send_json(
+        app,
+        Method::GET,
+        "/v1/threads/search?q=quantum_flux_capacitor_42",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(event_hits.len(), 1);
+    assert_eq!(event_hits[0].thread.id, primary_id);
+    assert!(event_hits[0].matching_events_count >= 1);
+    assert!(
+        event_hits[0]
+            .snippet
+            .as_deref()
+            .is_some_and(|s| s.contains("quantum_flux_capacitor_42"))
+    );
+
+    // Unarchive and confirm search + list restore it.
+    let unarchived: ThreadRecord = send_json(
+        app,
+        Method::PATCH,
+        &format!("/v1/threads/{archived_id}"),
+        Some(json!({ "archived": false })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!unarchived.archived);
+
+    // Export as Markdown (default & explicit format=markdown).
+    let md_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v1/threads/{primary_id}/export?format=markdown"))
+        .body(Body::empty())?;
+    let md_resp = app.clone().oneshot(md_req).await?;
+    assert_eq!(md_resp.status(), StatusCode::OK);
+    let ct = md_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(ct.starts_with("text/markdown"));
+    let md_text = String::from_utf8(md_resp.into_body().collect().await?.to_bytes().to_vec())?;
+    assert!(md_text.contains("# Primary Export Session"));
+    assert!(md_text.contains("quantum_flux_capacitor_42"));
+    assert!(md_text.contains(commit_sha));
+    assert!(md_text.contains("## Command Guard Approvals"));
+
+    // Export as JSON returns full structured session envelope.
+    let json_export: ThreadExportJson = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{primary_id}/export?format=json"),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(json_export.thread.id, primary_id);
+    assert!(!json_export.events.is_empty());
+    assert_eq!(json_export.approvals.len(), 1);
+    assert!(!json_export.exported_at.is_empty());
+
+    let _bad_fmt: Value = send_json(
+        app,
+        Method::GET,
+        &format!("/v1/threads/{primary_id}/export?format=xml"),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_patch_archive_full_text_search_and_transcript_export() -> TestResult {
+    let tmp = TempDir::new()?;
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir)?;
+    let _sha = init_temp_git_repo(&repo_dir)?;
+    let app = build_test_app(&tmp, &repo_dir, false)?;
+
+    let primary: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Primary Export Session",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": repo_dir,
+            "computer_access": "ask"
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    let secondary: ThreadRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/threads",
+        Some(json!({
+            "title": "Secondary Scratchpad",
+            "harness": "mock",
+            "mode": "local",
+            "workspace_path": repo_dir
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    // Populate primary thread with prompt, file edit, approval, and signed commit.
+    let _turn: PromptResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/prompts", primary.id),
+        Some(json!({
+            "prompt": "Investigate quantum_flux_capacitor_42\nEDIT_FILE:src/lib.rs:pub fn answer() -> u32 { 42 }\n"
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let ask_exec: ThreadExecResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/exec", primary.id),
+        Some(json!({ "command": "touch export-marker.txt" })),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(ask_exec.approval_required);
+
+    let commit: CommitThreadResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/threads/{}/commit", primary.id),
+        Some(json!({
+            "message": "feat: verify transcript export",
+            "paths": ["src/lib.rs"]
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_patch_and_archive_filtering(&app, &secondary.id, &primary.id).await?;
+    assert_search_and_export(&app, &primary.id, &secondary.id, &commit.commit_sha).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn automation_run_history_records_manual_and_scheduled_executions() -> TestResult {
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = RunnerConfig::new(tmp.path().join("runner.sqlite"), ws.clone());
+    let state = AppState::from_config(&cfg)?;
+    let app = router(state.clone());
+
+    let auto: AutomationRecord = send_json(
+        &app,
+        Method::POST,
+        "/v1/automations",
+        Some(json!({
+            "name": "Hourly Health Sweep",
+            "harness": "mock",
+            "mode": "local",
+            "prompt": "Verify workspace status for scheduled run history",
+            "workspace_path": ws,
+            "computer_access": "read",
+            "interval_seconds": 3600,
+            "enabled": true
+        })),
+        StatusCode::CREATED,
+    )
+    .await?;
+
+    // Background scheduler executes due automation immediately on initial tick.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let scheduler = spawn_automation_scheduler(state.clone(), shutdown_rx);
+
+    let mut scheduled_runs = Vec::new();
+    for _ in 0..40 {
+        let runs: Vec<AutomationRunRecord> = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/automations/{}/runs", auto.id),
+            None,
+            StatusCode::OK,
+        )
+        .await?;
+        if !runs.is_empty() {
+            scheduled_runs = runs;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = scheduler.await;
+
+    assert_eq!(scheduled_runs.len(), 1);
+    assert!(scheduled_runs[0].id.starts_with("run_"));
+    assert_eq!(scheduled_runs[0].automation_id, auto.id);
+    assert_eq!(scheduled_runs[0].trigger, AutomationTrigger::Scheduled);
+    assert_eq!(scheduled_runs[0].status, AutomationRunStatus::Ok);
+    assert!(scheduled_runs[0].thread_id.is_some());
+    assert!(scheduled_runs[0].error.is_none());
+
+    // Manual trigger appends a second run and appears first (newest-first).
+    let manual_resp: AutomationRunResponse = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/automations/{}/run", auto.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(manual_resp.automation.run_count, 2);
+    let manual_run = manual_resp.run.ok_or("expected AutomationRunRecord")?;
+    assert_eq!(manual_run.trigger, AutomationTrigger::Manual);
+    assert_eq!(manual_run.status, AutomationRunStatus::Ok);
+
+    let all_runs: Vec<AutomationRunRecord> = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/automations/{}/runs?limit=50", auto.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(all_runs.len(), 2);
+    assert_eq!(all_runs[0].trigger, AutomationTrigger::Manual);
+    assert_eq!(all_runs[0].id, manual_run.id);
+    assert_eq!(all_runs[1].trigger, AutomationTrigger::Scheduled);
+    assert_eq!(all_runs[1].id, scheduled_runs[0].id);
+
+    let limited: Vec<AutomationRunRecord> = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/automations/{}/runs?limit=1", auto.id),
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].id, manual_run.id);
+
+    let _missing: Value = send_json(
+        &app,
+        Method::GET,
+        "/v1/automations/auto_nonexistent/runs",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
     Ok(())
 }
