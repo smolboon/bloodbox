@@ -24,8 +24,7 @@ use crate::crypto::{
     sign_webhook_payload,
 };
 use crate::scheduler::{
-    DEFAULT_HEARTBEAT_TTL_SECS, FleetNode, NoEligibleNode, NodeStatus, PlacementDecision,
-    PlacementRequest, select_node,
+    FleetNode, NoEligibleNode, NodeStatus, PlacementDecision, PlacementRequest, select_node,
 };
 
 const SCHEMA: &str = "
@@ -112,6 +111,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     gpu_type TEXT,
     gpu_count INTEGER NOT NULL DEFAULT 0,
     used_gpus INTEGER NOT NULL DEFAULT 0,
+    gpu_available INTEGER NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT '[]',
     snapshots TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'online',
     last_heartbeat INTEGER NOT NULL,
@@ -119,6 +120,28 @@ CREATE TABLE IF NOT EXISTS nodes (
     api_key_enc BLOB,
     api_key_nonce BLOB
 );
+
+CREATE TABLE IF NOT EXISTS sandbox_templates (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    image TEXT,
+    cpus INTEGER NOT NULL DEFAULT 1,
+    memory_mb INTEGER NOT NULL DEFAULT 512,
+    disk_mb INTEGER NOT NULL DEFAULT 4096,
+    timeout_minutes INTEGER,
+    auto_suspend_seconds INTEGER,
+    internet INTEGER NOT NULL DEFAULT 1,
+    allow_hosts_json TEXT NOT NULL DEFAULT '[]',
+    blood_browser INTEGER NOT NULL DEFAULT 0,
+    env_json TEXT NOT NULL DEFAULT '{}',
+    default_ports_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(org_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_sandbox_templates_org_id ON sandbox_templates(org_id);
 
 CREATE TABLE IF NOT EXISTS sandboxes_index (
     sandbox_id TEXT PRIMARY KEY,
@@ -212,6 +235,8 @@ pub enum StoreError {
     Invalid { code: &'static str, message: String },
     /// Authentication credential rejected (`401`).
     Unauthorized { code: &'static str, message: String },
+    /// Authorization or scope escalation rejected (`403`).
+    Forbidden { code: &'static str, message: String },
     /// Resource does not exist or is outside the caller's workspace (`404`).
     NotFound(String),
     /// Uniqueness or state conflict (`409`).
@@ -231,6 +256,7 @@ impl fmt::Display for StoreError {
         match self {
             Self::Invalid { message, .. }
             | Self::Unauthorized { message, .. }
+            | Self::Forbidden { message, .. }
             | Self::NotFound(message)
             | Self::Conflict { message, .. } => f.write_str(message),
             Self::Quota(err) => err.fmt(f),
@@ -368,6 +394,7 @@ pub struct OrgSummary {
 pub struct ApiKeyInfo {
     pub id: String,
     pub org_id: String,
+    pub workspace_id: String,
     pub user_id: Option<String>,
     pub name: String,
     pub prefix: String,
@@ -449,6 +476,158 @@ pub struct CreateOrgResult {
 pub struct CreatedApiKey {
     pub api_key: String,
     pub key: ApiKeyInfo,
+}
+
+/// Result of `POST /v1/keys/{id}/rotate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotatedApiKey {
+    pub rotated_from: String,
+    pub key: ApiKeyInfo,
+    pub plaintext: String,
+}
+
+/// Per-organization reusable sandbox template stored in `sandbox_templates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxTemplate {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub description: String,
+    pub image: Option<String>,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    pub disk_mb: u32,
+    pub timeout_minutes: Option<u32>,
+    pub auto_suspend_seconds: Option<u64>,
+    pub internet: bool,
+    pub allow_hosts: Vec<String>,
+    pub blood_browser: bool,
+    pub env: BTreeMap<String, String>,
+    pub default_ports: Vec<u16>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const fn default_template_cpus() -> u32 {
+    1
+}
+
+const fn default_template_memory_mb() -> u32 {
+    512
+}
+
+const fn default_template_disk_mb() -> u32 {
+    4_096
+}
+
+const fn default_template_internet() -> bool {
+    true
+}
+
+/// Three-state JSON patch value distinguishing omitted (`Unchanged`), explicit `null` (`Clear`),
+/// and a concrete replacement value (`Set(T)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(val) => Ok(Self::Set(val)),
+            None => Ok(Self::Clear),
+        }
+    }
+}
+
+/// Input for creating a per-org sandbox template via `POST /v1/templates`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTemplateInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default = "default_template_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_template_memory_mb")]
+    pub memory_mb: u32,
+    #[serde(default = "default_template_disk_mb")]
+    pub disk_mb: u32,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub auto_suspend_seconds: Option<u64>,
+    #[serde(default = "default_template_internet")]
+    pub internet: bool,
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    #[serde(default)]
+    pub blood_browser: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_ports: Vec<u16>,
+}
+
+/// Input for partially updating a per-org sandbox template via `PATCH /v1/templates/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTemplateInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub image: PatchField<String>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub disk_mb: Option<u32>,
+    #[serde(default)]
+    pub timeout_minutes: PatchField<u32>,
+    #[serde(default)]
+    pub auto_suspend_seconds: PatchField<u64>,
+    #[serde(default)]
+    pub internet: Option<bool>,
+    #[serde(default)]
+    pub allow_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub blood_browser: Option<bool>,
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub default_ports: Option<Vec<u16>>,
+}
+
+/// Normalized billable usage entry shared by CSV and JSON usage exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageExportEntry {
+    pub id: String,
+    pub sandbox_id: Option<String>,
+    pub metric: String,
+    pub quantity: u64,
+    pub unit_microdollars: i64,
+    pub cost_microdollars: i64,
+    pub created_at: String,
+}
+
+/// Structured response for `GET /v1/usage/export?format=json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageExport {
+    pub org_id: String,
+    pub count: usize,
+    pub total_cost_microdollars: i64,
+    pub entries: Vec<UsageExportEntry>,
 }
 
 /// Result of `POST /v1/agent-auth/register`.
@@ -534,10 +713,30 @@ pub struct RegisterNodeInput {
     #[serde(default)]
     pub used_gpus: u32,
     #[serde(default)]
+    pub gpu_available: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<serde_json::Value>,
+    #[serde(default)]
     pub snapshots: Vec<String>,
     /// Optional per-node bearer token sent by `smortbox-cloud` when proxying requests to this node.
     #[serde(default, alias = "bearer_token", alias = "token", alias = "node_api_key")]
     pub api_key: Option<String>,
+}
+
+/// Operator update payload for `PATCH /v1/nodes/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNodeInput {
+    #[serde(default)]
+    pub status: Option<NodeStatus>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub gpu_available: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<serde_json::Value>,
+    #[serde(default)]
+    pub org_id: Option<String>,
 }
 
 /// Input for updating a fleet node heartbeat.
@@ -876,6 +1075,8 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         ensure_column(&conn, "nodes", "api_key_enc", "BLOB")?;
         ensure_column(&conn, "nodes", "api_key_nonce", "BLOB")?;
+        ensure_column(&conn, "nodes", "gpu_available", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "nodes", "tags", "TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(
             &conn,
             "sandboxes_index",
@@ -1226,6 +1427,345 @@ impl Store {
             row_to_api_key_info,
         )?;
         Ok(info)
+    }
+
+    /// Atomically revokes an active API key in `org_id` and mints a fresh `sbk_...` key
+    /// inheriting the exact `name`, `scopes`, `user_id`, `expires_at`, and `org_id`/`workspace_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the key is missing or belongs to another org,
+    /// [`StoreError::Conflict`] if already revoked or expired, or [`StoreError::Forbidden`]
+    /// if the target key's scopes exceed `caller_scopes`.
+    pub fn rotate_api_key(
+        &self,
+        org_id: &str,
+        key_id: &str,
+        caller_scopes: &[String],
+    ) -> Result<RotatedApiKey, StoreError> {
+        struct ExistingKey {
+            user_id: Option<String>,
+            name: String,
+            scopes_json: String,
+            expires_at: Option<i64>,
+            revoked_at: Option<i64>,
+        }
+
+        let now = now_unix();
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<ExistingKey> = tx
+            .query_row(
+                "SELECT user_id, name, scopes, expires_at, revoked_at
+                 FROM api_keys
+                 WHERE id = ?1 AND org_id = ?2",
+                params![key_id, org_id],
+                |r| {
+                    Ok(ExistingKey {
+                        user_id: r.get(0)?,
+                        name: r.get(1)?,
+                        scopes_json: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        revoked_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(existing) = existing else {
+            return Err(StoreError::NotFound(format!(
+                "API key '{key_id}' not found in organization"
+            )));
+        };
+
+        if existing.revoked_at.is_some() {
+            return Err(StoreError::Conflict {
+                code: "api_key_revoked",
+                message: format!("API key '{key_id}' is already revoked and cannot be rotated"),
+            });
+        }
+
+        if let Some(exp) = existing.expires_at
+            && now >= exp
+        {
+            return Err(StoreError::Conflict {
+                code: "api_key_expired",
+                message: format!("API key '{key_id}' has expired and cannot be rotated"),
+            });
+        }
+
+        let scopes: Vec<String> = serde_json::from_str(&existing.scopes_json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(2, Type::Text, err.into())
+        })?;
+        if !scopes_are_subset(caller_scopes, &scopes) {
+            return Err(StoreError::Forbidden {
+                code: "scope_escalation",
+                message: "cannot rotate an API key whose scopes exceed the caller's own scopes"
+                    .into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2 AND org_id = ?3",
+            params![now, key_id, org_id],
+        )?;
+
+        let created = insert_api_key_tx(
+            &tx,
+            org_id,
+            existing.user_id.as_deref(),
+            &existing.name,
+            &scopes,
+            existing.expires_at,
+            now,
+        )?;
+        tx.commit()?;
+
+        Ok(RotatedApiKey {
+            rotated_from: key_id.to_owned(),
+            key: created.key,
+            plaintext: created.api_key,
+        })
+    }
+
+    // ---------- Per-Org Sandbox Templates ----------
+
+    /// Creates a reusable sandbox template scoped strictly to `org_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if fields are invalid, or [`StoreError::Conflict`]
+    /// if a template with the same `name` already exists in `org_id`.
+    pub fn create_template(
+        &self,
+        org_id: &str,
+        input: &CreateTemplateInput,
+    ) -> Result<SandboxTemplate, StoreError> {
+        let name = validate_template_name(&input.name)?;
+        validate_template_resources(input.cpus, input.memory_mb, input.disk_mb, input.timeout_minutes)?;
+        let image = normalize_optional_str(input.image.as_deref());
+        let id = generate_id("tpl")?;
+        let allow_hosts_json = to_json(&input.allow_hosts)?;
+        let env_json = to_json(&input.env)?;
+        let default_ports_json = to_json(&input.default_ports)?;
+        let now = now_unix();
+        let auto_suspend_i64 = input
+            .auto_suspend_seconds
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sandbox_templates(
+                id, org_id, name, description, image, cpus, memory_mb, disk_mb,
+                timeout_minutes, auto_suspend_seconds, internet, allow_hosts_json,
+                blood_browser, env_json, default_ports_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+            params![
+                id,
+                org_id,
+                name,
+                input.description.trim(),
+                image,
+                input.cpus,
+                input.memory_mb,
+                input.disk_mb,
+                input.timeout_minutes,
+                auto_suspend_i64,
+                i64::from(input.internet),
+                allow_hosts_json,
+                i64::from(input.blood_browser),
+                env_json,
+                default_ports_json,
+                now,
+            ],
+        )
+        .map_err(|err| {
+            map_unique_err(
+                err,
+                "template_name_exists",
+                "a sandbox template with that name already exists in this organization",
+            )
+        })?;
+
+        get_template_by_id_conn(&conn, org_id, &id)
+    }
+
+    /// Lists all sandbox templates belonging strictly to `org_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn list_templates(&self, org_id: &str) -> Result<Vec<SandboxTemplate>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, org_id, name, description, image, cpus, memory_mb, disk_mb,
+                    timeout_minutes, auto_suspend_seconds, internet, allow_hosts_json,
+                    blood_browser, env_json, default_ports_json, created_at, updated_at
+             FROM sandbox_templates
+             WHERE org_id = ?1
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![org_id], row_to_sandbox_template)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Retrieves a single sandbox template strictly within `org_id` by its `tpl_...` ID.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the template does not exist in `org_id`.
+    pub fn get_template(
+        &self,
+        org_id: &str,
+        template_id: &str,
+    ) -> Result<SandboxTemplate, StoreError> {
+        let conn = self.lock();
+        get_template_by_id_conn(&conn, org_id, template_id)
+    }
+
+    /// Retrieves a single sandbox template strictly within `org_id` by name or `tpl_...` ID.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if no matching template belongs to `org_id`.
+    pub fn get_template_by_name_or_id(
+        &self,
+        org_id: &str,
+        selector: &str,
+    ) -> Result<SandboxTemplate, StoreError> {
+        let trimmed = selector.trim();
+        let conn = self.lock();
+        let found: Option<SandboxTemplate> = conn
+            .query_row(
+                "SELECT id, org_id, name, description, image, cpus, memory_mb, disk_mb,
+                        timeout_minutes, auto_suspend_seconds, internet, allow_hosts_json,
+                        blood_browser, env_json, default_ports_json, created_at, updated_at
+                 FROM sandbox_templates
+                 WHERE org_id = ?1 AND (id = ?2 OR name = ?2)",
+                params![org_id, trimmed],
+                row_to_sandbox_template,
+            )
+            .optional()?;
+        found.ok_or_else(|| {
+            StoreError::NotFound(format!("sandbox template '{trimmed}' not found"))
+        })
+    }
+
+    /// Updates mutable fields on an existing org sandbox template.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`], [`StoreError::Invalid`], or [`StoreError::Conflict`].
+    pub fn update_template(
+        &self,
+        org_id: &str,
+        template_id: &str,
+        input: &UpdateTemplateInput,
+    ) -> Result<SandboxTemplate, StoreError> {
+        let conn = self.lock();
+        let existing = get_template_by_id_conn(&conn, org_id, template_id)?;
+
+        let name = match input.name.as_deref() {
+            Some(raw) => validate_template_name(raw)?.to_owned(),
+            None => existing.name,
+        };
+        let description = input
+            .description
+            .as_deref()
+            .map_or(existing.description, |d| d.trim().to_owned());
+        let image = match &input.image {
+            PatchField::Unchanged => existing.image,
+            PatchField::Clear => None,
+            PatchField::Set(val) => normalize_optional_str(Some(val.as_str())),
+        };
+        let cpus = input.cpus.unwrap_or(existing.cpus);
+        let memory_mb = input.memory_mb.unwrap_or(existing.memory_mb);
+        let disk_mb = input.disk_mb.unwrap_or(existing.disk_mb);
+        let timeout_minutes = match input.timeout_minutes {
+            PatchField::Unchanged => existing.timeout_minutes,
+            PatchField::Clear => None,
+            PatchField::Set(val) => Some(val),
+        };
+        let auto_suspend_seconds = match input.auto_suspend_seconds {
+            PatchField::Unchanged => existing.auto_suspend_seconds,
+            PatchField::Clear => None,
+            PatchField::Set(val) => Some(val),
+        };
+        validate_template_resources(cpus, memory_mb, disk_mb, timeout_minutes)?;
+
+        let internet = input.internet.unwrap_or(existing.internet);
+        let allow_hosts = input.allow_hosts.as_ref().unwrap_or(&existing.allow_hosts);
+        let blood_browser = input.blood_browser.unwrap_or(existing.blood_browser);
+        let env = input.env.as_ref().unwrap_or(&existing.env);
+        let default_ports = input.default_ports.as_ref().unwrap_or(&existing.default_ports);
+
+        let allow_hosts_json = to_json(allow_hosts)?;
+        let env_json = to_json(env)?;
+        let default_ports_json = to_json(default_ports)?;
+        let auto_suspend_i64 = auto_suspend_seconds.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let now = now_unix();
+
+        conn.execute(
+            "UPDATE sandbox_templates
+             SET name = ?1,
+                 description = ?2,
+                 image = ?3,
+                 cpus = ?4,
+                 memory_mb = ?5,
+                 disk_mb = ?6,
+                 timeout_minutes = ?7,
+                 auto_suspend_seconds = ?8,
+                 internet = ?9,
+                 allow_hosts_json = ?10,
+                 blood_browser = ?11,
+                 env_json = ?12,
+                 default_ports_json = ?13,
+                 updated_at = ?14
+             WHERE id = ?15 AND org_id = ?16",
+            params![
+                name,
+                description,
+                image,
+                cpus,
+                memory_mb,
+                disk_mb,
+                timeout_minutes,
+                auto_suspend_i64,
+                i64::from(internet),
+                allow_hosts_json,
+                i64::from(blood_browser),
+                env_json,
+                default_ports_json,
+                now,
+                template_id,
+                org_id,
+            ],
+        )
+        .map_err(|err| {
+            map_unique_err(
+                err,
+                "template_name_exists",
+                "a sandbox template with that name already exists in this organization",
+            )
+        })?;
+
+        get_template_by_id_conn(&conn, org_id, template_id)
+    }
+
+    /// Deletes a sandbox template strictly within `org_id`, returning the deleted template metadata.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the template does not belong to `org_id`.
+    pub fn delete_template(
+        &self,
+        org_id: &str,
+        template_id: &str,
+    ) -> Result<SandboxTemplate, StoreError> {
+        let conn = self.lock();
+        let existing = get_template_by_id_conn(&conn, org_id, template_id)?;
+        conn.execute(
+            "DELETE FROM sandbox_templates WHERE id = ?1 AND org_id = ?2",
+            params![template_id, org_id],
+        )?;
+        Ok(existing)
     }
 
     /// Starts an unauthenticated agent self-signup claim flow, issuing a claim code and poll token.
@@ -1676,6 +2216,15 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let gpu_available = input
+            .gpu_available
+            .unwrap_or(input.gpu_count > 0 || gpu_type.is_some());
+        let tags_val = input
+            .tags
+            .clone()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        validate_node_tags(&tags_val)?;
+        let tags_json = to_json(&tags_val)?;
         let encrypted_key = input
             .api_key
             .as_deref()
@@ -1693,9 +2242,9 @@ impl Store {
         conn.execute(
             "INSERT INTO nodes(
                 id, region, url, total_cpus, used_cpus, total_memory_mb, used_memory_mb,
-                total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, snapshots,
-                status, last_heartbeat, created_at, api_key_enc, api_key_nonce
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'online', ?14, ?14, ?15, ?16)
+                total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, gpu_available,
+                tags, snapshots, status, last_heartbeat, created_at, api_key_enc, api_key_nonce
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'online', ?16, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 region = excluded.region,
                 url = excluded.url,
@@ -1708,6 +2257,8 @@ impl Store {
                 gpu_type = excluded.gpu_type,
                 gpu_count = excluded.gpu_count,
                 used_gpus = excluded.used_gpus,
+                gpu_available = excluded.gpu_available,
+                tags = excluded.tags,
                 snapshots = excluded.snapshots,
                 status = 'online',
                 last_heartbeat = excluded.last_heartbeat,
@@ -1726,6 +2277,8 @@ impl Store {
                 gpu_type,
                 input.gpu_count,
                 input.used_gpus,
+                i64::from(gpu_available),
+                tags_json,
                 snapshots_json,
                 now,
                 api_key_enc,
@@ -1734,6 +2287,83 @@ impl Store {
         )?;
 
         get_node_by_id(&conn, id)
+    }
+
+    /// Operator update for a fleet node's `status`, `region`, `gpu_available`, and `tags`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the node is unknown or [`StoreError::Invalid`]
+    /// if `region` is empty or `tags` is neither a JSON array nor object.
+    pub fn update_node(
+        &self,
+        node_id: &str,
+        input: &UpdateNodeInput,
+    ) -> Result<FleetNode, StoreError> {
+        let conn = self.lock();
+        let existing = get_node_by_id(&conn, node_id)?;
+
+        let status = input.status.unwrap_or(existing.status);
+        let region = match input.region.as_deref() {
+            Some(r) => {
+                let trimmed = r.trim();
+                if trimmed.is_empty() {
+                    return Err(StoreError::Invalid {
+                        code: "invalid_region",
+                        message: "node region must not be empty".into(),
+                    });
+                }
+                trimmed.to_owned()
+            }
+            None => existing.region,
+        };
+        let gpu_available = input.gpu_available.unwrap_or(existing.gpu_available);
+        let tags = match &input.tags {
+            Some(val) => {
+                validate_node_tags(val)?;
+                val.clone()
+            }
+            None => existing.tags,
+        };
+        let tags_json = to_json(&tags)?;
+
+        conn.execute(
+            "UPDATE nodes
+             SET status = ?1,
+                 region = ?2,
+                 gpu_available = ?3,
+                 tags = ?4
+             WHERE id = ?5",
+            params![
+                status.as_str(),
+                region,
+                i64::from(gpu_available),
+                tags_json,
+                node_id,
+            ],
+        )?;
+
+        get_node_by_id(&conn, node_id)
+    }
+
+    /// Directly sets a node's `last_heartbeat` Unix timestamp (useful for stale failover tests
+    /// and administrative overrides).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the node does not exist.
+    pub fn set_node_last_heartbeat(
+        &self,
+        node_id: &str,
+        unix_secs: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE nodes SET last_heartbeat = ?1 WHERE id = ?2",
+            params![unix_secs, node_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!("node '{node_id}' not found")));
+        }
+        Ok(())
     }
 
     /// Updates a node's heartbeat timestamp, resource usage, cached snapshots, and status.
@@ -1825,11 +2455,7 @@ impl Store {
             input.gpu_count
         };
         let now = now_unix();
-        let ttl = if input.heartbeat_ttl_secs > 0 {
-            input.heartbeat_ttl_secs
-        } else {
-            DEFAULT_HEARTBEAT_TTL_SECS
-        };
+        let ttl = input.heartbeat_ttl_secs.max(0);
 
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1983,6 +2609,103 @@ impl Store {
             totals,
             recent_usage_events,
             recent_ledger,
+        })
+    }
+
+    /// Exports all billable usage entries for `org_id` (metered sandbox compute/egress events
+    /// plus billed Blood Browser jobs) for `GET /v1/usage/export`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] if the org does not exist, or [`StoreError::Sqlite`].
+    pub fn export_org_usage(&self, org_id: &str) -> Result<UsageExport, StoreError> {
+        let conn = self.lock();
+        let org = get_org_by_id_or_slug(&conn, org_id)?;
+
+        let mut stamped: Vec<(i64, UsageExportEntry)> = Vec::new();
+
+        let mut evt_stmt = conn.prepare(
+            "SELECT id, sandbox_id, gpu_count, egress_mb, duration_secs, cost_microdollars, recorded_at
+             FROM usage_events
+             WHERE org_id = ?1",
+        )?;
+        let evt_rows = evt_stmt.query_map(params![org.id], |r| {
+            let id: String = r.get(0)?;
+            let sandbox_id: Option<String> = r.get(1)?;
+            let gpu_count: u32 = r.get(2)?;
+            let egress_mb = u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
+            let duration_secs = u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0);
+            let cost_microdollars: i64 = r.get(5)?;
+            let recorded_at: i64 = r.get(6)?;
+            let (metric, quantity) = if duration_secs > 0 {
+                let m = if gpu_count > 0 {
+                    "gpu_compute_seconds"
+                } else {
+                    "compute_seconds"
+                };
+                (m.to_owned(), duration_secs)
+            } else {
+                ("egress_mb".to_owned(), egress_mb.max(1))
+            };
+            let denom = i64::try_from(quantity.max(1)).unwrap_or(1);
+            let unit_microdollars = cost_microdollars / denom;
+            Ok((
+                recorded_at,
+                UsageExportEntry {
+                    id,
+                    sandbox_id,
+                    metric,
+                    quantity,
+                    unit_microdollars,
+                    cost_microdollars,
+                    created_at: format_rfc3339(recorded_at),
+                },
+            ))
+        })?;
+        for item in evt_rows {
+            stamped.push(item?);
+        }
+
+        let mut brw_stmt = conn.prepare(
+            "SELECT id, reference_id, delta_microdollars, created_at
+             FROM credit_ledger
+             WHERE org_id = ?1 AND kind = 'browser_usage'",
+        )?;
+        let brw_rows = brw_stmt.query_map(params![org.id], |r| {
+            let id: String = r.get(0)?;
+            let sandbox_id: Option<String> = r.get(1)?;
+            let delta: i64 = r.get(2)?;
+            let created_at: i64 = r.get(3)?;
+            let cost = delta.saturating_neg().max(0);
+            Ok((
+                created_at,
+                UsageExportEntry {
+                    id,
+                    sandbox_id,
+                    metric: "browser_job".to_owned(),
+                    quantity: 1,
+                    unit_microdollars: cost,
+                    cost_microdollars: cost,
+                    created_at: format_rfc3339(created_at),
+                },
+            ))
+        })?;
+        for item in brw_rows {
+            stamped.push(item?);
+        }
+
+        stamped.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
+        let entries: Vec<UsageExportEntry> = stamped.into_iter().map(|(_, e)| e).collect();
+        let total_cost_microdollars = entries
+            .iter()
+            .map(|e| e.cost_microdollars)
+            .fold(0i64, i64::saturating_add);
+        let count = entries.len();
+
+        Ok(UsageExport {
+            org_id: org.id,
+            count,
+            total_cost_microdollars,
+            entries,
         })
     }
 
@@ -2451,11 +3174,7 @@ impl Store {
         }
         let required_gpus = effective_gpu_count(input.gpu_type.as_deref(), input.gpu_count);
         let now = now_unix();
-        let ttl = if input.heartbeat_ttl_secs > 0 {
-            input.heartbeat_ttl_secs
-        } else {
-            DEFAULT_HEARTBEAT_TTL_SECS
-        };
+        let ttl = input.heartbeat_ttl_secs.max(0);
 
         let conn = self.lock();
         let org = get_org_by_id_or_slug(&conn, org_id)?;
@@ -2951,11 +3670,7 @@ impl Store {
         heartbeat_ttl_secs: i64,
     ) -> Result<Vec<FleetSnapshotSummary>, StoreError> {
         let now = now_unix();
-        let ttl = if heartbeat_ttl_secs > 0 {
-            heartbeat_ttl_secs
-        } else {
-            DEFAULT_HEARTBEAT_TTL_SECS
-        };
+        let ttl = heartbeat_ttl_secs.max(0);
         let conn = self.lock();
         let nodes = load_all_nodes(&conn)?;
         let mut by_snapshot: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
@@ -2990,11 +3705,7 @@ impl Store {
         heartbeat_ttl_secs: i64,
     ) -> Result<(FleetNode, Option<String>), StoreError> {
         let now = now_unix();
-        let ttl = if heartbeat_ttl_secs > 0 {
-            heartbeat_ttl_secs
-        } else {
-            DEFAULT_HEARTBEAT_TTL_SECS
-        };
+        let ttl = heartbeat_ttl_secs.max(0);
         let conn = self.lock();
         let nodes = load_all_nodes(&conn)?;
         let decision = select_node(
@@ -3029,11 +3740,7 @@ impl Store {
         heartbeat_ttl_secs: i64,
     ) -> Result<Vec<(FleetNode, Option<String>)>, StoreError> {
         let now = now_unix();
-        let ttl = if heartbeat_ttl_secs > 0 {
-            heartbeat_ttl_secs
-        } else {
-            DEFAULT_HEARTBEAT_TTL_SECS
-        };
+        let ttl = heartbeat_ttl_secs.max(0);
         let conn = self.lock();
         let nodes = load_all_nodes(&conn)?;
         let checked_nodes = nodes.len();
@@ -3580,6 +4287,7 @@ fn insert_api_key_tx(
         key: ApiKeyInfo {
             id: key_id,
             org_id: org_id.to_owned(),
+            workspace_id: org_id.to_owned(),
             user_id: user_id.map(str::to_owned),
             name: name.to_owned(),
             prefix,
@@ -3634,8 +4342,8 @@ fn get_node_by_id(conn: &Connection, node_id: &str) -> Result<FleetNode, StoreEr
     let found: Option<FleetNode> = conn
         .query_row(
             "SELECT id, region, url, total_cpus, used_cpus, total_memory_mb, used_memory_mb,
-                    total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, snapshots,
-                    status, last_heartbeat
+                    total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, gpu_available,
+                    tags, snapshots, status, last_heartbeat
              FROM nodes
              WHERE id = ?1",
             params![node_id],
@@ -3648,8 +4356,8 @@ fn get_node_by_id(conn: &Connection, node_id: &str) -> Result<FleetNode, StoreEr
 fn load_all_nodes(conn: &Connection) -> Result<Vec<FleetNode>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, region, url, total_cpus, used_cpus, total_memory_mb, used_memory_mb,
-                total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, snapshots,
-                status, last_heartbeat
+                total_disk_gb, used_disk_gb, gpu_type, gpu_count, used_gpus, gpu_available,
+                tags, snapshots, status, last_heartbeat
          FROM nodes
          ORDER BY id ASC",
     )?;
@@ -3685,6 +4393,7 @@ fn row_to_org_summary(row: &Row<'_>) -> rusqlite::Result<OrgSummary> {
 }
 
 fn row_to_api_key_info(row: &Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
+    let org_id: String = row.get(1)?;
     let scopes: Vec<String> = from_json(row, 5)?;
     let created_at: i64 = row.get(6)?;
     let expires_at: Option<i64> = row.get(7)?;
@@ -3692,7 +4401,8 @@ fn row_to_api_key_info(row: &Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
     let last_used_at: Option<i64> = row.get(9)?;
     Ok(ApiKeyInfo {
         id: row.get(0)?,
-        org_id: row.get(1)?,
+        workspace_id: org_id.clone(),
+        org_id,
         user_id: row.get(2)?,
         name: row.get(3)?,
         prefix: row.get(4)?,
@@ -3720,10 +4430,12 @@ fn row_to_org_secret_meta(row: &Row<'_>) -> rusqlite::Result<OrgSecretMeta> {
 }
 
 fn row_to_fleet_node(row: &Row<'_>) -> rusqlite::Result<FleetNode> {
-    let snapshots: Vec<String> = from_json(row, 12)?;
-    let status_str: String = row.get(13)?;
+    let gpu_available_flag: i64 = row.get(12)?;
+    let tags: serde_json::Value = from_json(row, 13)?;
+    let snapshots: Vec<String> = from_json(row, 14)?;
+    let status_str: String = row.get(15)?;
     let status = NodeStatus::from_str(&status_str)
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(13, Type::Text, err.into()))?;
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(15, Type::Text, err.into()))?;
     Ok(FleetNode {
         id: row.get(0)?,
         region: row.get(1)?,
@@ -3737,10 +4449,119 @@ fn row_to_fleet_node(row: &Row<'_>) -> rusqlite::Result<FleetNode> {
         gpu_type: row.get(9)?,
         gpu_count: row.get(10)?,
         used_gpus: row.get(11)?,
+        gpu_available: gpu_available_flag != 0,
+        tags,
         snapshots,
         status,
-        last_heartbeat: row.get(14)?,
+        last_heartbeat: row.get(16)?,
     })
+}
+
+fn get_template_by_id_conn(
+    conn: &Connection,
+    org_id: &str,
+    template_id: &str,
+) -> Result<SandboxTemplate, StoreError> {
+    let found: Option<SandboxTemplate> = conn
+        .query_row(
+            "SELECT id, org_id, name, description, image, cpus, memory_mb, disk_mb,
+                    timeout_minutes, auto_suspend_seconds, internet, allow_hosts_json,
+                    blood_browser, env_json, default_ports_json, created_at, updated_at
+             FROM sandbox_templates
+             WHERE id = ?1 AND org_id = ?2",
+            params![template_id, org_id],
+            row_to_sandbox_template,
+        )
+        .optional()?;
+    found.ok_or_else(|| StoreError::NotFound(format!("sandbox template '{template_id}' not found")))
+}
+
+fn row_to_sandbox_template(row: &Row<'_>) -> rusqlite::Result<SandboxTemplate> {
+    let auto_suspend_raw: Option<i64> = row.get(9)?;
+    let internet_flag: i64 = row.get(10)?;
+    let allow_hosts: Vec<String> = from_json(row, 11)?;
+    let blood_browser_flag: i64 = row.get(12)?;
+    let env: BTreeMap<String, String> = from_json(row, 13)?;
+    let default_ports: Vec<u16> = from_json(row, 14)?;
+    let created_at: i64 = row.get(15)?;
+    let updated_at: i64 = row.get(16)?;
+    Ok(SandboxTemplate {
+        id: row.get(0)?,
+        org_id: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        image: row.get(4)?,
+        cpus: row.get(5)?,
+        memory_mb: row.get(6)?,
+        disk_mb: row.get(7)?,
+        timeout_minutes: row.get(8)?,
+        auto_suspend_seconds: auto_suspend_raw.and_then(|v| u64::try_from(v).ok()),
+        internet: internet_flag != 0,
+        allow_hosts,
+        blood_browser: blood_browser_flag != 0,
+        env,
+        default_ports,
+        created_at: format_rfc3339(created_at),
+        updated_at: format_rfc3339(updated_at),
+    })
+}
+
+fn validate_template_name(raw: &str) -> Result<&str, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(StoreError::Invalid {
+            code: "invalid_template_name",
+            message: "template name must be between 1 and 128 characters".into(),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_template_resources(
+    cpus: u32,
+    memory_mb: u32,
+    disk_mb: u32,
+    timeout_minutes: Option<u32>,
+) -> Result<(), StoreError> {
+    if cpus == 0 || memory_mb == 0 || disk_mb == 0 {
+        return Err(StoreError::Invalid {
+            code: "invalid_template_resources",
+            message: "template cpus, memory_mb, and disk_mb must all be positive".into(),
+        });
+    }
+    if timeout_minutes == Some(0) {
+        return Err(StoreError::Invalid {
+            code: "invalid_template_resources",
+            message: "template timeout_minutes must be positive when specified".into(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_optional_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_node_tags(tags: &serde_json::Value) -> Result<(), StoreError> {
+    match tags {
+        serde_json::Value::Array(items) => {
+            if items.iter().all(|v| v.as_str().is_some()) {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid {
+                    code: "invalid_tags",
+                    message: "tags array must contain only strings".into(),
+                })
+            }
+        }
+        serde_json::Value::Object(_) => Ok(()),
+        _ => Err(StoreError::Invalid {
+            code: "invalid_tags",
+            message: "tags must be a JSON array of strings or a JSON object".into(),
+        }),
+    }
 }
 
 fn row_to_usage_event(row: &Row<'_>) -> rusqlite::Result<UsageEvent> {
@@ -3906,7 +4727,7 @@ const fn effective_gpu_count(gpu_type: Option<&str>, gpu_count: u32) -> u32 {
 }
 
 const fn is_node_healthy(node: &FleetNode, now: i64, ttl_secs: i64) -> bool {
-    matches!(node.status, NodeStatus::Online) && now.saturating_sub(node.last_heartbeat) <= ttl_secs
+    matches!(node.status, NodeStatus::Online) && !node.is_stale(now, ttl_secs)
 }
 
 fn is_active_state(state: &str) -> bool {

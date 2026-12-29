@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 /// Default heartbeat TTL (seconds) beyond which a node is considered stale.
 pub const DEFAULT_HEARTBEAT_TTL_SECS: i64 = 90;
+/// Alias for [`DEFAULT_HEARTBEAT_TTL_SECS`] used by operator stale-node failover configuration.
+pub const DEFAULT_NODE_STALE_SECS: i64 = DEFAULT_HEARTBEAT_TTL_SECS;
 
 const SCORE_FORK_AFFINITY: i64 = 10_000;
 const SCORE_REGION_MATCH: i64 = 2_000;
@@ -24,6 +26,7 @@ const SCORE_PRESERVE_GPU_NODE: i64 = 200;
 pub enum NodeStatus {
     /// Accepting new sandboxes.
     #[default]
+    #[serde(alias = "healthy")]
     Online,
     /// Existing sandboxes continue running, but no new placements are scheduled.
     Draining,
@@ -57,7 +60,7 @@ impl fmt::Display for ParseNodeStatusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown node status '{}'; expected online, draining, or offline",
+            "unknown node status '{}'; expected online, healthy, draining, or offline",
             self.0
         )
     }
@@ -70,12 +73,16 @@ impl FromStr for NodeStatus {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "online" => Ok(Self::Online),
+            "online" | "healthy" => Ok(Self::Online),
             "draining" => Ok(Self::Draining),
             "offline" => Ok(Self::Offline),
             other => Err(ParseNodeStatusError(other.to_owned())),
         }
     }
+}
+
+fn default_node_tags() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
 }
 
 /// Snapshot of a fleet compute node evaluated by the scheduler.
@@ -93,6 +100,10 @@ pub struct FleetNode {
     pub gpu_type: Option<String>,
     pub gpu_count: u32,
     pub used_gpus: u32,
+    #[serde(default)]
+    pub gpu_available: bool,
+    #[serde(default = "default_node_tags")]
+    pub tags: serde_json::Value,
     pub snapshots: Vec<String>,
     pub status: NodeStatus,
     pub last_heartbeat: i64,
@@ -121,6 +132,28 @@ impl FleetNode {
     #[must_use]
     pub const fn free_gpus(&self) -> u32 {
         self.gpu_count.saturating_sub(self.used_gpus)
+    }
+
+    /// Returns `true` when `stale_secs > 0` and this node's heartbeat age exceeds `stale_secs`.
+    #[must_use]
+    pub const fn is_stale(&self, now_unix: i64, stale_secs: i64) -> bool {
+        stale_secs > 0 && now_unix.saturating_sub(self.last_heartbeat) > stale_secs
+    }
+
+    /// Effective operational status accounting for stale heartbeats (`"degraded"` when online & stale).
+    #[must_use]
+    pub const fn effective_status(&self, now_unix: i64, stale_secs: i64) -> &'static str {
+        match self.status {
+            NodeStatus::Online => {
+                if self.is_stale(now_unix, stale_secs) {
+                    "degraded"
+                } else {
+                    "healthy"
+                }
+            }
+            NodeStatus::Draining => "draining",
+            NodeStatus::Offline => "offline",
+        }
     }
 }
 
@@ -205,8 +238,7 @@ pub fn select_node(
     let mut capacity_shortfalls = 0usize;
 
     for node in nodes {
-        if node.status != NodeStatus::Online
-            || req.now_unix.saturating_sub(node.last_heartbeat) > req.heartbeat_ttl_secs
+        if node.status != NodeStatus::Online || node.is_stale(req.now_unix, req.heartbeat_ttl_secs)
         {
             offline_or_stale += 1;
             continue;
@@ -256,7 +288,7 @@ pub fn select_node(
 }
 
 fn node_satisfies_gpu(node: &FleetNode, wanted_gpu: Option<&str>, required_gpus: u32) -> bool {
-    if node.free_gpus() < required_gpus {
+    if !node.gpu_available || node.free_gpus() < required_gpus {
         return false;
     }
     match wanted_gpu {

@@ -11,7 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-const CSP_HEADER: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CSP_HEADER: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
 
 /// Query parameters accepted by `GET /claim`.
 #[derive(Default, Deserialize)]
@@ -765,6 +765,65 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
       cursor: pointer;
     }
     .scope-opt input { accent-color: var(--lime); }
+    .activity-card {
+      background: linear-gradient(90deg, rgba(191, 255, 0, 0.06), rgba(34, 211, 238, 0.05)), var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+    }
+    .activity-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .activity-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 132px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .activity-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+    .term-drawer {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      width: min(680px, calc(100vw - 40px));
+      z-index: 40;
+      background: var(--surface);
+      border: 1px solid var(--lime);
+      border-radius: 12px;
+      padding: 14px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+    }
+    .term-screen {
+      height: 240px;
+      overflow-y: auto;
+      margin: 8px 0 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #05070b;
+      border: 1px solid var(--border);
+      color: var(--lime);
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -842,6 +901,23 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     <section id="console-view" class="hidden">
       <div id="secret-reveal-banner" class="banner ok hidden"></div>
 
+      <!-- Live Activity Stream Ticker (SSE /v1/events) -->
+      <section id="activity-stream-card" class="activity-card" aria-label="Live Activity Stream">
+        <div class="activity-head">
+          <div class="btn-group">
+            <strong style="font-size:13px; letter-spacing:0.03em; text-transform:uppercase;">Live Activity Stream</strong>
+            <span id="sse-status-pill" class="pill cyan">connecting...</span>
+          </div>
+          <div class="btn-group">
+            <input id="sse-kind-filter" type="text" placeholder="Filter kind (e.g. sandbox., template.)" style="width:220px; padding:5px 9px; font-size:12px;">
+            <button type="button" class="btn btn-sm btn-ghost" onclick="connectEventStream()">Reconnect</button>
+          </div>
+        </div>
+        <div id="activity-feed" class="activity-list">
+          <div class="muted">Listening for org-scoped events on /v1/events...</div>
+        </div>
+      </section>
+
       <nav class="nav" aria-label="Console Panels">
         <button type="button" class="nav-btn active" data-panel="sandboxes" onclick="showPanel('sandboxes')">Sandboxes</button>
         <button type="button" class="nav-btn" data-panel="browser" onclick="showPanel('browser')">Browser</button>
@@ -884,11 +960,76 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
                 <label for="sbx-snap">Snapshot ID (optional)</label>
                 <input id="sbx-snap" type="text" placeholder="snap-base">
               </div>
+              <div>
+                <label for="sbx-template">Template (optional)</label>
+                <select id="sbx-template">
+                  <option value="">(None — custom specs)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex; justify-content:flex-end;">
+              <button type="submit" class="btn btn-primary">Create Sandbox</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" id="templates-card">
+          <h2>
+            <span>Templates</span>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadTemplates()">Reload</button>
+          </h2>
+          <form onsubmit="createTemplate(event)" style="margin-bottom: 14px;">
+            <div class="grid grid-4" style="margin-bottom: 10px;">
+              <div>
+                <label for="tpl-name">Template Name</label>
+                <input id="tpl-name" type="text" placeholder="python-ml" required>
+              </div>
+              <div>
+                <label for="tpl-image">Image (optional)</label>
+                <input id="tpl-image" type="text" placeholder="ubuntu-24.04">
+              </div>
+              <div>
+                <label for="tpl-cpus">vCPUs</label>
+                <input id="tpl-cpus" type="number" min="1" max="64" value="2">
+              </div>
+              <div>
+                <label for="tpl-mem">Memory (MiB)</label>
+                <input id="tpl-mem" type="number" min="128" max="262144" value="1024">
+              </div>
+            </div>
+            <div class="grid grid-4" style="margin-bottom: 10px;">
+              <div>
+                <label for="tpl-disk">Disk (MiB)</label>
+                <input id="tpl-disk" type="number" min="256" max="1048576" value="4096">
+              </div>
+              <div>
+                <label for="tpl-desc">Description</label>
+                <input id="tpl-desc" type="text" placeholder="Reusable agent dev template">
+              </div>
+              <div style="display:flex; align-items:center; gap:12px; padding-top:18px;">
+                <label class="scope-opt"><input id="tpl-internet" type="checkbox" checked> internet</label>
+                <label class="scope-opt"><input id="tpl-browser" type="checkbox"> blood_browser</label>
+              </div>
               <div style="display:flex; align-items:flex-end;">
-                <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Create Sandbox</button>
+                <button type="submit" class="btn btn-cyan" style="width:100%; justify-content:center;">Create Template</button>
               </div>
             </div>
           </form>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Template</th>
+                  <th>Image &amp; Spec</th>
+                  <th>Flags</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="templates-tbody">
+                <tr><td colspan="4" class="muted">Loading templates...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div class="card">
@@ -1162,7 +1303,10 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
         <div class="grid grid-4" style="margin-bottom: 16px;" id="billing-stats"></div>
 
         <div class="card">
-          <h2>Add Prepaid Credits</h2>
+          <h2>
+            <span>Add Prepaid Credits</span>
+            <button type="button" id="btn-export-usage-csv" class="btn btn-sm btn-cyan" onclick="exportUsageCsv()">Export Usage CSV</button>
+          </h2>
           <form onsubmit="addCredits(event)">
             <div class="grid grid-3">
               <div>
@@ -1259,12 +1403,41 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
           </div>
         </div>
       </section>
+
+      <!-- WebSocket Terminal Drawer (/v1/sandboxes/{id}/terminal) -->
+      <aside id="terminal-drawer" class="term-drawer hidden" aria-label="WebSocket Terminal">
+        <div class="activity-head" style="margin-bottom:6px;">
+          <div class="btn-group">
+            <strong id="term-title" style="font-size:13px;">WebSocket Terminal</strong>
+            <span id="term-status" class="pill">disconnected</span>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-sm btn-ghost" onclick="disconnectTerminal()">Disconnect</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="closeTerminal()">Close</button>
+          </div>
+        </div>
+        <pre id="term-output" class="term-screen">Select a sandbox and click Terminal to connect via WebSocket.</pre>
+        <form onsubmit="sendTerminalInput(event)" class="btn-group">
+          <input id="term-input" type="text" placeholder="Type command and press Enter..." style="flex:1;" autocomplete="off">
+          <button type="submit" class="btn btn-sm btn-primary">Send</button>
+        </form>
+      </aside>
     </section>
   </main>
 
   <script>
     const KEY_STORAGE = 'smortbox_cloud_api_key';
-    const state = { apiKey: '', orgId: '', orgSlug: '', activePanel: 'sandboxes' };
+    const state = {
+      apiKey: '',
+      orgId: '',
+      orgSlug: '',
+      activePanel: 'sandboxes',
+      sseAbort: null,
+      eventSource: null,
+      activityItems: [],
+      termWs: null,
+      termSandboxId: '',
+    };
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({
@@ -1386,6 +1559,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
         document.getElementById('btn-refresh').classList.remove('hidden');
         document.getElementById('btn-signout').classList.remove('hidden');
         await refreshAll();
+        connectEventStream();
       } catch (err) {
         state.apiKey = '';
         sessionStorage.removeItem(KEY_STORAGE);
@@ -1394,9 +1568,12 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     }
 
     function signOut() {
+      disconnectEventStream();
+      closeTerminal();
       state.apiKey = '';
       state.orgId = '';
       state.orgSlug = '';
+      state.activityItems = [];
       sessionStorage.removeItem(KEY_STORAGE);
       document.getElementById('console-view').classList.add('hidden');
       document.getElementById('auth-view').classList.remove('hidden');
@@ -1420,7 +1597,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     }
 
     async function refreshPanel(name) {
-      if (name === 'sandboxes') await loadSandboxes();
+      if (name === 'sandboxes') { await loadSandboxes(); await loadTemplates(); }
       if (name === 'browser') await loadBrowserHealth();
       if (name === 'nodes') await loadNodes();
       if (name === 'keys') await loadKeys();
@@ -1432,6 +1609,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     async function refreshAll() {
       await Promise.allSettled([
         loadSandboxes(),
+        loadTemplates(),
         loadBrowserHealth(),
         loadNodes(),
         loadKeys(),
@@ -1440,6 +1618,94 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
         loadWebhooks(),
         loadAuditLogs(),
       ]);
+    }
+
+    // --- Live Activity Stream (SSE /v1/events) ---
+    function disconnectEventStream() {
+      if (state.sseAbort) {
+        try { state.sseAbort.abort(); } catch (_) {}
+        state.sseAbort = null;
+      }
+      if (state.eventSource) {
+        try { state.eventSource.close(); } catch (_) {}
+        state.eventSource = null;
+      }
+    }
+
+    function renderActivityFeed() {
+      const feed = document.getElementById('activity-feed');
+      if (!feed) return;
+      if (state.activityItems.length === 0) {
+        feed.innerHTML = '<div class="muted">Listening for org-scoped events on /v1/events...</div>';
+        return;
+      }
+      feed.innerHTML = state.activityItems.map(item =>
+        '<div class="activity-item">' +
+          '<span class="pill lime">' + esc(item.event) + '</span>' +
+          '<span>' + esc(item.resource_id || 'org') + '</span>' +
+          '<span class="muted" style="margin-left:auto;">' + esc(item.timestamp || '') + '</span>' +
+        '</div>'
+      ).join('');
+    }
+
+    function pushActivityEvent(ev) {
+      state.activityItems.unshift(ev);
+      if (state.activityItems.length > 25) state.activityItems.length = 25;
+      renderActivityFeed();
+    }
+
+    async function connectEventStream() {
+      disconnectEventStream();
+      if (!state.apiKey) return;
+      const pill = document.getElementById('sse-status-pill');
+      const kind = (document.getElementById('sse-kind-filter') && document.getElementById('sse-kind-filter').value || '').trim();
+      const qs = kind ? ('?kind=' + encodeURIComponent(kind)) : '';
+      const controller = new AbortController();
+      state.sseAbort = controller;
+      if (pill) { pill.className = 'pill cyan'; pill.textContent = 'connecting...'; }
+
+      try {
+        const res = await fetch('/v1/events' + qs, {
+          headers: { 'X-API-Key': state.apiKey, 'Accept': 'text/event-stream' },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          if (pill) { pill.className = 'pill danger'; pill.textContent = 'SSE HTTP ' + res.status; }
+          return;
+        }
+        if (pill) { pill.className = 'pill lime'; pill.textContent = 'LIVE SSE'; }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          let idx;
+          while ((idx = buffer.indexOf('\n\n')) !== -1) {
+            const rawBlock = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            const lines = rawBlock.split('\n');
+            let evType = '';
+            let dataLine = '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) evType = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+            }
+            if (dataLine) {
+              try {
+                const parsed = JSON.parse(dataLine);
+                pushActivityEvent(parsed);
+              } catch (_) {
+                pushActivityEvent({ event: evType || 'event', resource_id: dataLine, timestamp: '' });
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (pill) { pill.className = 'pill danger'; pill.textContent = 'disconnected'; }
+      }
     }
 
     // --- Blood Browser Playground ---
@@ -1597,6 +1863,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
             '<td class="mono">' + esc(s.cpus) + ' vCPU · ' + esc(s.memory_mb) + ' MiB · ' + esc(s.disk_gb) + ' GB</td>' +
             '<td><div class="btn-group">' +
               '<button type="button" class="btn btn-sm btn-cyan" onclick="openExec(\'' + esc(s.id) + '\')">Exec</button>' +
+              '<button type="button" class="btn btn-sm btn-cyan" onclick="openTerminal(\'' + esc(s.id) + '\')">Terminal</button>' +
               toggleBtn +
               '<button type="button" class="btn btn-sm btn-ghost" onclick="sandboxAction(\'' + esc(s.id) + '\',\'fork\')">Fork</button>' +
               '<button type="button" class="btn btn-sm btn-ghost" onclick="mintSsh(\'' + esc(s.id) + '\')">SSH</button>' +
@@ -1611,11 +1878,15 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     async function createSandbox(e) {
       e.preventDefault();
       clearBanner();
-      const payload = {
-        cpus: Number(document.getElementById('sbx-cpus').value || 1),
-        memory_mb: Number(document.getElementById('sbx-mem').value || 512),
-        disk_gb: Number(document.getElementById('sbx-disk').value || 4),
-      };
+      const tplId = (document.getElementById('sbx-template') && document.getElementById('sbx-template').value || '').trim();
+      const payload = {};
+      if (tplId) {
+        payload.template_id = tplId;
+      } else {
+        payload.cpus = Number(document.getElementById('sbx-cpus').value || 1);
+        payload.memory_mb = Number(document.getElementById('sbx-mem').value || 512);
+        payload.disk_gb = Number(document.getElementById('sbx-disk').value || 4);
+      }
       const name = document.getElementById('sbx-name').value.trim();
       const region = document.getElementById('sbx-region').value.trim();
       const snap = document.getElementById('sbx-snap').value.trim();
@@ -1629,6 +1900,162 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
       } catch (err) {
         showBanner('err', esc(err.message));
       }
+    }
+
+    // --- Per-Org Sandbox Templates (/v1/templates) ---
+    async function loadTemplates() {
+      const tbody = document.getElementById('templates-tbody');
+      const sel = document.getElementById('sbx-template');
+      if (!tbody) return;
+      try {
+        const data = await api('GET', '/v1/templates');
+        const list = (data && data.templates) || [];
+        if (sel) {
+          const prev = sel.value;
+          sel.innerHTML = '<option value="">(None — custom specs)</option>' +
+            list.map(t => '<option value="' + esc(t.id) + '">' + esc(t.name) + ' (' + esc(t.cpus) + 'c / ' + esc(t.memory_mb) + 'M)</option>').join('');
+          sel.value = prev;
+        }
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4" class="muted">No reusable templates yet. Create one above.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map(t =>
+          '<tr>' +
+            '<td><strong>' + esc(t.name) + '</strong><div class="mono muted">' + esc(t.id) + (t.description ? ' · ' + esc(t.description) : '') + '</div></td>' +
+            '<td class="mono">' + esc(t.image || 'default') + '<div class="muted">' + esc(t.cpus) + ' vCPU · ' + esc(t.memory_mb) + ' MiB · ' + esc(t.disk_mb) + ' MiB disk</div></td>' +
+            '<td>' +
+              '<span class="pill ' + (t.internet ? 'lime' : 'danger') + '">' + (t.internet ? 'internet' : 'offline') + '</span> ' +
+              (t.blood_browser ? '<span class="pill cyan">blood-browser</span>' : '') +
+            '</td>' +
+            '<td><div class="btn-group">' +
+              '<button type="button" class="btn btn-sm btn-primary" onclick="launchFromTemplate(\'' + esc(t.id) + '\')">Quick Launch</button>' +
+              '<button type="button" class="btn btn-sm btn-danger" onclick="deleteTemplate(\'' + esc(t.id) + '\')">Delete</button>' +
+            '</div></td></tr>'
+        ).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">' + esc(err.message) + '</td></tr>';
+      }
+    }
+
+    async function createTemplate(e) {
+      e.preventDefault();
+      clearBanner();
+      const payload = {
+        name: document.getElementById('tpl-name').value.trim(),
+        description: document.getElementById('tpl-desc').value.trim(),
+        cpus: Number(document.getElementById('tpl-cpus').value || 1),
+        memory_mb: Number(document.getElementById('tpl-mem').value || 512),
+        disk_mb: Number(document.getElementById('tpl-disk').value || 4096),
+        internet: Boolean(document.getElementById('tpl-internet').checked),
+        blood_browser: Boolean(document.getElementById('tpl-browser').checked),
+      };
+      const image = document.getElementById('tpl-image').value.trim();
+      if (image) payload.image = image;
+      try {
+        const created = await api('POST', '/v1/templates', payload);
+        document.getElementById('tpl-name').value = '';
+        showBanner('ok', 'Template created: <span class="mono">' + esc(created.name) + '</span> (' + esc(created.id) + ')');
+        await loadTemplates();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function launchFromTemplate(templateId) {
+      clearBanner();
+      try {
+        const res = await api('POST', '/v1/sandboxes', { template_id: templateId });
+        showBanner('ok', 'Launched sandbox <span class="mono">' + esc(res.id || res.sandbox_id) + '</span> from template <span class="mono">' + esc(templateId) + '</span>');
+        await loadSandboxes();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function deleteTemplate(templateId) {
+      clearBanner();
+      try {
+        await api('DELETE', '/v1/templates/' + encodeURIComponent(templateId));
+        showBanner('ok', 'Deleted template <span class="mono">' + esc(templateId) + '</span>.');
+        await loadTemplates();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    // --- WebSocket Terminal Drawer (/v1/sandboxes/{id}/terminal) ---
+    function disconnectTerminal() {
+      if (state.termWs) {
+        try { state.termWs.close(); } catch (_) {}
+        state.termWs = null;
+      }
+      const st = document.getElementById('term-status');
+      if (st) { st.className = 'pill'; st.textContent = 'disconnected'; }
+    }
+
+    function closeTerminal() {
+      disconnectTerminal();
+      const drawer = document.getElementById('terminal-drawer');
+      if (drawer) drawer.classList.add('hidden');
+    }
+
+    function openTerminal(sandboxId) {
+      disconnectTerminal();
+      state.termSandboxId = sandboxId;
+      const drawer = document.getElementById('terminal-drawer');
+      const title = document.getElementById('term-title');
+      const st = document.getElementById('term-status');
+      const out = document.getElementById('term-output');
+      drawer.classList.remove('hidden');
+      title.textContent = 'WebSocket Terminal · ' + sandboxId;
+      st.className = 'pill cyan';
+      st.textContent = 'connecting...';
+      out.textContent = 'Connecting to /v1/sandboxes/' + sandboxId + '/terminal...\n';
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = proto + '//' + window.location.host + '/v1/sandboxes/' + encodeURIComponent(sandboxId) + '/terminal?cols=120&rows=36&token=' + encodeURIComponent(state.apiKey);
+      try {
+        const ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        state.termWs = ws;
+        ws.onopen = () => {
+          st.className = 'pill lime';
+          st.textContent = 'connected';
+          out.textContent += '[connected]\n';
+        };
+        ws.onmessage = (ev) => {
+          const text = typeof ev.data === 'string'
+            ? ev.data
+            : new TextDecoder().decode(new Uint8Array(ev.data));
+          out.textContent += text;
+          out.scrollTop = out.scrollHeight;
+        };
+        ws.onerror = () => {
+          st.className = 'pill danger';
+          st.textContent = 'error';
+        };
+        ws.onclose = () => {
+          st.className = 'pill';
+          st.textContent = 'disconnected';
+        };
+      } catch (err) {
+        st.className = 'pill danger';
+        st.textContent = 'failed';
+        out.textContent += 'Error: ' + err.message + '\n';
+      }
+    }
+
+    function sendTerminalInput(e) {
+      e.preventDefault();
+      const inp = document.getElementById('term-input');
+      const cmd = inp.value;
+      if (!state.termWs || state.termWs.readyState !== WebSocket.OPEN) {
+        showBanner('err', 'WebSocket terminal is not connected.');
+        return;
+      }
+      state.termWs.send(new TextEncoder().encode(cmd + '\n'));
+      inp.value = '';
     }
 
     async function sandboxAction(id, action) {
@@ -1714,12 +2141,13 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
           tbody.innerHTML = list.map(n => {
             const cpuPct = Math.min(100, Math.round((n.used_cpus / Math.max(1, n.total_cpus)) * 100));
             const memPct = Math.min(100, Math.round((n.used_memory_mb / Math.max(1, n.total_memory_mb)) * 100));
-            const stCls = n.status === 'online' ? 'lime' : (n.status === 'draining' ? 'cyan' : 'danger');
+            const eff = n.effective_status || n.status;
+            const stCls = (eff === 'healthy' || eff === 'online') ? 'lime' : (eff === 'draining' ? 'cyan' : 'danger');
             const snaps = (n.snapshots || []).map(s => '<span class="pill">' + esc(s) + '</span>').join(' ') || '<span class="muted">none</span>';
             return '<tr>' +
               '<td class="mono"><strong>' + esc(n.id) + '</strong><div class="muted">' + esc(n.url) + '</div></td>' +
               '<td class="mono">' + esc(n.region) + '</td>' +
-              '<td><span class="pill ' + stCls + '">' + esc(n.status) + '</span></td>' +
+              '<td><span class="pill ' + stCls + '">' + esc(eff) + '</span></td>' +
               '<td class="mono">' + esc(n.used_cpus) + '/' + esc(n.total_cpus) + ' vCPU<div class="bar"><div class="bar-fill" style="width:' + cpuPct + '%"></div></div></td>' +
               '<td class="mono">' + esc(n.used_memory_mb) + '/' + esc(n.total_memory_mb) + ' MiB<div class="bar"><div class="bar-fill" style="width:' + memPct + '%"></div></div></td>' +
               '<td>' + snaps + '</td></tr>';
@@ -1764,7 +2192,12 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
             '<td class="mono">' + esc((k.scopes || []).join(', ')) + '</td>' +
             '<td><span class="pill ' + (active ? 'lime' : 'danger') + '">' + (active ? 'active' : 'revoked') + '</span></td>' +
             '<td class="mono muted">' + esc(k.created_at) + (k.last_used_at ? '<br>used: ' + esc(k.last_used_at) : '') + '</td>' +
-            '<td>' + (active ? '<button type="button" class="btn btn-sm btn-danger" onclick="revokeKey(\'' + esc(k.id) + '\')">Revoke</button>' : '<span class="muted">—</span>') + '</td></tr>';
+            '<td>' + (active
+              ? '<div class="btn-group">' +
+                  '<button type="button" class="btn btn-sm btn-cyan" onclick="rotateKey(\'' + esc(k.id) + '\')">Rotate</button>' +
+                  '<button type="button" class="btn btn-sm btn-danger" onclick="revokeKey(\'' + esc(k.id) + '\')">Revoke</button>' +
+                '</div>'
+              : '<span class="muted">—</span>') + '</td></tr>';
         }).join('');
       } catch (err) {
         tbody.innerHTML = '<tr><td colspan="5" class="muted">' + esc(err.message) + '</td></tr>';
@@ -1795,6 +2228,17 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
       try {
         await api('DELETE', '/v1/keys/' + encodeURIComponent(id));
         showBanner('ok', 'Revoked API key <span class="mono">' + esc(id) + '</span>.');
+        await loadKeys();
+      } catch (err) {
+        showBanner('err', esc(err.message));
+      }
+    }
+
+    async function rotateKey(id) {
+      clearBanner();
+      try {
+        const res = await api('POST', '/v1/keys/' + encodeURIComponent(id) + '/rotate');
+        showReveal('Rotated API Key (replaces ' + id + ')', res.plaintext || res.api_key);
         await loadKeys();
       } catch (err) {
         showBanner('err', esc(err.message));
@@ -1908,6 +2352,29 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
         await loadBilling();
       } catch (err) {
         showBanner('err', esc(err.message));
+      }
+    }
+
+    async function exportUsageCsv() {
+      clearBanner();
+      try {
+        const headers = {};
+        if (state.apiKey) headers['X-API-Key'] = state.apiKey;
+        const res = await fetch('/v1/usage/export?format=csv', { headers });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const csv = await res.text();
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'smortbox-usage.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showBanner('ok', 'Exported organization usage CSV (<span class="mono">smortbox-usage.csv</span>).');
+      } catch (err) {
+        showBanner('err', 'Usage CSV export failed: ' + esc(err.message));
       }
     }
 
@@ -2231,6 +2698,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
     .m-get { background: var(--cyan-dim); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.35); }
     .m-post { background: var(--lime-dim); color: var(--lime); border: 1px solid rgba(191, 255, 0, 0.35); }
     .m-put { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35); }
+    .m-patch { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35); }
     .m-delete { background: var(--danger-dim); color: var(--danger); border: 1px solid rgba(251, 113, 133, 0.35); }
     .m-ws { background: var(--purple-dim); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.35); }
     .ep-meta { min-width: 0; flex: 1; }
@@ -2433,7 +2901,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
       if (path.startsWith('/v1/auth') || path.startsWith('/v1/orgs') || path.startsWith('/v1/keys') || path.startsWith('/v1/agent-auth')) {
         return 'Auth & Orgs';
       }
-      if (path.startsWith('/v1/nodes') || path.startsWith('/v1/schedule') || path.startsWith('/v1/snapshots') || path.startsWith('/v1/sandboxes')) {
+      if (path.startsWith('/v1/nodes') || path.startsWith('/v1/schedule') || path.startsWith('/v1/snapshots') || path.startsWith('/v1/sandboxes') || path.startsWith('/v1/templates') || path.startsWith('/v1/events')) {
         return 'Fleet & Sandboxes';
       }
       return 'MCP & Discovery';
@@ -2442,6 +2910,8 @@ const DOCS_HTML: &str = r#"<!doctype html>
     function defaultBodyFor(method, path) {
       if (method === 'GET' || method === 'DELETE') return '';
       if (path === '/v1/auth/signup') return JSON.stringify({ email: 'dev@example.com', name: 'Ada', org_slug: 'acme-dev', plan: 'pro' }, null, 2);
+      if (path === '/v1/templates') return JSON.stringify({ name: 'python-ml', description: 'Python sandbox template', image: 'ubuntu-24.04', cpus: 2, memory_mb: 1024, disk_mb: 8192 }, null, 2);
+      if (path === '/v1/nodes/{id}') return JSON.stringify({ status: 'draining', tags: ['maintenance'] }, null, 2);
       if (path === '/v1/sandboxes') return JSON.stringify({ name: 'agent-vm', cpus: 2, memory_mb: 1024 }, null, 2);
       if (path === '/v1/sandboxes/{id}/exec') return JSON.stringify({ command: 'uname -a' }, null, 2);
       if (path === '/v1/browser/{op}' || path === '/v1/sandboxes/{id}/browser/{op}') return JSON.stringify({ url: 'https://example.com' }, null, 2);
