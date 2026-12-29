@@ -53,6 +53,9 @@ enum Command {
         /// Override per-organization rate limit in requests per minute (or `SMORTBOX_CLOUD_RATE_LIMIT_RPM`).
         #[arg(long)]
         rate_limit_rpm: Option<u32>,
+        /// Heartbeat age threshold in seconds before a node is marked degraded and skipped by the scheduler; 0 disables expiry (default 90; or `SMORTBOX_CLOUD_NODE_STALE_SECS`).
+        #[arg(long)]
+        node_stale_secs: Option<i64>,
     },
 }
 
@@ -66,6 +69,7 @@ struct ServeConfig {
     blood_browser_url: Option<String>,
     blood_browser_token: Option<String>,
     rate_limit_rpm: Option<u32>,
+    node_stale_secs: Option<i64>,
 }
 
 fn main() -> ExitCode {
@@ -92,6 +96,7 @@ fn main() -> ExitCode {
             blood_browser_url,
             blood_browser_token,
             rate_limit_rpm,
+            node_stale_secs,
         } => runtime.block_on(serve(ServeConfig {
             host,
             port,
@@ -102,6 +107,7 @@ fn main() -> ExitCode {
             blood_browser_url,
             blood_browser_token,
             rate_limit_rpm,
+            node_stale_secs,
         })),
     };
 
@@ -165,6 +171,21 @@ async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn Error>> {
     };
     if rate_limit_rpm.is_some() {
         state = state.with_rate_limit_rpm(rate_limit_rpm);
+    }
+    let node_stale_secs = match cfg.node_stale_secs {
+        Some(secs) => Some(secs),
+        None => match env::var("SMORTBOX_CLOUD_NODE_STALE_SECS") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<i64>().map_err(|err| {
+                format!("invalid SMORTBOX_CLOUD_NODE_STALE_SECS value '{raw}': {err}")
+            })?),
+            _ => None,
+        },
+    };
+    if let Some(secs) = node_stale_secs {
+        if secs < 0 {
+            return Err("node_stale_secs must be >= 0 (use 0 to disable expiry)".into());
+        }
+        state = state.with_node_stale_secs(secs);
     }
 
     let listener = TcpListener::bind((cfg.host, cfg.port)).await?;

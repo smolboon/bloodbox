@@ -1,25 +1,29 @@
 //! Axum HTTP REST API and hosted Streamable HTTP MCP server for `smortbox-cloud`.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
+use axum::body::{Body as AxumBody, Bytes};
 use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::billing::{
     Plan, QuotaViolation, UsageMeterInput, browser_job_cost_microdollars, usd_to_microdollars,
@@ -37,12 +41,13 @@ use crate::proxy::{
     NodeProxy, ProxyError, ProxyMethod, ProxyRequest, ProxyResponse, build_node_create_payload,
 };
 use crate::ratelimit::{RateLimitDecision, RateLimiter};
-use crate::scheduler::{DEFAULT_HEARTBEAT_TTL_SECS, NodeStatus};
+use crate::scheduler::{DEFAULT_NODE_STALE_SECS, FleetNode, NodeStatus};
 use crate::ssh::{IssueSshTokenInput, SshCa, SshError};
 use crate::store::{
-    ApiKeyInfo, AuthenticatedKey, HeartbeatNodeInput, IndexSandboxInput, MemberRole, Org,
-    RegisterNodeInput, ResolvedOrgSecret, SandboxRoute, ScheduleSandboxInput, Store, StoreError,
-    scopes_allow, scopes_are_subset,
+    ApiKeyInfo, AuthenticatedKey, CreateTemplateInput, HeartbeatNodeInput, IndexSandboxInput,
+    MemberRole, Org, RegisterNodeInput, ResolvedOrgSecret, SandboxRoute, SandboxTemplate,
+    ScheduleSandboxInput, Store, StoreError, UpdateNodeInput, UpdateTemplateInput,
+    UsageExportEntry, scopes_allow, scopes_are_subset,
 };
 use crate::web;
 use crate::webhooks::WebhookDispatcher;
@@ -53,10 +58,24 @@ use crate::ws_proxy::{
 
 const MAX_JSON_BYTES: usize = 256 * 1024;
 const MAX_BROWSER_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 const DOCS_BASE_URL: &str = "https://docs.smortbox.dev/errors";
 const DEFAULT_CLAIM_TTL_SECS: i64 = 900;
+const EVENTS_BROADCAST_CAPACITY: usize = 256;
+const SSE_KEEPALIVE_SECS: u64 = 15;
 const MCP_SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Org-scoped real-time control-plane event streamed over `GET /v1/events` (SSE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudEvent {
+    pub org_id: String,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub timestamp: String,
+    pub data: Value,
+}
 
 /// Shared application state for the control plane HTTP router.
 #[derive(Clone)]
@@ -69,6 +88,7 @@ pub struct CloudState {
     pub credits_enabled: bool,
     pub proxy: NodeProxy,
     pub webhooks: WebhookDispatcher,
+    pub events_tx: broadcast::Sender<CloudEvent>,
     ssh_ca: Option<SshCa>,
     pub blood_browser: Option<BrowserPoolConfig>,
     cdp_ca: Option<CdpTokenAuthority>,
@@ -85,15 +105,17 @@ impl CloudState {
     pub fn new(store: Store) -> Self {
         let ssh_ca = SshCa::from_master_key(store.master_key()).ok();
         let cdp_ca = CdpTokenAuthority::from_master_key(store.master_key()).ok();
+        let (events_tx, _) = broadcast::channel(EVENTS_BROADCAST_CAPACITY);
         Self {
             store,
             node_token: None,
             stripe_webhook_secret: None,
-            heartbeat_ttl_secs: DEFAULT_HEARTBEAT_TTL_SECS,
+            heartbeat_ttl_secs: DEFAULT_NODE_STALE_SECS,
             agent_claim_ttl_secs: DEFAULT_CLAIM_TTL_SECS,
             credits_enabled: true,
             proxy: NodeProxy::new(),
             webhooks: WebhookDispatcher::new(),
+            events_tx,
             ssh_ca,
             blood_browser: None,
             cdp_ca,
@@ -166,11 +188,24 @@ impl CloudState {
         self
     }
 
-    /// Overrides the node heartbeat liveness TTL (seconds).
+    /// Overrides the node heartbeat liveness TTL (seconds; `0` disables expiry).
     #[must_use]
     pub const fn with_heartbeat_ttl_secs(mut self, secs: i64) -> Self {
-        self.heartbeat_ttl_secs = secs;
+        self.heartbeat_ttl_secs = if secs < 0 { 0 } else { secs };
         self
+    }
+
+    /// Configures the stale-heartbeat failover threshold in seconds (`0` disables expiry).
+    #[must_use]
+    pub const fn with_node_stale_secs(mut self, secs: i64) -> Self {
+        self.heartbeat_ttl_secs = if secs < 0 { 0 } else { secs };
+        self
+    }
+
+    /// Returns the configured stale-heartbeat threshold in seconds (`0` means disabled).
+    #[must_use]
+    pub const fn node_stale_secs(&self) -> i64 {
+        self.heartbeat_ttl_secs
     }
 
     /// Overrides the agent claim code TTL (seconds).
@@ -245,6 +280,23 @@ impl CloudState {
     fn emit_webhook(&self, org_id: &str, event: &str, data: &Value) {
         self.webhooks.dispatch(&self.store, org_id, event, data);
     }
+
+    /// Broadcasts an org-scoped [`CloudEvent`] to active `GET /v1/events` SSE subscribers.
+    pub fn emit_event(
+        &self,
+        org_id: &str,
+        event: &str,
+        resource_id: Option<&str>,
+        data: Value,
+    ) {
+        let _ = self.events_tx.send(CloudEvent {
+            org_id: org_id.to_owned(),
+            event: event.to_owned(),
+            resource_id: resource_id.map(str::to_owned),
+            timestamp: format_rfc3339(now_unix()),
+            data,
+        });
+    }
 }
 
 /// Builds the full `smortbox-cloud` Axum router.
@@ -272,6 +324,7 @@ pub fn router(state: CloudState) -> Router {
         // Scoped API Keys
         .route("/v1/keys", get(list_keys).post(create_key))
         .route("/v1/keys/{id}", delete(revoke_key))
+        .route("/v1/keys/{id}/rotate", post(rotate_key))
         // Agent Self-Signup Claim Flow
         .route("/v1/agent-auth/register", post(agent_register))
         .route("/v1/agent-auth/claim", post(agent_claim))
@@ -288,9 +341,20 @@ pub fn router(state: CloudState) -> Router {
             delete(delete_secret_by_path),
         )
         .route("/v1/orgs/{org}/secrets/resolve", post(resolve_secrets))
+        // Per-Org Reusable Sandbox Templates
+        .route("/v1/templates", get(list_templates).post(create_template))
+        .route(
+            "/v1/templates/{id}",
+            get(get_template)
+                .patch(update_template)
+                .delete(delete_template),
+        )
+        // Live Org-Scoped Cloud SSE Event Stream
+        .route("/v1/events", get(stream_events))
         // Fleet Nodes & Placement
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}/heartbeat", post(heartbeat_node))
+        .route("/v1/nodes/{id}", patch(patch_node))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/schedule", post(schedule_sandbox))
         // Ephemeral Ed25519 SSH / Connect Tokens
@@ -306,6 +370,7 @@ pub fn router(state: CloudState) -> Router {
         )
         // Usage & Billing
         .route("/v1/usage", get(get_usage))
+        .route("/v1/usage/export", get(export_usage))
         .route("/v1/billing/credits", post(add_credits))
         .route("/v1/billing/meter", post(record_meter))
         .route("/v1/billing/webhook/stripe", post(stripe_webhook))
@@ -360,8 +425,11 @@ fn mount_sandbox_gateway_routes(router: Router<CloudState>) -> Router<CloudState
     let sandbox_file_content = get(get_sandbox_file_content)
         .put(put_sandbox_file_content)
         .layer(DefaultBodyLimit::max(MAX_FILE_CONTENT_BYTES));
+    let sandbox_archive = get(get_sandbox_archive)
+        .post(post_sandbox_archive)
+        .layer(DefaultBodyLimit::max(MAX_ARCHIVE_BYTES));
 
-    router
+    let router = router
         // Fleet-Wide Snapshots
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/import", post(import_snapshot))
@@ -378,6 +446,8 @@ fn mount_sandbox_gateway_routes(router: Router<CloudState>) -> Router<CloudState
         .route("/v1/sandboxes/{id}/restore", post(restore_sandbox))
         .route("/v1/sandboxes/{id}/extend", post(extend_sandbox))
         .route("/v1/sandboxes/{id}/auto-suspend", post(auto_suspend_sandbox))
+        .route("/v1/sandboxes/{id}/archive", sandbox_archive)
+        .route("/v1/sandboxes/{id}/stats", get(get_sandbox_stats))
         .route("/v1/sandboxes/{id}/files", sandbox_files)
         .route("/v1/sandboxes/{id}/files/content", sandbox_file_content)
         .route("/v1/sandboxes/{id}/files/list", get(list_sandbox_files))
@@ -417,7 +487,12 @@ fn mount_sandbox_gateway_routes(router: Router<CloudState>) -> Router<CloudState
                 .delete(proxy_desktop_delete),
         )
         // Live WebSocket Interactive Terminal Gateway
-        .route("/v1/sandboxes/{id}/terminal", get(sandbox_terminal_ws))
+        .route("/v1/sandboxes/{id}/terminal", get(sandbox_terminal_ws));
+    mount_sandbox_browser_routes(router)
+}
+
+fn mount_sandbox_browser_routes(router: Router<CloudState>) -> Router<CloudState> {
+    router
         // Per-Sandbox Isolated Blood Browser & Live CDP WebSocket Gateway Routes
         .route(
             "/v1/sandboxes/{id}/browser/start",
@@ -539,6 +614,9 @@ impl From<StoreError> for ApiError {
         match err {
             StoreError::Invalid { code, message } => Self::invalid(code, message),
             StoreError::Unauthorized { code, message } => Self::unauthorized(code, message),
+            StoreError::Forbidden { code, message } => {
+                Self::new(StatusCode::FORBIDDEN, code, message, false)
+            }
             StoreError::NotFound(message) => {
                 Self::new(StatusCode::NOT_FOUND, "not_found", message, false)
             }
@@ -818,13 +896,21 @@ fn authenticate_node_or_key(
     headers: &HeaderMap,
     required_scope: &str,
 ) -> Result<Caller, ApiError> {
+    authenticate_node_or_any_scope(state, headers, &[required_scope])
+}
+
+fn authenticate_node_or_any_scope(
+    state: &CloudState,
+    headers: &HeaderMap,
+    allowed_scopes: &[&str],
+) -> Result<Caller, ApiError> {
     if let Some(candidate) = extract_node_token(headers)
         && state.matches_node_token(candidate)
     {
         return Ok(Caller::InternalNode);
     }
     let key = authenticate_key(state, headers)?;
-    require_scope(&key, required_scope)?;
+    require_any_scope(&key, allowed_scopes)?;
     Ok(Caller::ApiKey(key))
 }
 
@@ -1006,22 +1092,29 @@ Send a scoped org API key (`sbk_...`) using either:
 - `GET  /v1/keys`                         List org API keys (`keys:read`)
 - `POST /v1/keys`                         Create scoped `sbk_...` key (`keys:write`)
 - `DELETE /v1/keys/{id}`                  Revoke org API key (`keys:write`)
+- `POST /v1/keys/{id}/rotate`             Atomically revoke active key & mint fresh `sbk_...` inheriting scopes (`keys:write` or `orgs:write`)
 - `POST /v1/agent-auth/register`          Start agent self-signup claim (public)
 - `POST /v1/agent-auth/claim`             Approve/deny claim code (`agents:approve`)
 - `GET  /v1/agent-auth/poll`              Poll claim status & one-time key (poll_token)
+- `GET/POST /v1/templates`                List or create per-org reusable sandbox templates (`machines:read`/`machines:write`)
+- `GET/PATCH/DELETE /v1/templates/{id}`   Inspect, update, or delete an org sandbox template (`machines:read`/`machines:write`)
+- `GET  /v1/events`                       Org-scoped live SSE activity stream (`machines:read` or `orgs:read`, optional `?kind=` prefix filter)
 - `GET/POST/DELETE /v1/orgs/{org}/secrets` Manage AES-256-GCM encrypted host-bound secrets (`secrets:read`/`secrets:write`)
 - `POST /v1/orgs/{org}/secrets/resolve`   Internal node lookup for decrypted host-bound secrets (`secrets:resolve` or node token)
 - `POST /v1/nodes/register`               Register fleet compute node (`nodes:write` or node token)
 - `POST /v1/nodes/{id}/heartbeat`         Update node capacity/snapshots/status (`nodes:write` or node token)
-- `GET  /v1/nodes`                        List fleet nodes (`nodes:read`)
+- `PATCH /v1/nodes/{id}`                  Operator node controls: status (`healthy|draining|offline`), region, gpu_available, tags (`X-Node-Token` or `orgs:write`/`fleet:write`)
+- `GET  /v1/nodes`                        List fleet nodes with `effective_status` and stale-heartbeat detection (`nodes:read`)
 - `POST /v1/schedule`                     Quota-checked fleet placement with fork & snapshot locality (`sandboxes:write`)
 - `GET  /v1/snapshots`                    Aggregate cached snapshots across online fleet nodes (`machines:read`)
 - `POST /v1/snapshots/import`             Import snapshot onto a healthy fleet node (`machines:write`)
 - `DELETE /v1/snapshots/{id}`             Delete snapshot across holding nodes (`machines:delete`)
-- `POST /v1/sandboxes`                    Schedule & proxy live sandbox creation to target `smortbox-node` (`machines:write`)
+- `POST /v1/sandboxes`                    Schedule & proxy live sandbox creation to target `smortbox-node` (supports optional `template_id`/`template` defaults + overrides; `machines:write`)
 - `GET  /v1/sandboxes`                    List org-scoped indexed sandboxes (`machines:read`)
 - `GET/DELETE /v1/sandboxes/{id}`         Inspect or delete sandbox via owning node (`machines:read`/`machines:delete`, supports `X-Confirm-Delete`)
 - `POST /v1/sandboxes/{id}/exec|pause|resume|fork|snapshot|resize|restore|extend|auto-suspend` Live node proxy (`machines:write`)
+- `GET/POST /v1/sandboxes/{id}/archive`   Upload/download tar or JSON directory archive via owning node (`machines:read`/`machines:write`, 32 MiB limit)
+- `GET  /v1/sandboxes/{id}/stats`         Inspect live sandbox resource usage stats via owning node (`machines:read`)
 - `GET/PUT/DELETE /v1/sandboxes/{id}/files` & `GET/PUT /files/content` File & binary content proxy (`machines:read`/`machines:write`, 64 MiB limit)
 - `GET/POST /v1/sandboxes/{id}/programs`, `GET/DELETE /programs/{pid}`, `GET /programs/{pid}/output` Background program proxy (`machines:read`/`machines:write`)
 - `GET/POST/DELETE /v1/sandboxes/{id}/ports` & `/desktop/*` Live node proxy (`machines:read`/`machines:write`)
@@ -1040,6 +1133,7 @@ Send a scoped org API key (`sbk_...`) using either:
 - `GET/POST /v1/orgs/{org}/members`       List or manage org team memberships (`owner`/`admin` required for mutations)
 - `GET  /v1/orgs/{org}/audit-logs`        Read immutable org audit log (`audit:read` or `orgs:read`)
 - `GET  /v1/usage`                        Org plan limits, credits, and metered usage (`billing:read`)
+- `GET  /v1/usage/export`                 Export metered org usage as RFC 4180 CSV (`?format=csv`) or JSON (`?format=json`) (`billing:read` or `orgs:read`)
 - `POST /v1/billing/credits`              Add credit top-up (`billing:write`)
 - `POST /v1/billing/meter`                Record per-second usage and debit credits (`billing:write` or node token)
 - `POST /v1/billing/webhook/stripe`       Stripe Checkout/PaymentIntent webhook (`Stripe-Signature` HMAC-SHA256 verified, idempotent)
@@ -1192,6 +1286,34 @@ fn insert_extra_openapi_paths(paths: &mut Map<String, Value>) {
         ("/v1/sandboxes/{id}/browser/cdp/json/list", json!({ "get": { "summary": "Proxy CDP /json/list with rewritten cloud webSocketDebuggerUrl (browser:read or sbcdp_v1...)" } })),
         ("/v1/sandboxes/{id}/browser/{op}", json!({ "post": { "summary": "Execute Blood Browser operation inside an isolated Firecracker sandbox (scopes: browser:read / browser:write / machines:write)" } })),
         ("/v1/sandboxes/{id}/browser/cdp-token", json!({ "post": { "summary": "Issue an ephemeral Ed25519 sbcdp_v1 CDP access token for a sandbox (scopes: browser:write / machines:write)" } })),
+        ("/v1/templates", json!({
+            "get": { "summary": "List per-org reusable sandbox templates (scope: machines:read)" },
+            "post": { "summary": "Create a per-org reusable sandbox template (scope: machines:write)" }
+        })),
+        ("/v1/templates/{id}", json!({
+            "get": { "summary": "Get an org sandbox template by id (scope: machines:read)" },
+            "patch": { "summary": "Update an org sandbox template (scope: machines:write)" },
+            "delete": { "summary": "Delete an org sandbox template (scope: machines:write)" }
+        })),
+        ("/v1/nodes/{id}", json!({
+            "patch": { "summary": "Operator update of node status (healthy/draining/offline), region, gpu_available, and tags" }
+        })),
+        ("/v1/events", json!({
+            "get": { "summary": "Stream org-scoped real-time control-plane SSE events (optional ?kind= prefix filter)" }
+        })),
+        ("/v1/keys/{id}/rotate", json!({
+            "post": { "summary": "Atomically revoke an active API key and mint a replacement inheriting name, scopes, and workspace" }
+        })),
+        ("/v1/usage/export", json!({
+            "get": { "summary": "Export organization metered usage as RFC 4180 CSV (?format=csv) or JSON (?format=json)" }
+        })),
+        ("/v1/sandboxes/{id}/archive", json!({
+            "get": { "summary": "Download sandbox archive (tar or JSON) via owning node (scope: machines:read)" },
+            "post": { "summary": "Upload tar or JSON archive into a sandbox (up to 32 MiB) via owning node (scope: machines:write)" }
+        })),
+        ("/v1/sandboxes/{id}/stats", json!({
+            "get": { "summary": "Inspect live sandbox CPU, memory, and disk stats via owning node (scope: machines:read)" }
+        })),
         ("/mcp", json!({ "post": { "summary": "Hosted Streamable HTTP MCP endpoint (JSON-RPC 2.0)" } })),
     ] {
         paths.insert(path.to_owned(), spec);
@@ -1391,6 +1513,268 @@ async fn revoke_key(
     Ok(Json(json!({ "revoked": true, "key": key })))
 }
 
+async fn rotate_key(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_any_scope(&auth, &["keys:write", "orgs:write"])?;
+    let Path(key_id) = id?;
+    let rotated = state
+        .store
+        .rotate_api_key(&auth.org_id, &key_id, &auth.scopes)?;
+    let meta = json!({
+        "rotated_from": rotated.rotated_from,
+        "new_key_id": rotated.key.id,
+        "name": rotated.key.name,
+        "prefix": rotated.key.prefix,
+        "scopes": rotated.key.scopes,
+    });
+    state.audit(
+        &auth.org_id,
+        auth.actor(),
+        "api_key.rotated",
+        Some(&rotated.key.id),
+        &meta,
+    );
+    state.emit_event(&auth.org_id, "api_key.rotated", Some(&rotated.key.id), meta);
+    Ok(Json(json!({
+        "rotated_from": rotated.rotated_from,
+        "key": rotated.key,
+        "plaintext": rotated.plaintext,
+        "api_key": rotated.plaintext,
+    })))
+}
+
+// ---------- Per-Org Reusable Sandbox Templates ----------
+
+async fn list_templates(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:read")?;
+    let templates = state.store.list_templates(&auth.org_id)?;
+    Ok(Json(json!({ "templates": templates })))
+}
+
+async fn create_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:write")?;
+    let req: CreateTemplateInput = parse_json(&body?)?;
+    let tpl = state.store.create_template(&auth.org_id, &req)?;
+    let meta = json!({
+        "template_id": tpl.id,
+        "name": tpl.name,
+        "image": tpl.image,
+        "cpus": tpl.cpus,
+        "memory_mb": tpl.memory_mb,
+        "disk_mb": tpl.disk_mb,
+    });
+    state.audit(
+        &auth.org_id,
+        auth.actor(),
+        "template.created",
+        Some(&tpl.id),
+        &meta,
+    );
+    state.emit_event(&auth.org_id, "template.created", Some(&tpl.id), meta);
+    Ok((StatusCode::CREATED, Json(json!(tpl))))
+}
+
+async fn get_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:read")?;
+    let Path(template_id) = id?;
+    let tpl = state.store.get_template(&auth.org_id, &template_id)?;
+    Ok(Json(json!(tpl)))
+}
+
+async fn update_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    body: Body,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:write")?;
+    let Path(template_id) = id?;
+    let req: UpdateTemplateInput = parse_json(&body?)?;
+    let tpl = state
+        .store
+        .update_template(&auth.org_id, &template_id, &req)?;
+    let meta = json!({
+        "template_id": tpl.id,
+        "name": tpl.name,
+        "image": tpl.image,
+        "cpus": tpl.cpus,
+        "memory_mb": tpl.memory_mb,
+        "disk_mb": tpl.disk_mb,
+    });
+    state.audit(
+        &auth.org_id,
+        auth.actor(),
+        "template.updated",
+        Some(&tpl.id),
+        &meta,
+    );
+    state.emit_event(&auth.org_id, "template.updated", Some(&tpl.id), meta);
+    Ok(Json(json!(tpl)))
+}
+
+async fn delete_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:write")?;
+    let Path(template_id) = id?;
+    let deleted = state.store.delete_template(&auth.org_id, &template_id)?;
+    let meta = json!({
+        "template_id": deleted.id,
+        "name": deleted.name,
+    });
+    state.audit(
+        &auth.org_id,
+        auth.actor(),
+        "template.deleted",
+        Some(&deleted.id),
+        &meta,
+    );
+    state.emit_event(&auth.org_id, "template.deleted", Some(&deleted.id), meta);
+    Ok(Json(json!({ "id": deleted.id, "deleted": true })))
+}
+
+// ---------- Live Org-Scoped Cloud SSE Event Stream ----------
+
+struct SseBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl hyper::body::Body for SseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    token: Option<String>,
+}
+
+async fn stream_events(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    uri: Uri,
+    query: Result<Query<EventsQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Some(raw_token) = extract_key_or_query_token(&headers, &uri) else {
+        return Err(ApiError::unauthorized(
+            "unauthorized",
+            "provide an API key via 'X-API-Key', 'Authorization: Bearer <sbk_...>', or '?token=<sbk_...>'",
+        ));
+    };
+    let auth = state.store.authenticate_api_key(&raw_token)?;
+    require_any_scope(&auth, &["machines:read", "orgs:read"])?;
+    let Query(q) = query?;
+    let kind_prefix = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut events_rx = state.events_tx.subscribe();
+    let org_id = auth.org_id;
+    let (tx, body_rx) = mpsc::channel::<Bytes>(64);
+    let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
+
+    tokio::spawn(async move {
+        let mut keepalive = tokio::time::interval(Duration::from_secs(SSE_KEEPALIVE_SECS));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume immediate initial tick since `: connected` was just queued.
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                recv = events_rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if ev.org_id != org_id {
+                                continue;
+                            }
+                            if let Some(prefix) = kind_prefix.as_deref()
+                                && !ev.event.starts_with(prefix)
+                            {
+                                continue;
+                            }
+                            let Ok(payload) = serde_json::to_string(&ev) else {
+                                continue;
+                            };
+                            let frame = format!("event: {}\ndata: {payload}\n\n", ev.event);
+                            if tx.send(Bytes::from(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if tx.send(Bytes::from_static(b": lagged\n\n")).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut response = Response::new(AxumBody::new(SseBody { rx: body_rx }));
+    *response.status_mut() = StatusCode::OK;
+    let resp_headers = response.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
+}
+
 // ---------- Agent Self-Signup Claim Flow ----------
 
 #[derive(Deserialize)]
@@ -1463,17 +1847,26 @@ async fn agent_claim(
     } else {
         "agent_claim.denied"
     };
+    let claim_meta = json!({
+        "agent_name": resolved.agent_name,
+        "code": resolved.code,
+        "granted_scopes": resolved.granted_scopes,
+    });
     state.audit(
         &auth.org_id,
         auth.actor(),
         action,
         Some(&resolved.claim_id),
-        &json!({
-            "agent_name": resolved.agent_name,
-            "code": resolved.code,
-            "granted_scopes": resolved.granted_scopes,
-        }),
+        &claim_meta,
     );
+    if approve {
+        state.emit_event(
+            &auth.org_id,
+            "claim.approved",
+            Some(&resolved.claim_id),
+            claim_meta,
+        );
+    }
     Ok(Json(json!(resolved)))
 }
 
@@ -1656,6 +2049,22 @@ async fn resolve_secrets(
 
 // ---------- Fleet Nodes & Placement ----------
 
+fn serialize_node_view(node: &FleetNode, now: i64, stale_secs: i64) -> Value {
+    let mut val = json!(node);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "last_heartbeat_at".into(),
+            Value::String(format_rfc3339(node.last_heartbeat)),
+        );
+        obj.insert(
+            "effective_status".into(),
+            Value::String(node.effective_status(now, stale_secs).to_owned()),
+        );
+        obj.insert("stale".into(), Value::Bool(node.is_stale(now, stale_secs)));
+    }
+    val
+}
+
 async fn register_node(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -1664,7 +2073,10 @@ async fn register_node(
     let _caller = authenticate_node_or_key(&state, &headers, "nodes:write")?;
     let req: RegisterNodeInput = parse_json(&body?)?;
     let node = state.store.register_node(&req)?;
-    Ok((StatusCode::CREATED, Json(json!(node))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serialize_node_view(&node, now_unix(), state.heartbeat_ttl_secs)),
+    ))
 }
 
 async fn heartbeat_node(
@@ -1677,7 +2089,54 @@ async fn heartbeat_node(
     let Path(node_id) = id?;
     let req: HeartbeatNodeInput = parse_optional_json(&body?)?;
     let node = state.store.heartbeat_node(&node_id, &req)?;
-    Ok(Json(json!(node)))
+    Ok(Json(serialize_node_view(
+        &node,
+        now_unix(),
+        state.heartbeat_ttl_secs,
+    )))
+}
+
+async fn patch_node(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    body: Body,
+) -> Result<Json<Value>, ApiError> {
+    let caller = authenticate_node_or_any_scope(&state, &headers, &["orgs:write", "fleet:write"])?;
+    let Path(node_id) = id?;
+    let req: UpdateNodeInput = parse_json(&body?)?;
+    let node = state.store.update_node(&node_id, &req)?;
+    let now = now_unix();
+    let effective_status = node.effective_status(now, state.heartbeat_ttl_secs);
+    let meta = json!({
+        "node_id": node.id,
+        "status": node.status.as_str(),
+        "effective_status": effective_status,
+        "region": node.region,
+        "gpu_available": node.gpu_available,
+        "tags": node.tags,
+    });
+
+    match caller {
+        Caller::ApiKey(auth) => {
+            state.audit(&auth.org_id, auth.actor(), "node.updated", Some(&node.id), &meta);
+            state.emit_event(&auth.org_id, "node.updated", Some(&node.id), meta);
+        }
+        Caller::InternalNode => {
+            if let Some(org_ref) = req.org_id.as_deref()
+                && let Ok(org) = state.store.resolve_org(org_ref)
+            {
+                state.audit(&org.id, "node-operator", "node.updated", Some(&node.id), &meta);
+                state.emit_event(&org.id, "node.updated", Some(&node.id), meta);
+            }
+        }
+    }
+
+    Ok(Json(serialize_node_view(
+        &node,
+        now,
+        state.heartbeat_ttl_secs,
+    )))
 }
 
 #[derive(Default, Deserialize)]
@@ -1695,15 +2154,36 @@ async fn list_nodes(
 ) -> Result<Json<Value>, ApiError> {
     let _caller = authenticate_node_or_key(&state, &headers, "nodes:read")?;
     let Query(q) = query?;
-    let status = q
+    let now = now_unix();
+    let stale_secs = state.heartbeat_ttl_secs;
+
+    let raw_status = q
         .status
         .as_deref()
-        .map(|raw| {
-            NodeStatus::from_str(raw)
-                .map_err(|err| ApiError::invalid("invalid_node_status", err.to_string()))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (store_status, effective_filter) = match raw_status.as_deref() {
+        None => (None, None),
+        Some("degraded") => (Some(NodeStatus::Online), Some("degraded")),
+        Some("healthy") => (Some(NodeStatus::Online), Some("healthy")),
+        Some(other) => {
+            let parsed = NodeStatus::from_str(other)
+                .map_err(|err| ApiError::invalid("invalid_node_status", err.to_string()))?;
+            (Some(parsed), None)
+        }
+    };
+
+    let nodes: Vec<Value> = state
+        .store
+        .list_nodes(q.region.as_deref(), store_status)?
+        .into_iter()
+        .filter(|n| {
+            effective_filter
+                .is_none_or(|wanted| n.effective_status(now, stale_secs) == wanted)
         })
-        .transpose()?;
-    let nodes = state.store.list_nodes(q.region.as_deref(), status)?;
+        .map(|n| serialize_node_view(&n, now, stale_secs))
+        .collect();
     Ok(Json(json!({ "nodes": nodes })))
 }
 
@@ -1770,6 +2250,17 @@ async fn schedule_sandbox(
     };
     let placed = state.store.schedule_sandbox(&auth.org_id, &input)?;
     let status = if placed.reserved {
+        state.emit_event(
+            &auth.org_id,
+            "sandbox.created",
+            Some(&placed.sandbox_id),
+            json!({
+                "sandbox_id": placed.sandbox_id,
+                "node_id": placed.node_id,
+                "region": placed.region,
+                "name": placed.name,
+            }),
+        );
         StatusCode::CREATED
     } else {
         StatusCode::OK
@@ -1807,6 +2298,90 @@ async fn get_usage(
     require_scope(&auth, "billing:read")?;
     let summary = state.store.get_org_usage(&auth.org_id)?;
     Ok(Json(json!(summary)))
+}
+
+#[derive(Default, Deserialize)]
+struct UsageExportQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn export_usage(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    query: Result<Query<UsageExportQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_any_scope(&auth, &["billing:read", "orgs:read"])?;
+    let Query(q) = query?;
+    let fmt = q
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+
+    let export = state.store.export_org_usage(&auth.org_id)?;
+    match fmt.as_str() {
+        "csv" => {
+            let csv = render_usage_csv(&export.entries);
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"smortbox-usage.csv\"",
+                    ),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                csv,
+            )
+                .into_response())
+        }
+        "json" => Ok((StatusCode::OK, Json(json!(export))).into_response()),
+        other => Err(ApiError::invalid(
+            "invalid_format",
+            format!("unsupported export format '{other}'; expected 'csv' or 'json'"),
+        )),
+    }
+}
+
+fn render_usage_csv(entries: &[UsageExportEntry]) -> String {
+    let mut out = String::from(
+        "id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at\r\n",
+    );
+    for entry in entries {
+        let id = csv_escape_field(&entry.id);
+        let sandbox_id = csv_escape_field(entry.sandbox_id.as_deref().unwrap_or(""));
+        let metric = csv_escape_field(&entry.metric);
+        let created_at = csv_escape_field(&entry.created_at);
+        let _ = write!(
+            out,
+            "{id},{sandbox_id},{metric},{},{},{},{created_at}\r\n",
+            entry.quantity, entry.unit_microdollars, entry.cost_microdollars
+        );
+    }
+    out
+}
+
+fn csv_escape_field(field: &str) -> String {
+    if field.contains([',', '"', '\r', '\n']) {
+        let mut out = String::with_capacity(field.len() + 2);
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        field.to_owned()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1853,6 +2428,17 @@ async fn add_credits(
         req.description.as_deref().unwrap_or("Credit top-up"),
         req.reference_id.as_deref(),
     )?;
+    state.emit_event(
+        &auth.org_id,
+        "billing.topup",
+        Some(&result.entry.id),
+        json!({
+            "entry_id": result.entry.id,
+            "amount_microdollars": amount,
+            "balance_microdollars": result.balance_microdollars,
+            "description": result.entry.description,
+        }),
+    );
     Ok((StatusCode::CREATED, Json(json!(result))))
 }
 
@@ -1968,19 +2554,26 @@ async fn stripe_webhook(
         ));
     }
 
+    let stripe_meta = json!({
+        "event_id": event_id,
+        "event_type": event_type,
+        "amount_cents": amount_cents,
+        "amount_microdollars": amount_microdollars,
+        "balance_microdollars": res.balance_microdollars,
+        "ledger_entry_id": res.entry.id,
+    });
     state.audit(
         &res.org_id,
         "stripe",
         "billing.stripe_credited",
         Some(&event_id),
-        &json!({
-            "event_id": event_id,
-            "event_type": event_type,
-            "amount_cents": amount_cents,
-            "amount_microdollars": amount_microdollars,
-            "balance_microdollars": res.balance_microdollars,
-            "ledger_entry_id": res.entry.id,
-        }),
+        &stripe_meta,
+    );
+    state.emit_event(
+        &res.org_id,
+        "billing.topup",
+        Some(&res.entry.id),
+        stripe_meta,
     );
 
     Ok((
@@ -2413,13 +3006,20 @@ fn parse_create_schedule_input(
         Some(s) => Some(s),
         None => optional_string_field(obj, "snapshot_id")?,
     };
+    let disk_gb = match optional_u32_field(obj, "disk_gb")? {
+        Some(gb) => gb,
+        None => match optional_u32_field(obj, "disk_mb")? {
+            Some(mb) => mb.div_ceil(1_024).max(1),
+            None => default_disk_gb(),
+        },
+    };
     Ok(ScheduleSandboxInput {
         name: optional_string_field(obj, "name")?,
         region: optional_string_field(obj, "region")?,
         strict_region,
         cpus: optional_u32_field(obj, "cpus")?.unwrap_or_else(default_cpus),
         memory_mb: optional_u32_field(obj, "memory_mb")?.unwrap_or_else(default_memory_mb),
-        disk_gb: optional_u32_field(obj, "disk_gb")?.unwrap_or_else(default_disk_gb),
+        disk_gb,
         gpu_type: optional_string_field(obj, "gpu_type")?,
         gpu_count: optional_u32_field(obj, "gpu_count")?.unwrap_or(0),
         snapshot_id,
@@ -2427,6 +3027,108 @@ fn parse_create_schedule_input(
         dry_run: false,
         heartbeat_ttl_secs,
     })
+}
+
+fn resolve_sandbox_template(
+    state: &CloudState,
+    org_id: &str,
+    raw_obj: &Map<String, Value>,
+) -> Result<Option<SandboxTemplate>, ApiError> {
+    let template_id = optional_string_field(raw_obj, "template_id")?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let template_name = optional_string_field(raw_obj, "template")?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    match (template_id, template_name) {
+        (Some(id), Some(name)) => {
+            let tpl = state.store.get_template(org_id, &id)?;
+            if tpl.name != name && tpl.id != name {
+                return Err(ApiError::invalid(
+                    "conflicting_template_selector",
+                    format!(
+                        "template_id '{id}' refers to '{}', which does not match template '{name}'",
+                        tpl.name
+                    ),
+                ));
+            }
+            Ok(Some(tpl))
+        }
+        (Some(id), None) => Ok(Some(state.store.get_template(org_id, &id)?)),
+        (None, Some(name)) => Ok(Some(state.store.get_template_by_name_or_id(org_id, &name)?)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn merge_template_defaults(
+    raw_obj: &Map<String, Value>,
+    tpl: &SandboxTemplate,
+) -> Result<Map<String, Value>, ApiError> {
+    let mut merged = raw_obj.clone();
+    let is_unset = |map: &Map<String, Value>, key: &str| {
+        map.get(key).is_none_or(Value::is_null)
+    };
+
+    if is_unset(&merged, "image")
+        && let Some(ref img) = tpl.image
+    {
+        merged.insert("image".into(), Value::String(img.clone()));
+    }
+    if is_unset(&merged, "cpus") {
+        merged.insert("cpus".into(), json!(tpl.cpus));
+    }
+    if is_unset(&merged, "memory_mb") {
+        merged.insert("memory_mb".into(), json!(tpl.memory_mb));
+    }
+    if is_unset(&merged, "disk_mb") {
+        merged.insert("disk_mb".into(), json!(tpl.disk_mb));
+    }
+    if is_unset(&merged, "timeout_minutes")
+        && let Some(mins) = tpl.timeout_minutes
+    {
+        merged.insert("timeout_minutes".into(), json!(mins));
+    }
+    if is_unset(&merged, "auto_suspend_seconds")
+        && let Some(secs) = tpl.auto_suspend_seconds
+    {
+        merged.insert("auto_suspend_seconds".into(), json!(secs));
+    }
+    if is_unset(&merged, "internet") {
+        merged.insert("internet".into(), Value::Bool(tpl.internet));
+    }
+    if is_unset(&merged, "allow_hosts") && !tpl.allow_hosts.is_empty() {
+        merged.insert("allow_hosts".into(), json!(tpl.allow_hosts));
+    }
+    if is_unset(&merged, "blood_browser") {
+        merged.insert("blood_browser".into(), Value::Bool(tpl.blood_browser));
+    }
+
+    match raw_obj.get("env") {
+        None | Some(Value::Null) => {
+            if !tpl.env.is_empty() {
+                merged.insert("env".into(), json!(tpl.env));
+            }
+        }
+        Some(Value::Object(req_env)) => {
+            let mut combined = Map::new();
+            for (k, v) in &tpl.env {
+                combined.insert(k.clone(), Value::String(v.clone()));
+            }
+            for (k, v) in req_env {
+                combined.insert(k.clone(), v.clone());
+            }
+            merged.insert("env".into(), Value::Object(combined));
+        }
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "invalid_field",
+                "field 'env' must be a JSON object",
+            ));
+        }
+    }
+
+    Ok(merged)
 }
 
 fn index_input_from_created(
@@ -2499,13 +3201,18 @@ async fn create_sandbox(
 
     let raw_bytes = body?;
     let raw_obj = parse_optional_json_object(&raw_bytes)?;
-    let sched_input = parse_create_schedule_input(&raw_obj, state.heartbeat_ttl_secs)?;
+    let template = resolve_sandbox_template(&state, &auth.org_id, &raw_obj)?;
+    let effective_obj = match template.as_ref() {
+        Some(tpl) => merge_template_defaults(&raw_obj, tpl)?,
+        None => raw_obj,
+    };
+    let sched_input = parse_create_schedule_input(&effective_obj, state.heartbeat_ttl_secs)?;
     let (decision, per_node_token) =
         state
             .store
             .select_node_for_sandbox(&auth.org_id, &sched_input, state.credits_enabled)?;
 
-    let forwarded_bytes = serde_json::to_vec(&build_node_create_payload(&raw_obj))
+    let forwarded_bytes = serde_json::to_vec(&build_node_create_payload(&effective_obj))
         .map_err(|err| ApiError::invalid("invalid_json", err.to_string()))?;
 
     let mut extra_headers = Vec::new();
@@ -2539,20 +3246,35 @@ async fn create_sandbox(
     )?;
     state.store.index_sandbox(&idx)?;
     enrich_sandbox_json(&mut response_json, &decision.node_id, &decision.region, &auth.org_id);
+    if let Some(tpl) = template.as_ref()
+        && let Some(obj) = response_json.as_object_mut()
+    {
+        obj.entry("template_id".to_owned())
+            .or_insert_with(|| Value::String(tpl.id.clone()));
+    }
 
+    let created_meta = json!({
+        "node_id": decision.node_id,
+        "region": decision.region,
+        "name": idx.name,
+        "cpus": idx.cpus,
+        "memory_mb": idx.memory_mb,
+        "disk_gb": idx.disk_gb,
+        "template_id": template.as_ref().map(|t| t.id.as_str()),
+    });
     state.audit(
         &auth.org_id,
         auth.actor(),
         "sandbox.created",
         Some(&idx.sandbox_id),
-        &json!({
-            "node_id": decision.node_id,
-            "region": decision.region,
-            "name": idx.name,
-            "cpus": idx.cpus,
-            "memory_mb": idx.memory_mb,
-            "disk_gb": idx.disk_gb,
-        }),
+        &created_meta,
+    );
+
+    state.emit_event(
+        &auth.org_id,
+        "sandbox.created",
+        Some(&idx.sandbox_id),
+        created_meta,
     );
 
     state.emit_webhook(
@@ -2672,16 +3394,23 @@ async fn delete_sandbox(
             "deleted",
             true,
         )?;
+        let deleted_meta = json!({
+            "node_id": route.node.id,
+            "name": route.sandbox.name,
+            "metered_cost_microdollars": metered.as_ref().map(|m| m.breakdown.total_microdollars),
+        });
         state.audit(
             &auth.org_id,
             auth.actor(),
             "sandbox.deleted",
             Some(&sandbox_id),
-            &json!({
-                "node_id": route.node.id,
-                "name": route.sandbox.name,
-                "metered_cost_microdollars": metered.as_ref().map(|m| m.breakdown.total_microdollars),
-            }),
+            &deleted_meta,
+        );
+        state.emit_event(
+            &auth.org_id,
+            "sandbox.deleted",
+            Some(&sandbox_id),
+            deleted_meta,
         );
         state.emit_webhook(
             &auth.org_id,
@@ -2865,28 +3594,21 @@ async fn fork_sandbox(
         &route.sandbox,
     )?;
 
+    let fork_meta = json!({
+        "parent_sandbox_id": sandbox_id,
+        "node_id": route.node.id,
+        "region": route.node.region,
+        "forked_ids": forked_ids,
+    });
     state.audit(
         &auth.org_id,
         auth.actor(),
         "sandbox.forked",
         Some(&sandbox_id),
-        &json!({
-            "node_id": route.node.id,
-            "region": route.node.region,
-            "forked_ids": forked_ids,
-        }),
+        &fork_meta,
     );
-
-    state.emit_webhook(
-        &auth.org_id,
-        "sandbox.forked",
-        &json!({
-            "parent_sandbox_id": sandbox_id,
-            "node_id": route.node.id,
-            "region": route.node.region,
-            "forked_ids": forked_ids,
-        }),
-    );
+    state.emit_event(&auth.org_id, "sandbox.forked", Some(&sandbox_id), fork_meta.clone());
+    state.emit_webhook(&auth.org_id, "sandbox.forked", &fork_meta);
 
     Ok((status, Json(response_json)).into_response())
 }
@@ -3172,6 +3894,86 @@ async fn auto_suspend_sandbox(
         "auto-suspend",
         &uri,
         body?,
+    )
+    .await
+    .map(ProxyResponse::into_axum_response)
+}
+
+async fn post_sandbox_archive(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    uri: Uri,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:write")?;
+    let Path(sandbox_id) = id?;
+    let route = state.store.get_sandbox_route(&auth.org_id, &sandbox_id)?;
+    let raw = body?;
+    let mut extra_headers = Vec::new();
+    if let Some(accept) = extract_header_str(&headers, "accept") {
+        extra_headers.push(("Accept".into(), accept));
+    }
+    let upstream = state
+        .proxy
+        .forward(ProxyRequest {
+            method: ProxyMethod::Post,
+            node_url: route.node.url,
+            path_and_query: path_with_query(&format!("/v1/sandboxes/{sandbox_id}/archive"), &uri),
+            bearer_token: state.resolve_node_bearer(route.node_bearer_token),
+            content_type: extract_header_str(&headers, "content-type"),
+            extra_headers,
+            body: raw.to_vec(),
+        })
+        .await?;
+    Ok(upstream.into_axum_response())
+}
+
+async fn get_sandbox_archive(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let auth = authenticate_key(&state, &headers)?;
+    require_scope(&auth, "machines:read")?;
+    let Path(sandbox_id) = id?;
+    let route = state.store.get_sandbox_route(&auth.org_id, &sandbox_id)?;
+    let mut extra_headers = Vec::new();
+    if let Some(accept) = extract_header_str(&headers, "accept") {
+        extra_headers.push(("Accept".into(), accept));
+    }
+    let upstream = state
+        .proxy
+        .forward(ProxyRequest {
+            method: ProxyMethod::Get,
+            node_url: route.node.url,
+            path_and_query: path_with_query(&format!("/v1/sandboxes/{sandbox_id}/archive"), &uri),
+            bearer_token: state.resolve_node_bearer(route.node_bearer_token),
+            content_type: None,
+            extra_headers,
+            body: Vec::new(),
+        })
+        .await?;
+    Ok(upstream.into_axum_response())
+}
+
+async fn get_sandbox_stats(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    proxy_sandbox_subroute(
+        &state,
+        &headers,
+        id,
+        "machines:read",
+        ProxyMethod::Get,
+        "stats",
+        &uri,
+        Bytes::new(),
     )
     .await
     .map(ProxyResponse::into_axum_response)
@@ -4213,20 +5015,27 @@ async fn execute_serverless_browser_job(
         }
     };
 
+    let job_meta = json!({
+        "engine": "blood-browser",
+        "op": op,
+        "mode": mode_label,
+        "sandbox_id": target_sandbox_id,
+        "url": prepared.sanitized_url,
+        "cost_microdollars": cost,
+        "status": upstream.status,
+    });
     state.audit(
         &auth.org_id,
         auth.actor(),
         &format!("browser.{op}"),
         target_sandbox_id.as_deref(),
-        &json!({
-            "engine": "blood-browser",
-            "op": op,
-            "mode": mode_label,
-            "sandbox_id": target_sandbox_id,
-            "url": prepared.sanitized_url,
-            "cost_microdollars": cost,
-            "status": upstream.status,
-        }),
+        &job_meta,
+    );
+    state.emit_event(
+        &auth.org_id,
+        "browser.job",
+        target_sandbox_id.as_deref(),
+        job_meta,
     );
 
     Ok(upstream)
@@ -4389,20 +5198,27 @@ async fn sandbox_browser_op(
         })
         .await?;
 
+    let sbx_job_meta = json!({
+        "engine": "blood-browser",
+        "op": op,
+        "mode": "sandbox",
+        "sandbox_id": sandbox_id,
+        "node_id": route.node.id,
+        "url": prepared.sanitized_url,
+        "status": upstream.status,
+    });
     state.audit(
         &auth.org_id,
         auth.actor(),
         &format!("browser.{op}"),
         Some(&sandbox_id),
-        &json!({
-            "engine": "blood-browser",
-            "op": op,
-            "mode": "sandbox",
-            "sandbox_id": sandbox_id,
-            "node_id": route.node.id,
-            "url": prepared.sanitized_url,
-            "status": upstream.status,
-        }),
+        &sbx_job_meta,
+    );
+    state.emit_event(
+        &auth.org_id,
+        "browser.job",
+        Some(&sandbox_id),
+        sbx_job_meta,
     );
 
     Ok(with_browser_engine_header(upstream.into_axum_response()))
@@ -5098,7 +5914,13 @@ fn mcp_exec_list_nodes(
                 .map_err(|err| ApiError::invalid("invalid_node_status", err.to_string()))
         })
         .transpose()?;
-    let nodes = state.store.list_nodes(region, status)?;
+    let now = now_unix();
+    let nodes: Vec<Value> = state
+        .store
+        .list_nodes(region, status)?
+        .into_iter()
+        .map(|n| serialize_node_view(&n, now, state.heartbeat_ttl_secs))
+        .collect();
     Ok(json!({ "nodes": nodes }))
 }
 

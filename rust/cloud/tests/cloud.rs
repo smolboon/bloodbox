@@ -1157,6 +1157,13 @@ impl MockSandboxRecord {
 }
 
 #[derive(Clone)]
+struct MockArchiveUpload {
+    path: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+#[derive(Clone)]
 struct MockNodeState {
     node_id: String,
     expected_bearer: String,
@@ -1164,6 +1171,8 @@ struct MockNodeState {
     sandboxes: Arc<Mutex<HashMap<String, MockSandboxRecord>>>,
     snapshots: Arc<Mutex<HashMap<String, Value>>>,
     imported_payloads: Arc<Mutex<Vec<Value>>>,
+    created_payloads: Arc<Mutex<Vec<Value>>>,
+    archives: Arc<Mutex<HashMap<String, MockArchiveUpload>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1210,6 +1219,8 @@ async fn spawn_mock_node(node_id: &str, expected_bearer: &str) -> Result<MockNod
         sandboxes: Arc::new(Mutex::new(HashMap::new())),
         snapshots: Arc::new(Mutex::new(HashMap::new())),
         imported_payloads: Arc::new(Mutex::new(Vec::new())),
+        created_payloads: Arc::new(Mutex::new(Vec::new())),
+        archives: Arc::new(Mutex::new(HashMap::new())),
         requests: Arc::new(Mutex::new(Vec::new())),
     };
 
@@ -1227,6 +1238,13 @@ async fn spawn_mock_node(node_id: &str, expected_bearer: &str) -> Result<MockNod
         .route("/v1/sandboxes/{id}/resize", post(mock_resize_sandbox))
         .route("/v1/sandboxes/{id}/restore", post(mock_restore_sandbox))
         .route("/v1/sandboxes/{id}/auto-suspend", post(mock_auto_suspend))
+        .route(
+            "/v1/sandboxes/{id}/archive",
+            get(mock_get_archive)
+                .post(mock_post_archive)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/v1/sandboxes/{id}/stats", get(mock_get_stats))
         .route(
             "/v1/sandboxes/{id}/files",
             get(mock_get_file)
@@ -1314,6 +1332,9 @@ async fn mock_create_sandbox(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
     st.authorize(&headers, "POST /v1/sandboxes")?;
+    if let Ok(mut payloads) = st.created_payloads.lock() {
+        payloads.push(body.clone());
+    }
     let seq = st.seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("sbx_{}_{}", st.node_id.replace('-', "_"), seq);
     let name = body
@@ -5375,6 +5396,1131 @@ async fn assert_docs_explorer_and_openapi(h: &Harness) -> TestResult {
             openapi["paths"][path].is_object(),
             "OpenAPI spec missing path {path}"
         );
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Wave 6 Integration Tests: Templates, Fleet Controls & Stale Failover,
+// Archive/Stats Proxy, Org-Scoped SSE, Key Rotation, Usage Export & Console
+// =========================================================================
+
+#[derive(Default, Deserialize)]
+struct MockArchiveQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn mock_post_archive(
+    State(st): State<MockNodeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<MockArchiveQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    let path = q.path.unwrap_or_else(|| "/".into());
+    st.authorize(&headers, &format!("POST /v1/sandboxes/{id}/archive?path={path}"))?;
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let bytes = body.to_vec();
+    let len = bytes.len();
+    if let Ok(mut map) = st.archives.lock() {
+        map.insert(
+            id.clone(),
+            MockArchiveUpload {
+                path: path.clone(),
+                content_type: ct.clone(),
+                body: bytes,
+            },
+        );
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "sandbox_id": id,
+            "path": path,
+            "content_type": ct,
+            "bytes": len,
+            "extracted": true,
+        })),
+    ))
+}
+
+async fn mock_get_archive(
+    State(st): State<MockNodeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<MockArchiveQuery>,
+) -> Result<Response, StatusCode> {
+    let path = q.path.unwrap_or_else(|| "/".into());
+    let format = q.format.unwrap_or_default();
+    st.authorize(
+        &headers,
+        &format!("GET /v1/sandboxes/{id}/archive?path={path}&format={format}"),
+    )?;
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let saved = st
+        .archives
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .get(&id)
+        .cloned();
+
+    let wants_json = format.eq_ignore_ascii_case("json")
+        || (format.is_empty() && accept.contains("application/json"));
+    if wants_json {
+        return Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::to_vec(&json!({
+                "sandbox_id": id,
+                "path": path,
+                "accept": accept,
+                "format": "json",
+                "uploaded_path": saved.as_ref().map(|a| a.path.as_str()),
+                "uploaded_content_type": saved.as_ref().map(|a| a.content_type.as_str()),
+                "entries": [{ "name": "hello.txt", "size": saved.as_ref().map_or(0, |a| a.body.len()) }],
+            }))
+            .unwrap_or_default(),
+        )
+            .into_response());
+    }
+
+    let tar_bytes = saved.map_or_else(|| b"MOCK_TAR_DEFAULT".to_vec(), |a| a.body);
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-tar"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"sandbox.tar\"",
+            ),
+        ],
+        tar_bytes,
+    )
+        .into_response())
+}
+
+async fn mock_get_stats(
+    State(st): State<MockNodeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    st.authorize(&headers, &format!("GET /v1/sandboxes/{id}/stats"))?;
+    let map = st
+        .sandboxes
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rec = map.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "sandbox_id": rec.id,
+        "node_id": st.node_id,
+        "cpu_percent": 18.5,
+        "memory_used_mb": 142,
+        "memory_limit_mb": rec.memory_mb,
+        "disk_used_mb": 310,
+    })))
+}
+
+#[tokio::test]
+async fn org_templates_crud_isolation_and_sandbox_default_override_merge() -> TestResult {
+    let node_key = "node_tpl_secret_1";
+    let node = spawn_mock_node("node-tpl-1", node_key).await?;
+    let h = Harness::new()?;
+    let (org_a, key_a) = h.signup("tpl-a@example.com", "Alice", "tpl-org-a", "pro").await?;
+    let (_org_b, key_b) = h.signup("tpl-b@example.com", "Bob", "tpl-org-b", "pro").await?;
+    h.register_node(json!({
+        "id": "node-tpl-1",
+        "region": "us-east-1",
+        "url": node.url,
+        "total_cpus": 16,
+        "total_memory_mb": 32_768,
+        "total_disk_gb": 200,
+        "api_key": node_key,
+    }))
+    .await?;
+
+    let tpl_id = assert_templates_crud_and_isolation(&h, &org_a, &key_a, &key_b).await?;
+    assert_sandbox_template_merge_and_overrides(&h, &node, &key_a, &key_b, &tpl_id).await?;
+
+    // Delete template & confirm audit trail records created, updated, deleted.
+    let (status, del) = h
+        .send(
+            Method::DELETE,
+            &format!("/v1/templates/{tpl_id}"),
+            &[("X-API-Key", &key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del["deleted"], true);
+
+    let (status, gone) = h
+        .send(
+            Method::GET,
+            &format!("/v1/templates/{tpl_id}"),
+            &[("X-API-Key", &key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(gone["error"]["code"], "not_found");
+
+    let (status, audit) = h
+        .send(
+            Method::GET,
+            &format!("/v1/orgs/{org_a}/audit-logs"),
+            &[("X-API-Key", &key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let actions: Vec<&str> = audit["audit_logs"]
+        .as_array()
+        .ok_or("missing audit_logs")?
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    for expected in ["template.created", "template.updated", "template.deleted"] {
+        assert!(actions.contains(&expected), "missing {expected} in {actions:?}");
+    }
+    Ok(())
+}
+
+async fn assert_templates_crud_and_isolation(
+    h: &Harness,
+    org_a: &str,
+    key_a: &str,
+    key_b: &str,
+) -> Result<String, Box<dyn Error>> {
+    // Scopes: machines:read can list, but cannot create templates.
+    let ro_key = mint_scoped_key(h, key_a, "tpl-ro", &["machines:read"]).await?;
+    let (status, _) = h
+        .send(Method::GET, "/v1/templates", &[("X-API-Key", &ro_key)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, denied) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", &ro_key)],
+            Some(json!({ "name": "blocked" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["error"]["code"], "missing_scope");
+
+    // Create template in Org A.
+    let (status, created) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", key_a)],
+            Some(json!({
+                "name": "python-ml",
+                "description": "Python ML base",
+                "image": "python-3.12",
+                "cpus": 2,
+                "memory_mb": 1024,
+                "disk_mb": 8192,
+                "timeout_minutes": 45,
+                "auto_suspend_seconds": 300,
+                "internet": false,
+                "allow_hosts": ["pypi.org", "files.pythonhosted.org"],
+                "blood_browser": true,
+                "env": { "PY_ENV": "prod", "SHARED": "from_template" },
+                "default_ports": [8000, 8888]
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "create template failed: {created}");
+    let tpl_id = str_field(&created, &["id"])?.to_owned();
+    assert!(tpl_id.starts_with("tpl_"));
+    assert_eq!(created["org_id"], org_a);
+
+    // Duplicate name in same org -> 409; same name in Org B succeeds.
+    let (status, dup) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "name": "python-ml" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(dup["error"]["code"], "template_name_exists");
+
+    // Strict tenant isolation: Org B cannot read, patch, or delete Org A's template.
+    let (status, _) = h
+        .send(Method::GET, &format!("/v1/templates/{tpl_id}"), &[("X-API-Key", key_b)], None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .send(
+            Method::PATCH,
+            &format!("/v1/templates/{tpl_id}"),
+            &[("X-API-Key", key_b)],
+            Some(json!({ "cpus": 4 })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .send(Method::DELETE, &format!("/v1/templates/{tpl_id}"), &[("X-API-Key", key_b)], None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // PATCH template in Org A.
+    let (status, patched) = h
+        .send(
+            Method::PATCH,
+            &format!("/v1/templates/{tpl_id}"),
+            &[("X-API-Key", key_a)],
+            Some(json!({ "cpus": 4, "timeout_minutes": 60, "description": "Python ML v2" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "patch template failed: {patched}");
+    assert_eq!(patched["cpus"], 4);
+    assert_eq!(patched["timeout_minutes"], 60);
+    assert_eq!(patched["description"], "Python ML v2");
+    assert_eq!(patched["memory_mb"], 1024);
+    Ok(tpl_id)
+}
+
+async fn assert_sandbox_template_merge_and_overrides(
+    h: &Harness,
+    node: &MockNodeHandle,
+    key_a: &str,
+    key_b: &str,
+    tpl_id: &str,
+) -> TestResult {
+    // Org B cannot launch a sandbox referencing Org A's template by ID or name.
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_b)],
+            Some(json!({ "template_id": tpl_id })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_b)],
+            Some(json!({ "template": "python-ml" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Launch in Org A by template_id with explicit overrides for memory_mb, internet, and env.
+    let (status, sbx1) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_a)],
+            Some(json!({
+                "name": "ml-worker-1",
+                "template_id": tpl_id,
+                "memory_mb": 2048,
+                "internet": true,
+                "env": { "SHARED": "from_request", "EXTRA": "yes" }
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "sandbox from template failed: {sbx1}");
+    assert_eq!(sbx1["template_id"], tpl_id);
+    assert_eq!(sbx1["cpus"], 4);
+    assert_eq!(sbx1["memory_mb"], 2048);
+
+    // Launch in Org A by template name lookup with pure template defaults.
+    let (status, sbx2) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "template": "python-ml" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "sandbox by template name failed: {sbx2}");
+    assert_eq!(sbx2["cpus"], 4);
+    assert_eq!(sbx2["memory_mb"], 1024);
+
+    let payloads = node
+        .state
+        .created_payloads
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert_eq!(payloads.len(), 2);
+
+    let first = &payloads[0];
+    assert!(first.get("template_id").is_none());
+    assert!(first.get("template").is_none());
+    assert_eq!(first["image"], "python-3.12");
+    assert_eq!(first["cpus"], 4);
+    assert_eq!(first["memory_mb"], 2048);
+    assert_eq!(first["disk_mb"], 8192);
+    assert_eq!(first["timeout_minutes"], 60);
+    assert_eq!(first["auto_suspend_seconds"], 300);
+    assert_eq!(first["internet"], true);
+    assert_eq!(first["allow_hosts"], json!(["pypi.org", "files.pythonhosted.org"]));
+    assert_eq!(first["blood_browser"], true);
+    assert_eq!(
+        first["env"],
+        json!({ "PY_ENV": "prod", "SHARED": "from_request", "EXTRA": "yes" })
+    );
+
+    let second = &payloads[1];
+    assert_eq!(second["internet"], false);
+    assert_eq!(second["memory_mb"], 1024);
+    assert_eq!(second["env"], json!({ "PY_ENV": "prod", "SHARED": "from_template" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_operator_patch_stale_heartbeat_failover_and_archive_stats_proxy() -> TestResult {
+    let key_primary = "node_primary_tok";
+    let key_backup = "node_backup_tok";
+    let primary = spawn_mock_node("node-primary", key_primary).await?;
+    let backup = spawn_mock_node("node-backup", key_backup).await?;
+    let h = Harness::new()?;
+
+    let (org_a, key_a) = h.signup("ops-a@example.com", "OpsA", "ops-org-a", "builder").await?;
+    let (_org_b, key_b) = h.signup("ops-b@example.com", "OpsB", "ops-org-b", "pro").await?;
+
+    // Primary has more headroom so scheduler prefers it whenever healthy and fresh.
+    h.register_node(json!({
+        "id": "node-primary",
+        "region": "us-east-1",
+        "url": primary.url,
+        "total_cpus": 64,
+        "total_memory_mb": 131_072,
+        "total_disk_gb": 1_000,
+        "gpu_type": "h100",
+        "gpu_count": 2,
+        "api_key": key_primary,
+    }))
+    .await?;
+    h.register_node(json!({
+        "id": "node-backup",
+        "region": "us-east-1",
+        "url": backup.url,
+        "total_cpus": 16,
+        "total_memory_mb": 32_768,
+        "total_disk_gb": 250,
+        "api_key": key_backup,
+    }))
+    .await?;
+
+    assert_node_patch_and_stale_failover(&h, &org_a, &key_a).await?;
+    let sbx_id = create_and_verify_archive_and_stats(&h, &backup, &key_a, &key_b).await?;
+    assert!(sbx_id.starts_with("sbx_"));
+
+    // Confirm node_stale_secs = 0 disables heartbeat expiry.
+    let key_zero = MasterKey::from_passphrase("stale-disabled-key");
+    let store_zero = Store::open_in_memory(key_zero)?;
+    let state_zero = CloudState::new(store_zero.clone())
+        .with_node_token(NODE_TOKEN)
+        .with_node_stale_secs(0);
+    let hz = Harness {
+        app: api::router(state_zero),
+        store: store_zero,
+    };
+    let (_oz, kz) = hz.signup("z@example.com", "Zero", "zero-org", "pro").await?;
+    hz.register_node(json!({
+        "id": "node-ancient",
+        "region": "us-east-1",
+        "url": "http://127.0.0.1:9",
+        "total_cpus": 8,
+        "total_memory_mb": 16_384,
+        "total_disk_gb": 100,
+    }))
+    .await?;
+    hz.store.set_node_last_heartbeat("node-ancient", 1_000)?;
+    let (status, nodes_z) = hz
+        .send(Method::GET, "/v1/nodes", &[("X-API-Key", &kz)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes_z["nodes"][0]["effective_status"], "healthy");
+    assert_eq!(nodes_z["nodes"][0]["stale"], false);
+    let (status, sched_z) = hz
+        .send(
+            Method::POST,
+            "/v1/schedule",
+            &[("X-API-Key", &kz)],
+            Some(json!({ "cpus": 1, "memory_mb": 512, "disk_gb": 4, "dry_run": true })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sched_z["node_id"], "node-ancient");
+    Ok(())
+}
+
+async fn assert_node_patch_and_stale_failover(
+    h: &Harness,
+    org_a: &str,
+    key_a: &str,
+) -> TestResult {
+    // Non-fleet key denied 403; fleet:write key allowed.
+    let no_fleet = mint_scoped_key(h, key_a, "no-fleet", &["machines:write"]).await?;
+    let (status, _) = h
+        .send(
+            Method::PATCH,
+            "/v1/nodes/node-primary",
+            &[("X-API-Key", &no_fleet)],
+            Some(json!({ "status": "draining" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let fleet_key = mint_scoped_key(h, key_a, "fleet-op", &["fleet:write"]).await?;
+    let (status, drained) = h
+        .send(
+            Method::PATCH,
+            "/v1/nodes/node-primary",
+            &[("X-API-Key", &fleet_key)],
+            Some(json!({
+                "status": "draining",
+                "region": "us-east-1",
+                "gpu_available": false,
+                "tags": ["maintenance", "canary"]
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "drain failed: {drained}");
+    assert_eq!(drained["status"], "draining");
+    assert_eq!(drained["effective_status"], "draining");
+    assert_eq!(drained["gpu_available"], false);
+    assert_eq!(drained["tags"], json!(["maintenance", "canary"]));
+
+    // Dry-run schedule skips draining node-primary and picks node-backup.
+    let (status, placed) = h
+        .send(
+            Method::POST,
+            "/v1/schedule",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "cpus": 1, "memory_mb": 512, "disk_gb": 4, "dry_run": true })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(placed["node_id"], "node-backup");
+
+    // Undrain node-primary back to healthy via X-Node-Token.
+    let (status, undrained) = h
+        .send(
+            Method::PATCH,
+            "/v1/nodes/node-primary",
+            &[("X-Node-Token", NODE_TOKEN)],
+            Some(json!({ "status": "healthy", "gpu_available": true })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(undrained["status"], "online");
+    assert_eq!(undrained["effective_status"], "healthy");
+    assert_eq!(undrained["gpu_available"], true);
+
+    // Age node-primary's heartbeat past 90s -> degraded in listings & skipped by scheduler!
+    h.store
+        .set_node_last_heartbeat("node-primary", now_unix() - 300)?;
+    let (status, degraded_list) = h
+        .send(Method::GET, "/v1/nodes?status=degraded", &[("X-API-Key", key_a)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(degraded_list["nodes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(degraded_list["nodes"][0]["id"], "node-primary");
+    assert_eq!(degraded_list["nodes"][0]["effective_status"], "degraded");
+    assert_eq!(degraded_list["nodes"][0]["stale"], true);
+
+    // Verify node.updated audit entry was written.
+    let (status, logs) = h
+        .send(
+            Method::GET,
+            &format!("/v1/orgs/{org_a}/audit-logs?action=node.updated"),
+            &[("X-API-Key", key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logs["audit_logs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(logs["audit_logs"][0]["target_id"], "node-primary");
+    Ok(())
+}
+
+async fn create_and_verify_archive_and_stats(
+    h: &Harness,
+    backup: &MockNodeHandle,
+    key_a: &str,
+    key_b: &str,
+) -> Result<String, Box<dyn Error>> {
+    // Live sandbox creation fails over automatically to fresh node-backup!
+    let (status, sbx) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "name": "failover-vm", "region": "us-east-1" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "failover create failed: {sbx}");
+    assert_eq!(sbx["node_id"], "node-backup");
+    let sbx_id = str_field(&sbx, &["id"])?.to_owned();
+
+    // POST /v1/sandboxes/{id}/archive preserves Content-Type, ?path=, and binary tar bytes.
+    let tar_payload = b"USTAR\x00binary-tar-archive-bytes-0123456789".to_vec();
+    let (status, _hdrs, upload_bytes) = h
+        .send_bytes(
+            Method::POST,
+            &format!("/v1/sandboxes/{sbx_id}/archive?path=/workspace/app"),
+            &[("X-API-Key", key_a), ("Content-Type", "application/x-tar")],
+            tar_payload.clone(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let upload_json: Value = serde_json::from_slice(&upload_bytes)?;
+    assert_eq!(upload_json["path"], "/workspace/app");
+    assert_eq!(upload_json["content_type"], "application/x-tar");
+    assert_eq!(upload_json["bytes"], tar_payload.len());
+
+    // GET /v1/sandboxes/{id}/archive binary tar mode preserves Content-Type & Content-Disposition.
+    let (status, hdrs, dl_tar) = h
+        .send_bytes(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx_id}/archive?path=/workspace/app&format=tar"),
+            &[("X-API-Key", key_a), ("Accept", "application/x-tar")],
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/x-tar")
+    );
+    assert!(
+        hdrs.get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("sandbox.tar"))
+    );
+    assert_eq!(dl_tar, tar_payload);
+
+    // GET /v1/sandboxes/{id}/archive JSON mode preserves Accept & ?format=json.
+    let (status, hdrs, dl_json_bytes) = h
+        .send_bytes(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx_id}/archive?path=/workspace/app&format=json"),
+            &[("X-API-Key", key_a), ("Accept", "application/json")],
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let dl_json: Value = serde_json::from_slice(&dl_json_bytes)?;
+    assert_eq!(dl_json["format"], "json");
+    assert_eq!(dl_json["accept"], "application/json");
+    assert_eq!(dl_json["uploaded_path"], "/workspace/app");
+    assert_eq!(dl_json["uploaded_content_type"], "application/x-tar");
+    assert_eq!(dl_json["entries"][0]["size"], tar_payload.len());
+
+    assert_stats_and_archive_isolation(h, backup, key_a, key_b, &sbx_id).await?;
+    Ok(sbx_id)
+}
+
+async fn assert_stats_and_archive_isolation(
+    h: &Harness,
+    backup: &MockNodeHandle,
+    key_a: &str,
+    key_b: &str,
+    sbx_id: &str,
+) -> TestResult {
+    let (code, metrics_body) = h
+        .send(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx_id}/stats"),
+            &[("X-API-Key", key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(metrics_body["sandbox_id"], sbx_id);
+    assert_eq!(metrics_body["node_id"], "node-backup");
+    assert_eq!(metrics_body["memory_used_mb"], 142);
+
+    let ro_key = mint_scoped_key(h, key_a, "arch-ro", &["machines:read"]).await?;
+    let (post_code, _, _) = h
+        .send_bytes(
+            Method::POST,
+            &format!("/v1/sandboxes/{sbx_id}/archive?path=/tmp"),
+            &[("X-API-Key", &ro_key), ("Content-Type", "application/x-tar")],
+            vec![1, 2, 3],
+        )
+        .await?;
+    assert_eq!(post_code, StatusCode::FORBIDDEN);
+
+    for (method, path) in [
+        (Method::POST, format!("/v1/sandboxes/{sbx_id}/archive?path=/tmp")),
+        (Method::GET, format!("/v1/sandboxes/{sbx_id}/archive?path=/tmp")),
+        (Method::GET, format!("/v1/sandboxes/{sbx_id}/stats")),
+    ] {
+        let (iso_code, _) = h.send(method, &path, &[("X-API-Key", key_b)], None).await?;
+        assert_eq!(iso_code, StatusCode::NOT_FOUND);
+    }
+
+    let recorded = backup
+        .state
+        .requests
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.contains(&format!("/v1/sandboxes/{sbx_id}/archive?path=/workspace/app")))
+    );
+    Ok(())
+}
+
+async fn read_sse_until(
+    stream: &mut TcpStream,
+    buf: &mut String,
+    needle: &str,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut chunk = [0u8; 4096];
+    while !buf.contains(needle) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for '{needle}' in SSE buffer:\n{buf}").into());
+        }
+        let n = tokio::time::timeout(remaining, stream.read(&mut chunk)).await??;
+        if n == 0 {
+            return Err(format!("SSE stream closed before '{needle}':\n{buf}").into());
+        }
+        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_org_isolated_sse_event_stream_and_kind_filter() -> TestResult {
+    let node_key = "node_sse_secret";
+    let node = spawn_mock_node("node-sse-1", node_key).await?;
+    let cloud = spawn_live_cloud_server().await?;
+    let h = &cloud.harness;
+
+    let (org_a, key_a) = h.signup("sse-a@example.com", "Alice", "sse-org-a", "pro").await?;
+    let (org_b, key_b) = h.signup("sse-b@example.com", "Bob", "sse-org-b", "pro").await?;
+    h.register_node(json!({
+        "id": "node-sse-1",
+        "region": "us-east-1",
+        "url": node.url,
+        "total_cpus": 16,
+        "total_memory_mb": 32_768,
+        "total_disk_gb": 200,
+        "api_key": node_key,
+    }))
+    .await?;
+
+    // Unauthenticated -> 401; key without machines:read or orgs:read -> 403.
+    let (status, _) = h.send(Method::GET, "/v1/events", &[], None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let billing_only = mint_scoped_key(h, &key_a, "sse-denied", &["billing:read"]).await?;
+    let (status, _) = h
+        .send(Method::GET, "/v1/events", &[("X-API-Key", &billing_only)], None)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Connect Stream 1 (Org A unfiltered via header) and Stream 2 (Org A ?kind=template. via ?token=).
+    let mut s_all = TcpStream::connect(cloud.addr).await?;
+    let req1 = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nX-API-Key: {key_a}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    s_all.write_all(req1.as_bytes()).await?;
+    let mut buf_all = String::new();
+    read_sse_until(&mut s_all, &mut buf_all, ": connected\n\n").await?;
+    assert!(buf_all.to_ascii_lowercase().contains("text/event-stream; charset=utf-8"));
+
+    let mut s_tpl = TcpStream::connect(cloud.addr).await?;
+    let req2 = format!(
+        "GET /v1/events?kind=template.&token={key_a} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    );
+    s_tpl.write_all(req2.as_bytes()).await?;
+    let mut buf_tpl = String::new();
+    read_sse_until(&mut s_tpl, &mut buf_tpl, ": connected\n\n").await?;
+
+    // Trigger Org B events first — MUST NEVER leak to Org A streams!
+    let sbx_a_id = trigger_sse_events_for_orgs(h, &key_a, &key_b).await?;
+
+    // Wait until final template.deleted arrives on both streams.
+    read_sse_until(&mut s_all, &mut buf_all, "event: template.deleted").await?;
+    read_sse_until(&mut s_tpl, &mut buf_tpl, "event: template.deleted").await?;
+
+    // Stream 1 saw all Org A events and ZERO Org B events.
+    for ev_name in [
+        "event: template.created",
+        "event: billing.topup",
+        "event: sandbox.created",
+        "event: template.deleted",
+    ] {
+        assert!(buf_all.contains(ev_name), "missing '{ev_name}' in Stream 1:\n{buf_all}");
+    }
+    assert!(buf_all.contains(&org_a));
+    assert!(buf_all.contains(&sbx_a_id));
+    assert!(!buf_all.contains(&org_b), "Org B event leaked into Org A SSE:\n{buf_all}");
+    assert!(!buf_all.contains("org-b-secret-tpl"), "Org B template leaked:\n{buf_all}");
+
+    // Stream 2 (?kind=template.) saw ONLY template.* events for Org A!
+    assert!(buf_tpl.contains("event: template.created"));
+    assert!(buf_tpl.contains("event: template.deleted"));
+    assert!(!buf_tpl.contains("event: billing.topup"));
+    assert!(!buf_tpl.contains("event: sandbox.created"));
+    assert!(!buf_tpl.contains(&org_b));
+    Ok(())
+}
+
+async fn trigger_sse_events_for_orgs(
+    h: &Harness,
+    key_a: &str,
+    key_b: &str,
+) -> Result<String, Box<dyn Error>> {
+    let (s1, _) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", key_b)],
+            Some(json!({ "name": "org-b-secret-tpl" })),
+        )
+        .await?;
+    assert_eq!(s1, StatusCode::CREATED);
+    let (s2, _) = h
+        .send(
+            Method::POST,
+            "/v1/billing/credits",
+            &[("X-API-Key", key_b)],
+            Some(json!({ "amount_usd": 5.0, "description": "Org B secret topup" })),
+        )
+        .await?;
+    assert_eq!(s2, StatusCode::CREATED);
+
+    let (s3, tpl_a) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "name": "org-a-tpl" })),
+        )
+        .await?;
+    assert_eq!(s3, StatusCode::CREATED);
+    let tpl_a_id = str_field(&tpl_a, &["id"])?.to_owned();
+
+    let (s4, _) = h
+        .send(
+            Method::POST,
+            "/v1/billing/credits",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "amount_usd": 10.0 })),
+        )
+        .await?;
+    assert_eq!(s4, StatusCode::CREATED);
+
+    let (s5, sbx_a) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", key_a)],
+            Some(json!({ "name": "sse-vm" })),
+        )
+        .await?;
+    assert_eq!(s5, StatusCode::CREATED);
+    let sbx_a_id = str_field(&sbx_a, &["id"])?.to_owned();
+
+    let (s6, _) = h
+        .send(
+            Method::DELETE,
+            &format!("/v1/templates/{tpl_a_id}"),
+            &[("X-API-Key", key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(s6, StatusCode::OK);
+    Ok(sbx_a_id)
+}
+
+#[tokio::test]
+async fn api_key_rotation_usage_export_csv_json_parity_and_console_wave6_markers() -> TestResult {
+    let h = Harness::new()?;
+    let (org_a, key_a) = h.signup("rot-a@example.com", "Alice", "rot-org-a", "pro").await?;
+    let (_org_b, key_b) = h.signup("rot-b@example.com", "Bob", "rot-org-b", "pro").await?;
+
+    assert_key_rotation_and_scope_inheritance(&h, &org_a, &key_a, &key_b).await?;
+    assert_usage_export_csv_and_json_parity(&h, &org_a, &key_a, &key_b).await?;
+    assert_wave6_console_and_openapi_markers(&h).await?;
+    Ok(())
+}
+
+async fn assert_key_rotation_and_scope_inheritance(
+    h: &Harness,
+    org_a: &str,
+    key_a: &str,
+    key_b: &str,
+) -> TestResult {
+    let (status, minted) = h
+        .send(
+            Method::POST,
+            "/v1/keys",
+            &[("X-API-Key", key_a)],
+            Some(json!({
+                "name": "ci-deploy",
+                "scopes": ["machines:read", "billing:read"]
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let old_id = str_field(&minted, &["key", "id"])?.to_owned();
+    let old_plain = str_field(&minted, &["api_key"])?.to_owned();
+
+    // Cross-tenant rotation rejected with 404; missing scope rejected with 403.
+    let (status, _) = h
+        .send(Method::POST, &format!("/v1/keys/{old_id}/rotate"), &[("X-API-Key", key_b)], None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = h
+        .send(Method::POST, &format!("/v1/keys/{old_id}/rotate"), &[("X-API-Key", &old_plain)], None)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Rotate active key in Org A.
+    let (status, rot) = h
+        .send(Method::POST, &format!("/v1/keys/{old_id}/rotate"), &[("X-API-Key", key_a)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "rotate failed: {rot}");
+    assert_eq!(rot["rotated_from"], old_id);
+    assert_eq!(rot["key"]["name"], "ci-deploy");
+    assert_eq!(rot["key"]["scopes"], json!(["machines:read", "billing:read"]));
+    assert_eq!(rot["key"]["org_id"], org_a);
+    assert_eq!(rot["key"]["workspace_id"], org_a);
+    let new_plain = str_field(&rot, &["plaintext"])?.to_owned();
+    assert!(new_plain.starts_with("sbk_"));
+    assert_ne!(new_plain, old_plain);
+
+    // Old key immediately returns 401; rotating an already-revoked key returns 409.
+    let (status, unauth) = h
+        .send(Method::GET, "/v1/usage", &[("X-API-Key", &old_plain)], None)
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth["error"]["code"], "api_key_revoked");
+    let (status, _) = h
+        .send(Method::POST, &format!("/v1/keys/{old_id}/rotate"), &[("X-API-Key", key_a)], None)
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // New rotated key works on inherited scopes and fails with 403 on ungranted scope.
+    let (status, _) = h
+        .send(Method::GET, "/v1/usage", &[("X-API-Key", &new_plain)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h
+        .send(Method::GET, "/v1/sandboxes", &[("X-API-Key", &new_plain)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/templates",
+            &[("X-API-Key", &new_plain)],
+            Some(json!({ "name": "not-allowed" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, logs) = h
+        .send(
+            Method::GET,
+            &format!("/v1/orgs/{org_a}/audit-logs?action=api_key.rotated"),
+            &[("X-API-Key", key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logs["audit_logs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(logs["audit_logs"][0]["metadata"]["rotated_from"], old_id);
+    Ok(())
+}
+
+async fn assert_usage_export_csv_and_json_parity(
+    h: &Harness,
+    org_a: &str,
+    key_a: &str,
+    key_b: &str,
+) -> TestResult {
+    // Seed 2 metered usage events in Org A (including quotes & comma for RFC 4180 CSV test) + 1 in Org B.
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/billing/meter",
+            &[("X-API-Key", key_a)],
+            Some(json!({
+                "sandbox_id": "sbx_\"a,1\"",
+                "cpus": 2,
+                "memory_mb": 1024,
+                "disk_gb": 10,
+                "duration_secs": 120
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/billing/meter",
+            &[("X-API-Key", key_a)],
+            Some(json!({
+                "sandbox_id": "sbx_egress",
+                "egress_mb": 512,
+                "duration_secs": 0
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/billing/meter",
+            &[("X-API-Key", key_b)],
+            Some(json!({
+                "sandbox_id": "sbx_org_b_private",
+                "cpus": 4,
+                "memory_mb": 2048,
+                "disk_gb": 20,
+                "duration_secs": 60
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // JSON export
+    let (status, json_exp) = h
+        .send(Method::GET, "/v1/usage/export?format=json", &[("X-API-Key", key_a)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_exp["org_id"], org_a);
+    assert_eq!(json_exp["count"], 2);
+    let entries = json_exp["entries"].as_array().ok_or("missing entries")?;
+    let expected_total: i64 = entries
+        .iter()
+        .filter_map(|e| e["cost_microdollars"].as_i64())
+        .sum();
+    assert_eq!(json_exp["total_cost_microdollars"], expected_total);
+    assert!(expected_total > 0);
+
+    // Default (CSV) export & RFC 4180 escaping
+    let (status, hdrs, csv_bytes) = h
+        .send_bytes(Method::GET, "/v1/usage/export", &[("X-API-Key", key_a)], Vec::new())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    assert_eq!(
+        hdrs.get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"smortbox-usage.csv\"")
+    );
+    let csv_text = String::from_utf8(csv_bytes)?;
+    let lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(
+        lines[0],
+        "id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at"
+    );
+    assert_eq!(lines.len(), 1 + entries.len());
+    assert!(
+        csv_text.contains("\"sbx_\"\"a,1\"\"\""),
+        "missing RFC 4180 escaped sandbox_id in CSV:\n{csv_text}"
+    );
+    assert!(!csv_text.contains("sbx_org_b_private"), "Org B usage leaked into Org A CSV");
+
+    // Verify invalid format rejected & scope enforced.
+    let (status, bad_fmt) = h
+        .send(Method::GET, "/v1/usage/export?format=xml", &[("X-API-Key", key_a)], None)
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_fmt["error"]["code"], "invalid_format");
+
+    let machines_only = mint_scoped_key(h, key_a, "usage-denied", &["machines:read"]).await?;
+    let (status, _) = h
+        .send(Method::GET, "/v1/usage/export", &[("X-API-Key", &machines_only)], None)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+async fn assert_wave6_console_and_openapi_markers(h: &Harness) -> TestResult {
+    let (status, headers, bytes) = h.send_bytes(Method::GET, "/app", &[], Vec::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'self'"));
+    let html = String::from_utf8(bytes)?;
+    for marker in [
+        "Templates",
+        "/v1/templates",
+        "Quick Launch",
+        "Live Activity Stream",
+        "/v1/events",
+        "Export Usage CSV",
+        "/v1/usage/export?format=csv",
+        "WebSocket Terminal",
+        "/terminal",
+        "/rotate",
+    ] {
+        assert!(html.contains(marker), "missing Wave 6 marker '{marker}' in /app HTML");
+    }
+    for cdn in ["https://cdn.", "fonts.googleapis.com", "unpkg.com", "jsdelivr.net"] {
+        assert!(!html.contains(cdn), "unexpected external CDN {cdn} in /app HTML");
+    }
+
+    let (status, openapi) = h.send(Method::GET, "/v1/openapi.json", &[], None).await?;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/v1/templates",
+        "/v1/templates/{id}",
+        "/v1/nodes/{id}",
+        "/v1/events",
+        "/v1/keys/{id}/rotate",
+        "/v1/usage/export",
+        "/v1/sandboxes/{id}/archive",
+        "/v1/sandboxes/{id}/stats",
+    ] {
+        assert!(openapi["paths"][path].is_object(), "OpenAPI missing Wave 6 path {path}");
+    }
+
+    let (status, llms) = h.send(Method::GET, "/llms.txt", &[], None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let llms_text = llms.as_str().ok_or("llms.txt should be text")?;
+    for route in [
+        "/v1/templates",
+        "/v1/nodes/{id}",
+        "/v1/events",
+        "/v1/keys/{id}/rotate",
+        "/v1/usage/export",
+        "/v1/sandboxes/{id}/archive",
+        "/v1/sandboxes/{id}/stats",
+    ] {
+        assert!(llms_text.contains(route), "llms.txt missing Wave 6 route {route}");
     }
     Ok(())
 }

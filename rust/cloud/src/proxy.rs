@@ -25,6 +25,8 @@ const CLOUD_ONLY_CREATE_FIELDS: &[&str] = &[
     "gpu_count",
     "fork_from_sandbox_id",
     "snapshot_id",
+    "template_id",
+    "template",
 ];
 
 /// Supported HTTP methods for proxied node requests.
@@ -54,6 +56,7 @@ pub struct ProxyRequest {
 pub struct ProxyResponse {
     pub status: u16,
     pub content_type: Option<String>,
+    pub content_disposition: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -82,6 +85,13 @@ impl ProxyResponse {
             && let Ok(val) = HeaderValue::from_str(&ct)
         {
             response.headers_mut().insert(header::CONTENT_TYPE, val);
+        }
+        if let Some(cd) = self.content_disposition
+            && let Ok(val) = HeaderValue::from_str(&cd)
+        {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, val);
         }
         response
     }
@@ -222,6 +232,11 @@ fn forward_blocking(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let content_disposition = response
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body = response
         .body_mut()
         .with_config()
@@ -232,6 +247,7 @@ fn forward_blocking(
     Ok(ProxyResponse {
         status,
         content_type,
+        content_disposition,
         body,
     })
 }
