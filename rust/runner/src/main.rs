@@ -56,6 +56,12 @@ enum Commands {
         /// API key for the live `smortbox` server (falls back to `SMORTBOX_API_KEY`).
         #[arg(long)]
         smortbox_api_key: Option<String>,
+        /// Base URL of a `blood-browser` pool (falls back to `SMORTBOX_BLOOD_BROWSER_URL`).
+        #[arg(long)]
+        blood_browser_url: Option<String>,
+        /// Bearer token for the `blood-browser` pool (falls back to `SMORTBOX_BLOOD_BROWSER_TOKEN`).
+        #[arg(long)]
+        blood_browser_token: Option<String>,
     },
 }
 
@@ -74,6 +80,8 @@ async fn main() -> ExitCode {
             simulate_harnesses,
             smortbox_url,
             smortbox_api_key,
+            blood_browser_url,
+            blood_browser_token,
         } => {
             if let Err(err) = run_serve(
                 &host,
@@ -86,6 +94,8 @@ async fn main() -> ExitCode {
                 simulate_harnesses,
                 smortbox_url,
                 smortbox_api_key,
+                blood_browser_url,
+                blood_browser_token,
             )
             .await
             {
@@ -109,6 +119,8 @@ async fn run_serve(
     simulate_harnesses: bool,
     smortbox_url: Option<String>,
     smortbox_api_key: Option<String>,
+    blood_browser_url: Option<String>,
+    blood_browser_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = RunnerConfig::new(db, workspace);
     if let Some(dir) = worktrees_dir {
@@ -129,6 +141,14 @@ async fn run_serve(
         .or_else(|| std::env::var("SMORTBOX_API_KEY").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    config.blood_browser_url = blood_browser_url
+        .or_else(|| std::env::var("SMORTBOX_BLOOD_BROWSER_URL").ok())
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    config.blood_browser_token = blood_browser_token
+        .or_else(|| std::env::var("SMORTBOX_BLOOD_BROWSER_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let state = AppState::from_config(&config)?;
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -143,6 +163,9 @@ async fn run_serve(
     eprintln!("  workspace: {}", config.default_workspace.display());
     if let Some(url) = &config.smortbox_url {
         eprintln!("  smortbox: {url}");
+    }
+    if let Some(url) = &config.blood_browser_url {
+        eprintln!("  blood-browser: {url}");
     }
     eprintln!("  ssh-ed25519 fingerprint: {}", state.signer().fingerprint());
 

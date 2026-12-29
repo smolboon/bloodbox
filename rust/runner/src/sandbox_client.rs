@@ -90,6 +90,15 @@ pub struct SandboxFileEntry {
     pub bytes: u64,
 }
 
+/// Raw HTTP response returned by a Blood Browser operation (`POST /v1/sandboxes/{id}/browser/{op}`
+/// or `POST {blood_browser_url}/v1/{op}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserOpResult {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug, Serialize)]
 struct CreateSandboxBody<'a> {
     name: String,
@@ -382,6 +391,40 @@ impl SandboxClient {
         self.get_bytes(&url)
     }
 
+    /// Executes a Blood Browser operation inside `sandbox_id` via
+    /// `POST /v1/sandboxes/{id}/browser/{op}` with `X-Auto-Wake: true`.
+    ///
+    /// # Errors
+    /// Returns [`SandboxClientError`] if serialization, transport, or upstream HTTP fails.
+    pub fn browser_op(
+        &self,
+        sandbox_id: &str,
+        op: &str,
+        payload: &serde_json::Value,
+    ) -> Result<BrowserOpResult, SandboxClientError> {
+        let encoded_id = percent_encode_component(sandbox_id);
+        let encoded_op = percent_encode_component(op);
+        let url = format!(
+            "{}/v1/sandboxes/{encoded_id}/browser/{encoded_op}",
+            self.base_url
+        );
+        let encoded = serde_json::to_vec(payload).map_err(|e| {
+            SandboxClientError::Decode(format!("failed to serialize browser payload: {e}"))
+        })?;
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("x-auto-wake", "true");
+        if let Some(auth) = self.bearer_header() {
+            req = req.header("authorization", &auth);
+        }
+        let response = req
+            .send(&encoded[..])
+            .map_err(|e| SandboxClientError::Transport(format!("POST {url} failed: {e}")))?;
+        read_browser_response(response)
+    }
+
     fn bearer_header(&self) -> Option<String> {
         self.api_key
             .as_deref()
@@ -462,6 +505,75 @@ fn check_status_and_read_bytes(
         let message = String::from_utf8_lossy(&bytes).trim().to_owned();
         Err(SandboxClientError::Http { status, message })
     }
+}
+
+fn read_browser_response(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<BrowserOpResult, SandboxClientError> {
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let body = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| SandboxClientError::Transport(format!("failed reading response body: {e}")))?;
+    if (200..300).contains(&status) {
+        Ok(BrowserOpResult {
+            status,
+            content_type,
+            body,
+        })
+    } else {
+        let message = String::from_utf8_lossy(&body).trim().to_owned();
+        Err(SandboxClientError::Http { status, message })
+    }
+}
+
+/// Executes a Blood Browser operation directly against a `blood-browser` pool at
+/// `POST {base_url}/v1/{op}` (disabling HTTP proxies for loopback targets).
+///
+/// # Errors
+/// Returns [`SandboxClientError`] if serialization, transport, or upstream HTTP fails.
+pub fn call_blood_browser_pool(
+    base_url: &str,
+    token: Option<&str>,
+    op: &str,
+    payload: &serde_json::Value,
+) -> Result<BrowserOpResult, SandboxClientError> {
+    let normalized = base_url.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(SandboxClientError::InvalidConfig(
+            "blood_browser_url must not be empty".to_owned(),
+        ));
+    }
+    let encoded_op = percent_encode_component(op);
+    let url = format!("{normalized}/v1/{encoded_op}");
+    let encoded = serde_json::to_vec(payload).map_err(|e| {
+        SandboxClientError::Decode(format!("failed to serialize browser payload: {e}"))
+    })?;
+
+    let mut cfg = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(DEFAULT_TIMEOUT_SECS)));
+    if is_loopback_url(&url) {
+        cfg = cfg.proxy(None);
+    }
+    let agent = ureq::Agent::new_with_config(cfg.build());
+
+    let mut req = agent
+        .post(&url)
+        .header("content-type", "application/json");
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("authorization", &format!("Bearer {tok}"));
+    }
+    let response = req
+        .send(&encoded[..])
+        .map_err(|e| SandboxClientError::Transport(format!("POST {url} failed: {e}")))?;
+    read_browser_response(response)
 }
 
 /// Sanitizes an arbitrary label into a valid `smortbox` sandbox name

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr as _;
@@ -15,9 +16,11 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::stream::{self, StreamExt as _};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
@@ -29,14 +32,18 @@ use crate::git::{
 use crate::guard::{CommandGuard, ComputerAccess, GuardDecision, GuardVerdict};
 use crate::harness::{
     HarnessDescriptor, HarnessEvent, HarnessKind, HarnessTurnRequest, STRIPPED_CONTROL_ENV_VARS,
-    build_invocation, build_safe_isolation_env, execute_turn, extract_directive, parse_stream_line,
+    build_invocation, build_safe_isolation_env, execute_turn, extract_directive,
+    is_trusted_browser_harness, parse_stream_line,
 };
-use crate::sandbox_client::{SandboxClient, SandboxClientError};
+use crate::sandbox_client::{
+    BrowserOpResult, SandboxClient, SandboxClientError, call_blood_browser_pool,
+};
 use crate::signing::{CommitSigner, PublicKeyInfo, SignedCommitPayload, SigningError};
 use crate::store::{
-    ApprovalRecord, ApprovalStatus, AutomationRecord, ByosCredentialRecord, EffortLevel,
-    EnvironmentRecord, EventRecord, ExecutionMode, NewAutomationInput, NewThreadInput, Store,
-    StoreError, ThreadRecord, ThreadState, UpsertEnvironmentInput, generate_id,
+    ApprovalRecord, ApprovalStatus, AutomationRecord, AutomationRunRecord, AutomationRunStatus,
+    AutomationTrigger, ByosCredentialRecord, EffortLevel, EnvironmentRecord, EventRecord,
+    ExecutionMode, NewAutomationInput, NewAutomationRunInput, NewThreadInput, Store, StoreError,
+    ThreadRecord, ThreadSearchHit, ThreadState, UpsertEnvironmentInput, generate_id, now_rfc3339,
 };
 use crate::teleport::{
     ImportOptions, RemoteImportPayload, SleepPrepReport, TeleportBundle, TeleportError,
@@ -45,6 +52,23 @@ use crate::teleport::{
 
 const BROADCAST_CAPACITY: usize = 1024;
 const SANDBOX_DEFAULT_CWD: &str = "/work";
+const MAX_BROWSER_EVENT_OUTPUT_CHARS: usize = 4096;
+
+/// Allowed Blood Browser operations accepted by `POST /v1/threads/{id}/browse`
+/// and `BROWSE:` prompt directives.
+pub const ALLOWED_BROWSER_OPS: &[&str] = &[
+    "markdown",
+    "html",
+    "text",
+    "links",
+    "metadata",
+    "tables",
+    "extract",
+    "evaluate",
+    "screenshot",
+    "pdf",
+    "render",
+];
 
 /// Durable thread event broadcast in real time over SSE (`?follow=1`).
 pub type ThreadEvent = EventRecord;
@@ -72,6 +96,8 @@ pub struct RunnerConfig {
     pub simulate_external_harnesses: bool,
     pub smortbox_url: Option<String>,
     pub smortbox_api_key: Option<String>,
+    pub blood_browser_url: Option<String>,
+    pub blood_browser_token: Option<String>,
 }
 
 impl RunnerConfig {
@@ -91,6 +117,8 @@ impl RunnerConfig {
             simulate_external_harnesses: false,
             smortbox_url: None,
             smortbox_api_key: None,
+            blood_browser_url: None,
+            blood_browser_token: None,
         }
     }
 
@@ -106,6 +134,21 @@ impl RunnerConfig {
         self.smortbox_api_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty());
+        self
+    }
+
+    /// Configures a direct `blood-browser` pool URL and optional bearer token.
+    #[must_use]
+    pub fn with_blood_browser(
+        mut self,
+        url: impl Into<String>,
+        token: Option<String>,
+    ) -> Self {
+        let trimmed = url.into().trim().trim_end_matches('/').to_owned();
+        self.blood_browser_url = (!trimmed.is_empty()).then_some(trimmed);
+        self.blood_browser_token = token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
         self
     }
 }
@@ -125,6 +168,8 @@ struct RunnerInner {
     simulate_external_harnesses: bool,
     smortbox_url: Option<String>,
     smortbox_api_key: Option<String>,
+    blood_browser_url: Option<String>,
+    blood_browser_token: Option<String>,
     event_tx: broadcast::Sender<ThreadEvent>,
     thread_sandbox_clients: Mutex<HashMap<String, SandboxClient>>,
     active_runs: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -154,6 +199,18 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let blood_browser_url = config
+            .blood_browser_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let blood_browser_token = config
+            .blood_browser_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         Ok(Self {
             inner: Arc::new(RunnerInner {
@@ -165,6 +222,8 @@ impl AppState {
                 simulate_external_harnesses: config.simulate_external_harnesses,
                 smortbox_url,
                 smortbox_api_key,
+                blood_browser_url,
+                blood_browser_token,
                 event_tx,
                 thread_sandbox_clients: Mutex::new(HashMap::new()),
                 active_runs: Mutex::new(HashMap::new()),
@@ -182,6 +241,12 @@ impl AppState {
     #[must_use]
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// Returns the configured direct `blood-browser` pool URL, if any.
+    #[must_use]
+    pub fn blood_browser_url(&self) -> Option<&str> {
+        self.inner.blood_browser_url.as_deref()
     }
 
     /// Subscribes to the runner-wide real-time [`ThreadEvent`] broadcast stream.
@@ -300,10 +365,16 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/harnesses", get(list_harnesses))
         .route("/v1/threads", get(list_threads).post(create_thread))
+        .route("/v1/threads/search", get(search_threads))
         .route("/v1/threads/import", post(import_thread))
-        .route("/v1/threads/{id}", get(get_thread).delete(delete_thread))
+        .route(
+            "/v1/threads/{id}",
+            get(get_thread).patch(patch_thread).delete(delete_thread),
+        )
         .route("/v1/threads/{id}/prompts", post(run_prompt))
         .route("/v1/threads/{id}/exec", post(exec_thread))
+        .route("/v1/threads/{id}/browse", post(browse_thread))
+        .route("/v1/threads/{id}/export", get(export_thread))
         .route("/v1/threads/{id}/approvals", get(list_thread_approvals))
         .route(
             "/v1/threads/{id}/approvals/{approval_id}",
@@ -333,6 +404,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/automations/{id}", delete(delete_automation))
         .route("/v1/automations/{id}/run", post(run_automation_handler))
+        .route("/v1/automations/{id}/runs", get(list_automation_runs))
         .route("/v1/guard/check", post(check_guard))
         .route("/v1/git/public-key", get(git_public_key))
         .route("/v1/git/sign", post(git_sign))
@@ -364,7 +436,12 @@ pub fn spawn_automation_scheduler(
                             continue;
                         }
                         if is_automation_due(&auto) {
-                            let _ = execute_automation_once(&state, &auto.id).await;
+                            let _ = execute_automation_once(
+                                &state,
+                                &auto.id,
+                                AutomationTrigger::Scheduled,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -403,9 +480,23 @@ impl ApiError {
         }
     }
 
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
     }
@@ -519,6 +610,95 @@ impl From<TeleportError> for ApiError {
 struct ListThreadsQuery {
     #[serde(default)]
     include_side_chats: bool,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PatchThreadRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<EffortLevel>,
+    #[serde(default)]
+    computer_access: Option<ComputerAccess>,
+    #[serde(default)]
+    archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchThreadsQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    include_archived: bool,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+const fn default_search_limit() -> usize {
+    25
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportThreadQuery {
+    #[serde(default = "default_export_format")]
+    format: String,
+}
+
+fn default_export_format() -> String {
+    "markdown".to_owned()
+}
+
+/// JSON session export envelope returned by `GET /v1/threads/{id}/export?format=json`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThreadExportJson {
+    pub thread: ThreadRecord,
+    pub events: Vec<EventRecord>,
+    pub approvals: Vec<ApprovalRecord>,
+    pub exported_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadBrowseRequest {
+    op: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    html: Option<String>,
+    #[serde(default)]
+    spec: Option<Value>,
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    smortbox_url: Option<String>,
+    #[serde(default)]
+    smortbox_api_key: Option<String>,
+}
+
+/// Response returned by `POST /v1/threads/{id}/browse`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThreadBrowseResponse {
+    pub ok: bool,
+    pub op: String,
+    pub content_type: String,
+    pub content: Option<Value>,
+    pub base64: Option<String>,
+    pub bytes_len: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListAutomationRunsQuery {
+    #[serde(default = "default_automation_runs_limit")]
+    limit: usize,
+}
+
+const fn default_automation_runs_limit() -> usize {
+    50
 }
 
 #[derive(Debug, Deserialize)]
@@ -826,6 +1006,8 @@ pub struct AutomationRunResponse {
     pub automation: AutomationRecord,
     pub thread: ThreadRecord,
     pub events: Vec<EventRecord>,
+    #[serde(default)]
+    pub run: Option<AutomationRunRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -879,8 +1061,23 @@ async fn list_threads(
     State(state): State<AppState>,
     Query(query): Query<ListThreadsQuery>,
 ) -> Result<Json<Vec<ThreadRecord>>, ApiError> {
-    let threads = state.inner.store.list_threads(query.include_side_chats)?;
+    let threads = state
+        .inner
+        .store
+        .list_threads_filtered(query.include_side_chats, query.include_archived)?;
     Ok(Json(threads))
+}
+
+async fn search_threads(
+    State(state): State<AppState>,
+    Query(query): Query<SearchThreadsQuery>,
+) -> Result<Json<Vec<ThreadSearchHit>>, ApiError> {
+    let limit = query.limit.clamp(1, 200);
+    let hits = state
+        .inner
+        .store
+        .search_threads(&query.q, query.include_archived, limit)?;
+    Ok(Json(hits))
 }
 
 async fn create_thread(
@@ -1112,6 +1309,86 @@ async fn get_thread(
     Ok(Json(thread))
 }
 
+async fn patch_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchThreadRequest>,
+) -> Result<Json<ThreadRecord>, ApiError> {
+    let updated = state.inner.store.update_thread(
+        &id,
+        req.title.as_deref(),
+        req.model.as_deref(),
+        req.effort,
+        req.computer_access,
+        req.archived,
+    )?;
+    let _ = state.emit_persisted_event(
+        &updated.id,
+        "thread.updated",
+        &json!({
+            "title": updated.title,
+            "model": updated.model,
+            "effort": updated.effort,
+            "computer_access": updated.computer_access,
+            "archived": updated.archived,
+        }),
+    )?;
+    let fresh = state.inner.store.get_thread(&updated.id)?;
+    Ok(Json(fresh))
+}
+
+async fn export_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ExportThreadQuery>,
+) -> Result<Response, ApiError> {
+    let thread = state.inner.store.get_thread(&id)?;
+    let events = state.inner.store.list_events(&id, None, None)?;
+    let approvals = state.inner.store.list_approvals(&id)?;
+    let exported_at = now_rfc3339();
+
+    match query.format.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok((
+            StatusCode::OK,
+            Json(ThreadExportJson {
+                thread,
+                events,
+                approvals,
+                exported_at,
+            }),
+        )
+            .into_response()),
+        "markdown" | "md" => {
+            let markdown = render_thread_markdown(&thread, &events, &approvals, &exported_at);
+            Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+                markdown,
+            )
+                .into_response())
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unsupported export format `{other}`: expected `markdown` or `json`"
+        ))),
+    }
+}
+
+async fn browse_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ThreadBrowseRequest>,
+) -> Result<Json<ThreadBrowseResponse>, ApiError> {
+    let thread = state.inner.store.get_thread(&id)?;
+    if matches!(thread.state, ThreadState::Closed | ThreadState::Teleported) {
+        return Err(ApiError::conflict(format!(
+            "thread {id} is in state `{}` and cannot run browser operations",
+            thread.state
+        )));
+    }
+    let response = execute_thread_browse(&state, &thread, &req, None).await?;
+    Ok(Json(response))
+}
+
 async fn delete_thread(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1180,7 +1457,8 @@ async fn execute_prompt_internal(
         return Ok(blocked_resp);
     }
 
-    let extra_env = resolve_thread_env(state, thread.environment_name.as_deref())?;
+    let mut extra_env = resolve_thread_env(state, thread.environment_name.as_deref())?;
+    inject_blood_browser_harness_env(state, &thread, &mut extra_env);
     let _ = state.inner.store.update_thread_state(
         thread_id,
         ThreadState::Running,
@@ -1189,19 +1467,9 @@ async fn execute_prompt_internal(
 
     let mut cancel_rx = state.register_run(thread_id);
     let live_sandbox = resolve_live_sandbox_for_prompt(state, &thread, &req);
-    let turn_req = HarnessTurnRequest {
-        thread_id: thread.id.clone(),
-        harness: thread.harness,
-        model: thread.model.clone(),
-        effort: thread.effort.as_str().to_owned(),
-        mode: thread.mode.as_str().to_owned(),
-        prompt: req.prompt,
-        workspace_path: PathBuf::from(&thread.workspace_path),
-        native_session_id: thread.native_session_id.clone(),
-        computer_access: thread.computer_access,
-        extra_env,
-        simulate_external: state.inner.simulate_external_harnesses,
-    };
+    let req_smortbox_url = req.smortbox_url.clone();
+    let req_smortbox_api_key = req.smortbox_api_key.clone();
+    let turn_req = build_prompt_turn_request(state, &thread, req.prompt, extra_env);
 
     let summary = if let Some((sandbox_id, client)) = live_sandbox {
         execute_cloud_sandbox_turn(
@@ -1211,24 +1479,63 @@ async fn execute_prompt_internal(
             req.command.as_deref(),
             &sandbox_id,
             &client,
+            req_smortbox_url.as_deref(),
+            req_smortbox_api_key.as_deref(),
             &mut cancel_rx,
             &mut produced_events,
         )
         .await?
     } else {
-        execute_local_harness_turn(state, thread_id, &turn_req, &mut cancel_rx, &mut produced_events)
-            .await
+        execute_local_harness_turn(
+            state,
+            &thread,
+            &turn_req,
+            req_smortbox_url.as_deref(),
+            req_smortbox_api_key.as_deref(),
+            &mut cancel_rx,
+            &mut produced_events,
+        )
+        .await?
     };
 
     state.unregister_run(thread_id);
+    finalize_prompt_response(state, &thread, summary, produced_events)
+}
 
+fn build_prompt_turn_request(
+    state: &AppState,
+    thread: &ThreadRecord,
+    prompt: String,
+    extra_env: BTreeMap<String, String>,
+) -> HarnessTurnRequest {
+    HarnessTurnRequest {
+        thread_id: thread.id.clone(),
+        harness: thread.harness,
+        model: thread.model.clone(),
+        effort: thread.effort.as_str().to_owned(),
+        mode: thread.mode.as_str().to_owned(),
+        prompt,
+        workspace_path: PathBuf::from(&thread.workspace_path),
+        native_session_id: thread.native_session_id.clone(),
+        computer_access: thread.computer_access,
+        extra_env,
+        simulate_external: state.inner.simulate_external_harnesses,
+    }
+}
+
+fn finalize_prompt_response(
+    state: &AppState,
+    thread: &ThreadRecord,
+    summary: TurnSummary,
+    produced_events: Vec<EventRecord>,
+) -> Result<PromptResponse, ApiError> {
     let next_state = if summary.interrupted {
         ThreadState::Paused
     } else {
         ThreadState::Idle
     };
     let updated = state.inner.store.update_thread_state(
-        thread_id,
+        &thread.id,
         next_state,
         summary
             .native_session_id
@@ -1263,16 +1570,44 @@ fn resolve_live_sandbox_for_prompt(
     Some((sid, client))
 }
 
+fn inject_blood_browser_harness_env(
+    state: &AppState,
+    thread: &ThreadRecord,
+    extra_env: &mut BTreeMap<String, String>,
+) {
+    if let Some(url) = state.inner.blood_browser_url.as_deref() {
+        extra_env.insert("SMORTBOX_BLOOD_BROWSER_URL".to_owned(), url.to_owned());
+        if is_trusted_browser_harness(thread.harness, thread.computer_access)
+            && !state.inner.simulate_external_harnesses
+            && let Some(token) = state.inner.blood_browser_token.as_deref()
+        {
+            extra_env.insert("SMORTBOX_BLOOD_BROWSER_TOKEN".to_owned(), token.to_owned());
+        }
+    }
+}
+
 async fn execute_local_harness_turn(
     state: &AppState,
-    thread_id: &str,
+    thread: &ThreadRecord,
     turn_req: &HarnessTurnRequest,
+    smortbox_url: Option<&str>,
+    smortbox_api_key: Option<&str>,
     cancel_rx: &mut watch::Receiver<bool>,
     produced_events: &mut Vec<EventRecord>,
-) -> TurnSummary {
+) -> Result<TurnSummary, ApiError> {
+    let thread_id = thread.id.as_str();
+    let browse_directive = (turn_req.harness == HarnessKind::Mock || turn_req.simulate_external)
+        .then(|| extract_directive(&turn_req.prompt, "BROWSE:"))
+        .flatten();
+    let mut deferred_completion: Option<HarnessEvent> = None;
     let mut last_guard_decision = None;
     let mut pending_approval_id = None;
+
     let outcome = execute_turn(turn_req, cancel_rx, |ev| {
+        if browse_directive.is_some() && matches!(ev, HarnessEvent::TurnCompleted { .. }) {
+            deferred_completion = Some(ev);
+            return;
+        }
         let mut ask_approval: Option<(String, GuardDecision)> = None;
         if let HarnessEvent::GuardEvaluated {
             ref command,
@@ -1297,13 +1632,35 @@ async fn execute_local_harness_turn(
         }
     })
     .await;
-    TurnSummary {
+
+    if !outcome.guard_blocked
+        && !outcome.interrupted
+        && let Some(spec) = browse_directive
+    {
+        execute_browse_directive(
+            state,
+            thread,
+            &spec,
+            smortbox_url,
+            smortbox_api_key,
+            produced_events,
+        )
+        .await?;
+    }
+
+    if let Some(ev) = deferred_completion {
+        let kind = ev.kind();
+        let payload = serde_json::to_value(&ev).unwrap_or_else(|_| json!({}));
+        produced_events.push(state.emit_persisted_event(thread_id, kind, &payload)?);
+    }
+
+    Ok(TurnSummary {
         native_session_id: outcome.native_session_id,
         guard_blocked: outcome.guard_blocked,
         last_guard_decision,
         pending_approval_id,
         interrupted: outcome.interrupted,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1314,6 +1671,8 @@ async fn execute_cloud_sandbox_turn(
     explicit_command: Option<&str>,
     sandbox_id: &str,
     client: &SandboxClient,
+    smortbox_url: Option<&str>,
+    smortbox_api_key: Option<&str>,
     cancel_rx: &mut watch::Receiver<bool>,
     produced_events: &mut Vec<EventRecord>,
 ) -> Result<TurnSummary, ApiError> {
@@ -1344,12 +1703,13 @@ async fn execute_cloud_sandbox_turn(
     }
 
     let edit_directive = extract_directive(&turn_req.prompt, "EDIT_FILE:");
+    let browse_directive = extract_directive(&turn_req.prompt, "BROWSE:");
     let selected_cmd = select_cloud_command(
         thread,
         turn_req,
         &invocation,
         explicit_command,
-        edit_directive.is_some(),
+        edit_directive.is_some() || browse_directive.is_some(),
     );
 
     let mut guard_blocked = false;
@@ -1376,17 +1736,17 @@ async fn execute_cloud_sandbox_turn(
         interrupted = cmd_outcome.interrupted;
     }
 
-    if !guard_blocked
-        && !interrupted
-        && let Some(edit_spec) = edit_directive
-    {
-        apply_cloud_edit_directive(
+    if !guard_blocked && !interrupted {
+        run_cloud_post_command_directives(
             state,
             thread,
             sandbox_id,
             client,
             remote_cwd,
-            &edit_spec,
+            edit_directive.as_deref(),
+            browse_directive.as_deref(),
+            smortbox_url,
+            smortbox_api_key,
             produced_events,
         )
         .await?;
@@ -1423,6 +1783,45 @@ async fn execute_cloud_sandbox_turn(
         pending_approval_id,
         interrupted: false,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cloud_post_command_directives(
+    state: &AppState,
+    thread: &ThreadRecord,
+    sandbox_id: &str,
+    client: &SandboxClient,
+    remote_cwd: &str,
+    edit_directive: Option<&str>,
+    browse_directive: Option<&str>,
+    smortbox_url: Option<&str>,
+    smortbox_api_key: Option<&str>,
+    produced_events: &mut Vec<EventRecord>,
+) -> Result<(), ApiError> {
+    if let Some(edit_spec) = edit_directive {
+        apply_cloud_edit_directive(
+            state,
+            thread,
+            sandbox_id,
+            client,
+            remote_cwd,
+            edit_spec,
+            produced_events,
+        )
+        .await?;
+    }
+    if let Some(browse_spec) = browse_directive {
+        execute_browse_directive(
+            state,
+            thread,
+            browse_spec,
+            smortbox_url,
+            smortbox_api_key,
+            produced_events,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn emit_cloud_turn_header(
@@ -1464,7 +1863,7 @@ fn select_cloud_command(
     turn_req: &HarnessTurnRequest,
     invocation: &crate::harness::HarnessInvocation,
     explicit_command: Option<&str>,
-    has_edit_directive: bool,
+    has_non_shell_directive: bool,
 ) -> Option<(String, BTreeMap<String, String>)> {
     if let Some(cmd) = explicit_command
         .map(str::trim)
@@ -1472,9 +1871,9 @@ fn select_cloud_command(
         .map(ToOwned::to_owned)
         .or_else(|| extract_directive(&turn_req.prompt, "RUN_CMD:"))
     {
-        return Some((cmd, turn_req.extra_env.clone()));
+        return Some((cmd, build_safe_isolation_env(&turn_req.extra_env)));
     }
-    if has_edit_directive {
+    if has_non_shell_directive {
         return None;
     }
     if thread.harness == HarnessKind::Mock || turn_req.simulate_external {
@@ -3147,16 +3546,28 @@ async fn run_automation_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<AutomationRunResponse>, ApiError> {
-    let resp = execute_automation_once(&state, &id).await?;
+    let resp = execute_automation_once(&state, &id, AutomationTrigger::Manual).await?;
     Ok(Json(resp))
+}
+
+async fn list_automation_runs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ListAutomationRunsQuery>,
+) -> Result<Json<Vec<AutomationRunRecord>>, ApiError> {
+    let limit = query.limit.clamp(1, 500);
+    let runs = state.inner.store.list_automation_runs(&id, limit)?;
+    Ok(Json(runs))
 }
 
 async fn execute_automation_once(
     state: &AppState,
     automation_id: &str,
+    trigger: AutomationTrigger,
 ) -> Result<AutomationRunResponse, ApiError> {
     let auto = state.inner.store.get_automation(automation_id)?;
-    let thread = create_thread_internal(
+    let started_at = now_rfc3339();
+    let thread = match create_thread_internal(
         state,
         CreateThreadRequest {
             title: Some(format!("Automation: {}", auto.name)),
@@ -3178,9 +3589,25 @@ async fn execute_automation_once(
         None,
         false,
     )
-    .await?;
+    .await
+    {
+        Ok(thread) => thread,
+        Err(err) => {
+            let finished_at = now_rfc3339();
+            let _ = state.inner.store.insert_automation_run(&NewAutomationRunInput {
+                automation_id,
+                thread_id: None,
+                trigger,
+                status: AutomationRunStatus::Failed,
+                error: Some(&err.message),
+                started_at: &started_at,
+                finished_at: &finished_at,
+            });
+            return Err(err);
+        }
+    };
 
-    let prompt_res = execute_prompt_internal(
+    let prompt_res = match execute_prompt_internal(
         state,
         &thread.id,
         PromptRequest {
@@ -3193,14 +3620,41 @@ async fn execute_automation_once(
             smortbox_api_key: None,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let finished_at = now_rfc3339();
+            let _ = state.inner.store.insert_automation_run(&NewAutomationRunInput {
+                automation_id,
+                thread_id: Some(&thread.id),
+                trigger,
+                status: AutomationRunStatus::Failed,
+                error: Some(&err.message),
+                started_at: &started_at,
+                finished_at: &finished_at,
+            });
+            return Err(err);
+        }
+    };
 
+    let finished_at = now_rfc3339();
     let updated_auto = state.inner.store.record_automation_run(automation_id)?;
+    let run_record = state.inner.store.insert_automation_run(&NewAutomationRunInput {
+        automation_id,
+        thread_id: Some(&prompt_res.thread.id),
+        trigger,
+        status: AutomationRunStatus::Ok,
+        error: None,
+        started_at: &started_at,
+        finished_at: &finished_at,
+    })?;
 
     Ok(AutomationRunResponse {
         automation: updated_auto,
         thread: prompt_res.thread,
         events: prompt_res.events,
+        run: Some(run_record),
     })
 }
 
@@ -3239,6 +3693,523 @@ async fn git_verify(
         valid,
         fingerprint: state.inner.signer.fingerprint(),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Blood Browser Execution Helpers
+// ---------------------------------------------------------------------------
+
+enum BrowseRoute {
+    Sandbox {
+        sandbox_id: String,
+        client: SandboxClient,
+    },
+    Pool {
+        url: String,
+        token: Option<String>,
+    },
+}
+
+fn validate_browser_op(raw: &str) -> Result<String, ApiError> {
+    let op = raw.trim().to_ascii_lowercase();
+    if ALLOWED_BROWSER_OPS.contains(&op.as_str()) {
+        Ok(op)
+    } else {
+        Err(ApiError::bad_request(format!(
+            "unsupported Blood Browser operation `{op}`; allowed: {}",
+            ALLOWED_BROWSER_OPS.join(", ")
+        )))
+    }
+}
+
+fn validate_browser_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("browser url must not be empty"));
+    }
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        return Err(ApiError::bad_request(format!(
+            "browser url must start with http:// or https://: `{trimmed}`"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid browser url: `{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_browse_route(
+    state: &AppState,
+    thread: &ThreadRecord,
+    smortbox_url: Option<&str>,
+    smortbox_api_key: Option<&str>,
+) -> Result<BrowseRoute, ApiError> {
+    if thread.mode == ExecutionMode::Cloud
+        && let Some(sandbox_id) = thread.sandbox_id.clone()
+        && let Some(client) =
+            state.resolve_sandbox_client(Some(&thread.id), smortbox_url, smortbox_api_key)
+    {
+        return Ok(BrowseRoute::Sandbox { sandbox_id, client });
+    }
+    if let Some(url) = state.inner.blood_browser_url.clone() {
+        return Ok(BrowseRoute::Pool {
+            url,
+            token: state.inner.blood_browser_token.clone(),
+        });
+    }
+    Err(ApiError::service_unavailable(
+        "blood browser unavailable: configure --blood-browser-url (or SMORTBOX_BLOOD_BROWSER_URL) or run thread in cloud mode",
+    ))
+}
+
+fn build_browser_upstream_payload(
+    req: &ThreadBrowseRequest,
+    validated_url: Option<&str>,
+) -> Value {
+    let mut map = Map::new();
+    if let Some(url) = validated_url {
+        map.insert("url".to_owned(), Value::String(url.to_owned()));
+    }
+    if let Some(html) = &req.html {
+        map.insert("html".to_owned(), Value::String(html.clone()));
+    }
+    if let Some(spec) = &req.spec {
+        map.insert("spec".to_owned(), spec.clone());
+    }
+    if let Some(script) = &req.script {
+        map.insert("script".to_owned(), Value::String(script.clone()));
+    }
+    if let Some(selector) = &req.selector {
+        map.insert("selector".to_owned(), Value::String(selector.clone()));
+    }
+    Value::Object(map)
+}
+
+fn is_binary_browser_response(op: &str, content_type: &str, body: &[u8]) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.starts_with("image/")
+        || media_type == "application/pdf"
+        || media_type == "application/octet-stream"
+    {
+        return true;
+    }
+    if (op == "screenshot" || op == "pdf")
+        && !media_type.contains("json")
+        && !media_type.starts_with("text/")
+    {
+        return true;
+    }
+    std::str::from_utf8(body).is_err()
+}
+
+fn decode_browser_op_result(op: &str, raw: BrowserOpResult) -> (ThreadBrowseResponse, String) {
+    let bytes_len = raw.body.len();
+    let media_type = raw
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    if is_binary_browser_response(op, &raw.content_type, &raw.body) {
+        let encoded = BASE64_STANDARD.encode(&raw.body);
+        let preview = format!("captured {bytes_len} bytes ({})", raw.content_type);
+        let resp = ThreadBrowseResponse {
+            ok: true,
+            op: op.to_owned(),
+            content_type: raw.content_type,
+            content: None,
+            base64: Some(encoded),
+            bytes_len,
+        };
+        return (resp, preview);
+    }
+
+    let text = String::from_utf8_lossy(&raw.body).into_owned();
+    let content = if media_type == "application/json" || media_type.ends_with("+json") {
+        serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()))
+    } else {
+        Value::String(text.clone())
+    };
+    let preview = truncate_chars(&text, MAX_BROWSER_EVENT_OUTPUT_CHARS);
+    let resp = ThreadBrowseResponse {
+        ok: true,
+        op: op.to_owned(),
+        content_type: raw.content_type,
+        content: Some(content),
+        base64: None,
+        bytes_len,
+    };
+    (resp, preview)
+}
+
+async fn execute_thread_browse(
+    state: &AppState,
+    thread: &ThreadRecord,
+    req: &ThreadBrowseRequest,
+    mut produced_events: Option<&mut Vec<EventRecord>>,
+) -> Result<ThreadBrowseResponse, ApiError> {
+    let op = validate_browser_op(&req.op)?;
+    let validated_url = req
+        .url
+        .as_deref()
+        .map(validate_browser_url)
+        .transpose()?;
+
+    if op == "evaluate" && thread.computer_access == ComputerAccess::Off {
+        return Err(ApiError::forbidden(
+            "blood browser `evaluate` is blocked when thread computer_access is `off`",
+        ));
+    }
+
+    let route = resolve_browse_route(
+        state,
+        thread,
+        req.smortbox_url.as_deref(),
+        req.smortbox_api_key.as_deref(),
+    )?;
+    let (route_label, routed_sandbox_id) = match &route {
+        BrowseRoute::Sandbox { sandbox_id, .. } => ("sandbox", Some(sandbox_id.clone())),
+        BrowseRoute::Pool { .. } => ("pool", None),
+    };
+    let upstream_payload = build_browser_upstream_payload(req, validated_url.as_deref());
+
+    let call_ev = state.emit_persisted_event(
+        &thread.id,
+        "tool.call",
+        &json!({
+            "type": "tool_call",
+            "tool": "blood_browser",
+            "command": null,
+            "arguments": {
+                "op": op,
+                "url": validated_url,
+                "selector": req.selector,
+                "has_html": req.html.is_some(),
+                "has_script": req.script.is_some(),
+                "has_spec": req.spec.is_some(),
+                "route": route_label,
+                "sandbox_id": routed_sandbox_id,
+            },
+        }),
+    )?;
+    if let Some(buf) = produced_events.as_deref_mut() {
+        buf.push(call_ev);
+    }
+
+    let op_for_task = op.clone();
+    let upstream_res = tokio::task::spawn_blocking(move || match route {
+        BrowseRoute::Sandbox { sandbox_id, client } => {
+            client.browser_op(&sandbox_id, &op_for_task, &upstream_payload)
+        }
+        BrowseRoute::Pool { url, token } => {
+            call_blood_browser_pool(&url, token.as_deref(), &op_for_task, &upstream_payload)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("blood browser task panicked: {e}")))?;
+
+    let raw = match upstream_res {
+        Ok(raw) => raw,
+        Err(err) => {
+            let err_msg = err.to_string();
+            let fail_ev = state.emit_persisted_event(
+                &thread.id,
+                "tool.result",
+                &json!({
+                    "type": "tool_result",
+                    "tool": "blood_browser",
+                    "op": op,
+                    "ok": false,
+                    "output": err_msg,
+                    "sandbox_id": routed_sandbox_id,
+                }),
+            )?;
+            if let Some(buf) = produced_events.as_deref_mut() {
+                buf.push(fail_ev);
+            }
+            return Err(ApiError::from(err));
+        }
+    };
+
+    let (response, preview) = decode_browser_op_result(&op, raw);
+    let result_ev = state.emit_persisted_event(
+        &thread.id,
+        "tool.result",
+        &json!({
+            "type": "tool_result",
+            "tool": "blood_browser",
+            "op": response.op,
+            "ok": true,
+            "content_type": response.content_type,
+            "bytes_len": response.bytes_len,
+            "is_binary": response.base64.is_some(),
+            "output": preview,
+            "sandbox_id": routed_sandbox_id,
+        }),
+    )?;
+    if let Some(buf) = produced_events {
+        buf.push(result_ev);
+    }
+
+    Ok(response)
+}
+
+async fn execute_browse_directive(
+    state: &AppState,
+    thread: &ThreadRecord,
+    spec: &str,
+    smortbox_url: Option<&str>,
+    smortbox_api_key: Option<&str>,
+    produced_events: &mut Vec<EventRecord>,
+) -> Result<(), ApiError> {
+    let mut parts = spec.split_whitespace();
+    let Some(op_raw) = parts.next() else {
+        produced_events.push(state.emit_persisted_event(
+            &thread.id,
+            "tool.result",
+            &json!({
+                "type": "tool_result",
+                "tool": "blood_browser",
+                "ok": false,
+                "output": "malformed BROWSE directive: expected `BROWSE: <op> <url>`",
+            }),
+        )?);
+        return Ok(());
+    };
+    let url_raw = parts.collect::<Vec<_>>().join(" ");
+    let req = ThreadBrowseRequest {
+        op: op_raw.to_owned(),
+        url: (!url_raw.is_empty()).then_some(url_raw),
+        html: None,
+        spec: None,
+        script: None,
+        selector: None,
+        smortbox_url: smortbox_url.map(ToOwned::to_owned),
+        smortbox_api_key: smortbox_api_key.map(ToOwned::to_owned),
+    };
+
+    let events_before = produced_events.len();
+    match execute_thread_browse(state, thread, &req, Some(produced_events)).await {
+        Ok(resp) => {
+            produced_events.push(state.emit_persisted_event(
+                &thread.id,
+                "assistant.delta",
+                &json!({
+                    "type": "assistant_delta",
+                    "text": format!(
+                        "[blood_browser | op={}] fetched {} bytes ({})",
+                        resp.op, resp.bytes_len, resp.content_type
+                    ),
+                }),
+            )?);
+        }
+        Err(err) => {
+            let already_emitted_result = produced_events[events_before..]
+                .iter()
+                .any(|e| e.kind == "tool.result");
+            if !already_emitted_result {
+                produced_events.push(state.emit_persisted_event(
+                    &thread.id,
+                    "tool.result",
+                    &json!({
+                        "type": "tool_result",
+                        "tool": "blood_browser",
+                        "op": op_raw,
+                        "ok": false,
+                        "output": err.message,
+                    }),
+                )?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown Transcript Export Renderer
+// ---------------------------------------------------------------------------
+
+fn render_thread_markdown(
+    thread: &ThreadRecord,
+    events: &[EventRecord],
+    approvals: &[ApprovalRecord],
+    exported_at: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# {}\n", thread.title);
+    let _ = writeln!(out, "- **Thread ID:** `{}`", thread.id);
+    let _ = writeln!(
+        out,
+        "- **Harness:** {} (`{}`)",
+        thread.harness.display_name(),
+        thread.harness.as_str()
+    );
+    let _ = writeln!(out, "- **Model:** `{}`", thread.model);
+    let _ = writeln!(out, "- **Effort:** `{}`", thread.effort);
+    let _ = writeln!(out, "- **Mode:** `{}`", thread.mode);
+    let _ = writeln!(out, "- **State:** `{}`", thread.state);
+    let _ = writeln!(out, "- **Archived:** `{}`", thread.archived);
+    let _ = writeln!(out, "- **Computer Access:** `{}`", thread.computer_access);
+    let _ = writeln!(out, "- **Workspace:** `{}`", thread.workspace_path);
+    if let Some(branch) = &thread.git_branch {
+        let _ = writeln!(out, "- **Branch:** `{branch}`");
+    }
+    if let Some(sandbox_id) = &thread.sandbox_id {
+        let _ = writeln!(out, "- **Sandbox ID:** `{sandbox_id}`");
+    }
+    if let Some(env_name) = &thread.environment_name {
+        let _ = writeln!(out, "- **Environment:** `{env_name}`");
+    }
+    let _ = writeln!(out, "- **Created At:** `{}`", thread.created_at);
+    let _ = writeln!(out, "- **Updated At:** `{}`", thread.updated_at);
+    let _ = writeln!(out, "- **Exported At:** `{exported_at}`");
+
+    let _ = writeln!(out, "\n## Transcript\n");
+    if events.is_empty() {
+        let _ = writeln!(out, "_No recorded events._\n");
+    } else {
+        for ev in events {
+            render_event_markdown(&mut out, ev);
+        }
+    }
+
+    if !approvals.is_empty() {
+        let _ = writeln!(out, "## Command Guard Approvals\n");
+        for apr in approvals {
+            let _ = writeln!(
+                out,
+                "- `{}` [{}] `{}` — {}{}",
+                apr.id,
+                apr.status,
+                apr.command,
+                apr.reason,
+                apr.exit_code
+                    .map_or_else(String::new, |c| format!(" (exit code {c})"))
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    out
+}
+
+fn render_event_markdown(out: &mut String, ev: &EventRecord) {
+    let val = serde_json::from_str::<Value>(&ev.payload_json).unwrap_or(Value::Null);
+    match ev.kind.as_str() {
+        "user.prompt" => {
+            let prompt = val
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or(&ev.payload_json);
+            let _ = writeln!(out, "### [{}] User Prompt\n\n{prompt}\n", ev.created_at);
+        }
+        "assistant.delta" => {
+            let text = val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or(&ev.payload_json);
+            let _ = writeln!(out, "### [{}] Assistant\n\n{text}\n", ev.created_at);
+        }
+        "tool.call" => {
+            let tool = val.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            let cmd = val.get("command").and_then(Value::as_str);
+            let _ = writeln!(out, "### [{}] Tool Call: `{tool}`\n", ev.created_at);
+            if let Some(command) = cmd {
+                let _ = writeln!(out, "```sh\n{command}\n```\n");
+            } else if let Some(args) = val.get("arguments") {
+                let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
+                let _ = writeln!(out, "```json\n{pretty}\n```\n");
+            }
+        }
+        "tool.result" => {
+            let tool = val.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let status_label = if ok { "ok" } else { "failed" };
+            let output = val
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "### [{}] Tool Result: `{tool}` ({status_label})\n\n```\n{output}\n```\n",
+                ev.created_at
+            );
+        }
+        "guard.evaluated" | "guard.approval_required" | "guard.approved" | "guard.denied" => {
+            let cmd = val.get("command").and_then(Value::as_str).unwrap_or("");
+            let verdict = val
+                .get("decision")
+                .and_then(|d| d.get("verdict"))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("status").and_then(Value::as_str))
+                .unwrap_or(&ev.kind);
+            let reason = val
+                .get("decision")
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("reason").and_then(Value::as_str))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "### [{}] Command Guard (`{}`): `{verdict}`\n\n- **Command:** `{cmd}`\n- **Reason:** {reason}\n",
+                ev.created_at, ev.kind
+            );
+        }
+        "git.committed" => {
+            let sha = val.get("commit_sha").and_then(Value::as_str).unwrap_or("");
+            let branch = val.get("branch").and_then(Value::as_str).unwrap_or("");
+            let msg = val.get("message").and_then(Value::as_str).unwrap_or("");
+            let fp = val
+                .get("public_key_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let _ = writeln!(
+                out,
+                "### [{}] Git Commit `{sha}`\n\n- **Branch:** `{branch}`\n- **Message:** {msg}\n- **Signing Key:** `{fp}`\n",
+                ev.created_at
+            );
+        }
+        "file.edited" => {
+            let path = val.get("path").and_then(Value::as_str).unwrap_or("");
+            let summary = val.get("summary").and_then(Value::as_str).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "### [{}] File Edited: `{path}`\n\n{summary}\n",
+                ev.created_at
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "- `[{}]` **{}**: `{}`",
+                ev.created_at, ev.kind, ev.payload_json
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

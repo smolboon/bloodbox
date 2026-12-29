@@ -186,11 +186,19 @@ pub const STRIPPED_CONTROL_ENV_VARS: &[&str] = &[
     "SMORTBOX_ADMIN_TOKEN",
     "SMORTBOX_RUNNER_TOKEN",
     "SMORTBOX_API_TOKEN",
+    "SMORTBOX_BLOOD_BROWSER_TOKEN",
     "SMORTBOX_SIGNING_KEY",
     "SMORTBOX_SIGNING_KEY_PATH",
     "SMORTBOX_MASTER_KEY",
     "RUNNER_ADMIN_SECRET",
 ];
+
+/// Returns `true` when `kind` and `access` represent a trusted native harness
+/// eligible to receive an explicitly configured `SMORTBOX_BLOOD_BROWSER_TOKEN`.
+#[must_use]
+pub const fn is_trusted_browser_harness(kind: HarnessKind, access: ComputerAccess) -> bool {
+    !matches!(kind, HarnessKind::Mock) && !matches!(access, ComputerAccess::Off)
+}
 
 /// Concrete CLI invocation prepared for a harness turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -294,6 +302,21 @@ pub fn build_invocation(req: &HarnessTurnRequest) -> HarnessInvocation {
         "SMORTBOX_COMPUTER_ACCESS".to_owned(),
         req.computer_access.as_str().to_owned(),
     );
+
+    // Only forward `SMORTBOX_BLOOD_BROWSER_TOKEN` into explicitly trusted native harness
+    // child processes when a Blood Browser URL is also configured; never forward into mock
+    // harnesses, simulated runs, computer_access=off threads, or untrusted shell prompts.
+    if is_trusted_browser_harness(req.harness, req.computer_access)
+        && !req.simulate_external
+        && env_set.contains_key("SMORTBOX_BLOOD_BROWSER_URL")
+        && let Some(token) = req
+            .extra_env
+            .get("SMORTBOX_BLOOD_BROWSER_TOKEN")
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+    {
+        env_set.insert("SMORTBOX_BLOOD_BROWSER_TOKEN".to_owned(), token.to_owned());
+    }
 
     let env_remove = STRIPPED_CONTROL_ENV_VARS
         .iter()
@@ -609,6 +632,8 @@ where
 
     if let Some(edit_spec) = extract_directive(&req.prompt, "EDIT_FILE:") {
         handle_mock_edit_file(req, &edit_spec, emit).await;
+    } else if extract_directive(&req.prompt, "BROWSE:").is_some() {
+        // Executed asynchronously by the runner's Blood Browser router before turn completion.
     } else if !guard_blocked {
         emit(HarnessEvent::ToolCall {
             tool: "inspect_workspace".to_owned(),
@@ -971,4 +996,76 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(kind: HarnessKind, access: ComputerAccess, simulate: bool) -> HarnessTurnRequest {
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            "SMORTBOX_BLOOD_BROWSER_URL".to_owned(),
+            "http://127.0.0.1:9223".to_owned(),
+        );
+        extra_env.insert(
+            "SMORTBOX_BLOOD_BROWSER_TOKEN".to_owned(),
+            "secret-browser-tok".to_owned(),
+        );
+        HarnessTurnRequest {
+            thread_id: "thr_test".to_owned(),
+            harness: kind,
+            model: kind.default_model().to_owned(),
+            effort: "medium".to_owned(),
+            mode: "local".to_owned(),
+            prompt: "check docs".to_owned(),
+            workspace_path: PathBuf::from("."),
+            native_session_id: None,
+            computer_access: access,
+            extra_env,
+            simulate_external: simulate,
+        }
+    }
+
+    #[test]
+    fn injects_browser_url_but_gates_browser_token_to_trusted_harnesses() {
+        // Trusted native harness receives both URL and explicitly configured token.
+        let trusted = build_invocation(&sample_req(
+            HarnessKind::ClaudeCode,
+            ComputerAccess::Ask,
+            false,
+        ));
+        assert_eq!(
+            trusted.env_set.get("SMORTBOX_BLOOD_BROWSER_URL").map(String::as_str),
+            Some("http://127.0.0.1:9223")
+        );
+        assert_eq!(
+            trusted.env_set.get("SMORTBOX_BLOOD_BROWSER_TOKEN").map(String::as_str),
+            Some("secret-browser-tok")
+        );
+
+        // Mock harness, simulated external harness, and computer_access=off never receive token.
+        for req in [
+            sample_req(HarnessKind::Mock, ComputerAccess::Full, false),
+            sample_req(HarnessKind::ClaudeCode, ComputerAccess::Off, false),
+            sample_req(HarnessKind::Codex, ComputerAccess::Full, true),
+        ] {
+            let inv = build_invocation(&req);
+            assert_eq!(
+                inv.env_set.get("SMORTBOX_BLOOD_BROWSER_URL").map(String::as_str),
+                Some("http://127.0.0.1:9223")
+            );
+            assert!(!inv.env_set.contains_key("SMORTBOX_BLOOD_BROWSER_TOKEN"));
+            assert!(
+                inv.env_remove
+                    .iter()
+                    .any(|v| v == "SMORTBOX_BLOOD_BROWSER_TOKEN")
+            );
+        }
+
+        // Untrusted shell isolation env always strips SMORTBOX_BLOOD_BROWSER_TOKEN.
+        let req = sample_req(HarnessKind::ClaudeCode, ComputerAccess::Full, false);
+        let shell_env = build_safe_isolation_env(&req.extra_env);
+        assert!(!shell_env.contains_key("SMORTBOX_BLOOD_BROWSER_TOKEN"));
+    }
 }
