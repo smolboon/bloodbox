@@ -90,6 +90,24 @@ pub struct SandboxFileEntry {
     pub bytes: u64,
 }
 
+/// Snapshot metadata returned by `POST /v1/sandboxes/{id}/snapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxSnapshotInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub cpus: u32,
+    #[serde(default)]
+    pub memory_mb: u32,
+    #[serde(default)]
+    pub internet: bool,
+}
+
 /// Raw HTTP response returned by a Blood Browser operation (`POST /v1/sandboxes/{id}/browser/{op}`
 /// or `POST {blood_browser_url}/v1/{op}`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +143,17 @@ struct ForkBody {
     count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RestoreBody<'a> {
+    snapshot: &'a str,
 }
 
 /// Synchronous HTTP client for a live `smortbox` node server backed by `ureq`.
@@ -358,6 +387,46 @@ impl SandboxClient {
         let encoded_id = percent_encode_component(sandbox_id);
         let url = format!("{}/v1/sandboxes/{encoded_id}/resume", self.base_url);
         self.post_empty_json(&url)
+    }
+
+    /// Captures a live microVM snapshot of `sandbox_id` via `POST /v1/sandboxes/{id}/snapshot`.
+    ///
+    /// # Errors
+    /// Returns [`SandboxClientError`] if the HTTP request or JSON decoding fails.
+    pub fn create_snapshot(
+        &self,
+        sandbox_id: &str,
+        label: Option<&str>,
+    ) -> Result<SandboxSnapshotInfo, SandboxClientError> {
+        let encoded_id = percent_encode_component(sandbox_id);
+        let url = format!("{}/v1/sandboxes/{encoded_id}/snapshot", self.base_url);
+        let payload = SnapshotBody {
+            name: label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_sandbox_name),
+        };
+        self.post_json(&url, &payload, None)
+    }
+
+    /// Restores `sandbox_id` in place from `snapshot_id` via `POST /v1/sandboxes/{id}/restore`.
+    ///
+    /// # Errors
+    /// Returns [`SandboxClientError`] if `snapshot_id` is blank, the HTTP request fails, or decoding fails.
+    pub fn restore_snapshot(
+        &self,
+        sandbox_id: &str,
+        snapshot_id: &str,
+    ) -> Result<SandboxInfo, SandboxClientError> {
+        let trimmed = snapshot_id.trim();
+        if trimmed.is_empty() {
+            return Err(SandboxClientError::InvalidConfig(
+                "snapshot id must not be empty".to_owned(),
+            ));
+        }
+        let encoded_id = percent_encode_component(sandbox_id);
+        let url = format!("{}/v1/sandboxes/{encoded_id}/restore", self.base_url);
+        self.post_json(&url, &RestoreBody { snapshot: trimmed }, None)
     }
 
     /// Deletes `sandbox_id` via `DELETE /v1/sandboxes/{id}`.
