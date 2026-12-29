@@ -49,6 +49,7 @@ pub struct CockpitView {
     pub claim_code_focus: FocusHandle,
     pub browser_url_focus: FocusHandle,
     pub palette_focus: FocusHandle,
+    pub thread_search_focus: FocusHandle,
 }
 
 fn is_palette_shortcut(ks: &Keystroke) -> bool {
@@ -94,6 +95,7 @@ impl CockpitView {
             claim_code_focus: cx.focus_handle(),
             browser_url_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
+            thread_search_focus: cx.focus_handle(),
         }
     }
 
@@ -105,6 +107,7 @@ impl CockpitView {
             || self.claim_code_focus.is_focused(window)
             || self.browser_url_focus.is_focused(window)
             || self.palette_focus.is_focused(window)
+            || self.thread_search_focus.is_focused(window)
     }
 
     fn toggle_palette(&mut self, window: &mut Window) {
@@ -394,6 +397,44 @@ impl CockpitView {
         }
     }
 
+    fn handle_thread_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" | "return" => {
+                self.state.submit_thread_search();
+                cx.notify();
+            }
+            "backspace" => {
+                self.state.pop_thread_search_char();
+                cx.notify();
+            }
+            "escape" => {
+                if !self.state.thread_search_query.is_empty() {
+                    self.state.clear_thread_search();
+                } else {
+                    self.focus.focus(window);
+                    self.state.last_toast = "Exited thread search · shortcuts active".into();
+                }
+                cx.notify();
+            }
+            _ => {
+                if let Some(text) = key_down_text(&event.keystroke) {
+                    self.state.push_thread_search_text(&text);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn pill_button(
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
@@ -435,7 +476,7 @@ impl CockpitView {
             .child(label.into())
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut env_row = div().w_full().flex().flex_row().gap(px(4.0)).flex_shrink_0();
         for env in Environment::ALL {
             let active = self.state.active_env == env;
@@ -472,7 +513,7 @@ impl CockpitView {
                 div()
                     .id("new-thread")
                     .flex_1()
-                    .h(px(32.0))
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -492,7 +533,7 @@ impl CockpitView {
                 div()
                     .id("zerg-swarm")
                     .w(px(88.0))
-                    .h(px(32.0))
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -510,17 +551,96 @@ impl CockpitView {
                     .child("Zerg 3x"),
             );
 
-        // Keep up to 8 visible threads, always including the active thread.
+        let search_focused = self.thread_search_focus.is_focused(window);
+        let search_visible = self.state.redact(&self.state.thread_search_query);
+        let search_display = if search_visible.is_empty() && !search_focused {
+            "Search threads...".to_string()
+        } else if search_focused {
+            format!("{search_visible}▌")
+        } else {
+            search_visible.clone()
+        };
+        let search_text_color = if search_visible.is_empty() && !search_focused {
+            TEXT_MUTED
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let search_row = div()
+            .w_full()
+            .h(px(28.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("thread-search-input")
+                    .flex_1()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .bg(rgb(BG_OBSIDIAN))
+                    .border_1()
+                    .border_color(rgb(if search_focused {
+                        ACCENT_LIME
+                    } else {
+                        BORDER_SUBTLE
+                    }))
+                    .rounded(px(4.0))
+                    .text_color(rgb(search_text_color))
+                    .text_size(px(11.0))
+                    .overflow_hidden()
+                    .track_focus(&self.thread_search_focus)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.thread_search_focus.focus(window);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        view.handle_thread_search_key_down(event, window, cx);
+                    }))
+                    .child(search_display),
+            )
+            .child(
+                Self::pill_button(
+                    "toggle-archived-btn",
+                    if self.state.show_archived_threads {
+                        "Archived: ON"
+                    } else {
+                        "Archived"
+                    },
+                    self.state.show_archived_threads,
+                    ACCENT_AMBER,
+                )
+                .h(px(28.0))
+                .px(px(8.0))
+                .text_size(px(10.0))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.state.toggle_show_archived_threads();
+                    cx.notify();
+                })),
+            );
+
+        let active_archived = self.state.active_thread().archived;
+        let visible_indices = self.state.visible_thread_indices();
+        let visible_total = visible_indices.len();
         let total = self.state.threads.len();
         let max_visible = 8usize;
-        let start = if total <= max_visible {
+        let active_pos = visible_indices
+            .iter()
+            .position(|&idx| idx == self.state.active_thread_idx)
+            .unwrap_or(0);
+        let start = if visible_total <= max_visible {
             0
-        } else if self.state.active_thread_idx >= max_visible {
-            (self.state.active_thread_idx + 1).saturating_sub(max_visible)
+        } else if active_pos >= max_visible {
+            (active_pos + 1).saturating_sub(max_visible)
         } else {
             0
         };
-        let end = (start + max_visible).min(total);
+        let end = (start + max_visible).min(visible_total);
 
         let mut thread_list = div()
             .w_full()
@@ -530,79 +650,115 @@ impl CockpitView {
             .gap(px(6.0))
             .overflow_hidden();
 
-        for idx in start..end {
-            let thread = &self.state.threads[idx];
-            let selected = idx == self.state.active_thread_idx;
-            let mode_color = match thread.mode {
-                ExecutionMode::Cloud => ACCENT_CYAN,
-                ExecutionMode::Worktree => ACCENT_LIME,
-                ExecutionMode::Local => TEXT_MUTED,
-            };
-            let title = self.state.redact(&thread.title);
-            let status_dot = if thread.running { "RUN" } else { "IDLE" };
-            let status_color = if thread.running {
-                ACCENT_LIME
-            } else {
-                TEXT_DIM
-            };
-
+        if visible_indices.is_empty() {
             thread_list = thread_list.child(
                 div()
-                    .id(format!("thread-{idx}"))
                     .w_full()
-                    .h(px(62.0))
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .bg(rgb(if selected { BG_ELEVATED } else { BG_CARD }))
+                    .p(px(10.0))
+                    .bg(rgb(BG_CARD))
                     .border_1()
-                    .border_color(rgb(if selected { ACCENT_LIME } else { BORDER_SUBTLE }))
+                    .border_color(rgb(BORDER_SUBTLE))
                     .rounded_md()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.state.select_thread(idx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_size(px(12.0))
-                            .overflow_hidden()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(Self::badge(thread.mode.badge(), mode_color, BG_OBSIDIAN))
-                                    .child(Self::badge(
-                                        thread.harness.short_badge(),
-                                        ACCENT_CYAN,
-                                        BG_OBSIDIAN,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(status_color))
-                                    .text_size(px(10.0))
-                                    .child(status_dot),
-                            ),
-                    ),
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(11.0))
+                    .child("No matching threads"),
             );
+        } else {
+            for &idx in &visible_indices[start..end] {
+                let thread = &self.state.threads[idx];
+                let selected = idx == self.state.active_thread_idx;
+                let mode_color = match thread.mode {
+                    ExecutionMode::Cloud => ACCENT_CYAN,
+                    ExecutionMode::Worktree => ACCENT_LIME,
+                    ExecutionMode::Local => TEXT_MUTED,
+                };
+                let title = self.state.redact(&thread.title);
+                let status_dot = if thread.archived {
+                    "ARCH"
+                } else if thread.running {
+                    "RUN"
+                } else {
+                    "IDLE"
+                };
+                let status_color = if thread.archived {
+                    ACCENT_AMBER
+                } else if thread.running {
+                    ACCENT_LIME
+                } else {
+                    TEXT_DIM
+                };
+
+                let mut badges = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(Self::badge(thread.mode.badge(), mode_color, BG_OBSIDIAN))
+                    .child(Self::badge(
+                        thread.harness.short_badge(),
+                        ACCENT_CYAN,
+                        BG_OBSIDIAN,
+                    ));
+                if thread.archived {
+                    badges = badges.child(Self::badge("ARCHIVED", ACCENT_AMBER, BG_OBSIDIAN));
+                }
+
+                thread_list = thread_list.child(
+                    div()
+                        .id(format!("thread-{idx}"))
+                        .w_full()
+                        .h(px(62.0))
+                        .p(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .bg(rgb(if selected { BG_ELEVATED } else { BG_CARD }))
+                        .border_1()
+                        .border_color(rgb(if selected { ACCENT_LIME } else { BORDER_SUBTLE }))
+                        .rounded_md()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.state.select_thread(idx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_color(rgb(if thread.archived {
+                                    TEXT_MUTED
+                                } else {
+                                    TEXT_PRIMARY
+                                }))
+                                .text_size(px(12.0))
+                                .overflow_hidden()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(badges)
+                                .child(
+                                    div()
+                                        .text_color(rgb(status_color))
+                                        .text_size(px(10.0))
+                                        .child(status_dot),
+                                ),
+                        ),
+                );
+            }
         }
+
+        let threads_label = if visible_total == total {
+            format!("THREADS ({total})")
+        } else {
+            format!("THREADS ({visible_total}/{total})")
+        };
 
         div()
             .w(px(276.0))
@@ -613,7 +769,7 @@ impl CockpitView {
             .border_1()
             .border_color(rgb(BORDER_SUBTLE))
             .p(px(12.0))
-            .gap(px(10.0))
+            .gap(px(8.0))
             .flex_shrink_0()
             .overflow_hidden()
             .child(
@@ -634,6 +790,7 @@ impl CockpitView {
             )
             .child(env_row)
             .child(actions_row)
+            .child(search_row)
             .child(
                 div()
                     .w_full()
@@ -641,18 +798,46 @@ impl CockpitView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.0))
                     .flex_shrink_0()
                     .child(
                         div()
                             .text_color(rgb(TEXT_DIM))
                             .text_size(px(11.0))
-                            .child(format!("THREADS ({total})")),
+                            .child(threads_label),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_DIM))
-                            .text_size(px(10.0))
-                            .child(self.state.active_env.region()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                Self::pill_button(
+                                    "archive-thread-btn",
+                                    if active_archived {
+                                        "Unarchive"
+                                    } else {
+                                        "Archive"
+                                    },
+                                    active_archived,
+                                    ACCENT_AMBER,
+                                )
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .text_size(px(10.0))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.state.toggle_active_thread_archived();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .text_size(px(10.0))
+                                    .child(self.state.active_env.region()),
+                            ),
                     ),
             )
             .child(thread_list)
@@ -1111,6 +1296,98 @@ impl CockpitView {
         }
     }
 
+    fn render_checkpoint_fork_bar(&self, cx: &mut Context<Self>) -> Div {
+        let count = self.state.checkpoints.len();
+        let latest = self.state.checkpoints.last();
+        let latest_text = latest
+            .map(|c| format!("{} · {}", c.id, self.state.redact(&c.label)))
+            .unwrap_or_else(|| "No checkpoints saved yet".to_string());
+        let latest_kind = latest
+            .map(|c| c.kind.to_ascii_uppercase())
+            .unwrap_or_else(|| "NONE".to_string());
+
+        div()
+            .id("checkpoint-fork-bar")
+            .w_full()
+            .h(px(36.0))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .bg(rgb(BG_CARD))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_md()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(Self::badge(
+                        format!("CHECKPOINTS ({count})"),
+                        ACCENT_LIME,
+                        BG_OBSIDIAN,
+                    ))
+                    .child(Self::badge(latest_kind, ACCENT_CYAN, BG_OBSIDIAN))
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_MUTED))
+                            .text_size(px(11.0))
+                            .overflow_hidden()
+                            .child(latest_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        Self::pill_button("checkpoint-save-btn", "Checkpoint", true, ACCENT_LIME)
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.save_active_thread_checkpoint();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Self::pill_button("checkpoint-restore-btn", "Restore", false, ACCENT_AMBER)
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .text_size(px(11.0))
+                            .border_color(rgb(ACCENT_AMBER))
+                            .text_color(rgb(ACCENT_AMBER))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.restore_latest_checkpoint();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Self::pill_button("thread-fork-btn", "Fork", false, ACCENT_CYAN)
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .text_size(px(11.0))
+                            .border_color(rgb(ACCENT_CYAN))
+                            .text_color(rgb(ACCENT_CYAN))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.state.fork_active_thread();
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     fn render_chat_tab(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let thread = self.state.active_thread();
         let total_msgs = thread.messages.len();
@@ -1317,8 +1594,9 @@ impl CockpitView {
             .flex_col()
             .flex_1()
             .h_full()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .overflow_hidden()
+            .child(self.render_checkpoint_fork_bar(cx))
             .child(msg_list)
             .child(composer);
 
@@ -2001,6 +2279,7 @@ impl CockpitView {
                             ),
                     ),
             )
+            .child(self.render_checkpoint_fork_bar(cx))
             .child(commit_input_bar)
             .when_some(self.state.last_export_preview.clone(), |el, preview| {
                 let first_line = preview
@@ -2607,6 +2886,190 @@ impl CockpitView {
             )
     }
 
+    fn render_cluster_metrics_strip(&self) -> Div {
+        let m = &self.state.cluster_metrics;
+        let service_pill = |name: &str, up: bool, requests: u64| {
+            let color = if up { ACCENT_LIME } else { ACCENT_ROSE };
+            let status = if up { "UP" } else { "DOWN" };
+            div()
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .bg(rgb(BG_OBSIDIAN))
+                .border_1()
+                .border_color(rgb(color))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_color(rgb(color))
+                        .text_size(px(10.0))
+                        .child(format!("{name}: {status}")),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(TEXT_MUTED))
+                        .text_size(px(10.0))
+                        .child(format!("{requests} req")),
+                )
+        };
+
+        div()
+            .id("cluster-metrics-strip")
+            .w_full()
+            .h(px(34.0))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .bg(rgb(BG_CARD))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_md()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(Self::badge("CLUSTER METRICS", ACCENT_CYAN, BG_OBSIDIAN))
+                    .child(service_pill("Node", m.node_up, m.node_requests))
+                    .child(service_pill("Cloud", m.cloud_up, m.cloud_requests))
+                    .child(service_pill("Runner", m.runner_up, m.runner_requests)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(10.0))
+                    .flex_shrink_0()
+                    .child("Prometheus /metrics · 3-service mesh"),
+            )
+    }
+
+    fn render_cloud_templates_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut cards_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .flex_1()
+            .overflow_hidden();
+
+        for (idx, tpl) in self.state.cloud_templates.iter().enumerate().take(3) {
+            let mut title_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_size(px(11.0))
+                        .overflow_hidden()
+                        .child(self.state.redact(&tpl.name)),
+                );
+            if tpl.blood_browser {
+                title_row = title_row.child(Self::badge("BLOOD BROWSER", ACCENT_LIME, BG_OBSIDIAN));
+            }
+
+            cards_row = cards_row.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .child(title_row)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_size(px(10.0))
+                                    .overflow_hidden()
+                                    .child(format!(
+                                        "{} · {} vCPU · {} MB",
+                                        tpl.image, tpl.cpus, tpl.memory_mb
+                                    )),
+                            )
+                            .child(
+                                Self::pill_button(
+                                    format!("template-launch-{idx}"),
+                                    "Launch",
+                                    true,
+                                    ACCENT_LIME,
+                                )
+                                .h(px(22.0))
+                                .px(px(9.0))
+                                .text_size(px(10.0))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.state.launch_cloud_template(idx);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .id("cloud-templates-panel")
+            .w_full()
+            .h(px(102.0))
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .bg(rgb(BG_PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_md()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_color(rgb(ACCENT_LIME))
+                            .text_size(px(11.0))
+                            .child(format!(
+                                "CLOUD TEMPLATES QUICK-LAUNCH ({})",
+                                self.state.cloud_templates.len()
+                            )),
+                    )
+                    .child(Self::badge("POST /v1/sandboxes", ACCENT_CYAN, BG_OBSIDIAN)),
+            )
+            .child(cards_row)
+    }
+
     fn render_fleet_tab(&self, cx: &mut Context<Self>) -> Div {
         let selected = self.state.selected_sandbox();
         let pause_label = match selected.state {
@@ -2765,9 +3228,11 @@ impl CockpitView {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .overflow_hidden()
             .child(header)
+            .child(self.render_cluster_metrics_strip())
+            .child(self.render_cloud_templates_panel(cx))
             .child(list)
     }
 
@@ -2878,6 +3343,128 @@ impl CockpitView {
             );
         }
 
+        let mut runs_panel = div()
+            .id("automation-runs-panel")
+            .w_full()
+            .h(px(250.0))
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .bg(rgb(BG_PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_md()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_color(rgb(ACCENT_CYAN))
+                            .text_size(px(12.0))
+                            .child(format!(
+                                "AUTOMATION RUN HISTORY · {} ({})",
+                                selected.name,
+                                self.state.automation_runs.len()
+                            )),
+                    )
+                    .child(Self::badge(
+                        format!("GET /v1/automations/{}/runs", selected.id),
+                        TEXT_MUTED,
+                        BG_OBSIDIAN,
+                    )),
+            );
+
+        if self.state.automation_runs.is_empty() {
+            runs_panel = runs_panel.child(
+                div()
+                    .p(px(8.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(11.0))
+                    .child("No execution runs recorded yet. Click Run Now to trigger."),
+            );
+        } else {
+            for (idx, run) in self.state.automation_runs.iter().enumerate().take(6) {
+                let trigger_color = if run.trigger.eq_ignore_ascii_case("manual") {
+                    ACCENT_CYAN
+                } else {
+                    TEXT_MUTED
+                };
+                let is_ok = run.status.eq_ignore_ascii_case("ok")
+                    || run.status.to_ascii_lowercase().contains("pass");
+                let status_color = if is_ok { ACCENT_LIME } else { ACCENT_ROSE };
+                let detail = match run.error.as_deref() {
+                    Some(err) if !err.trim().is_empty() => {
+                        format!("{} · err: {}", run.id, self.state.redact(err))
+                    }
+                    _ => format!("{} ({})", run.id, run.automation_id),
+                };
+
+                runs_panel = runs_panel.child(
+                    div()
+                        .id(format!("automation-run-{idx}"))
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .bg(rgb(BG_CARD))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(Self::badge(
+                                    run.trigger.clone(),
+                                    trigger_color,
+                                    BG_OBSIDIAN,
+                                ))
+                                .child(Self::badge(
+                                    run.status.clone(),
+                                    status_color,
+                                    BG_OBSIDIAN,
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(rgb(if is_ok {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            ACCENT_ROSE
+                                        }))
+                                        .text_size(px(11.0))
+                                        .overflow_hidden()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_DIM))
+                                .text_size(px(10.0))
+                                .flex_shrink_0()
+                                .child(run.started_at.clone()),
+                        ),
+                );
+            }
+        }
+
         div()
             .w_full()
             .h_full()
@@ -2887,6 +3474,7 @@ impl CockpitView {
             .overflow_hidden()
             .child(header)
             .child(list)
+            .child(runs_panel)
     }
 
     fn render_cloud_tab(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -3277,11 +3865,13 @@ impl CockpitView {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .overflow_hidden()
             .child(org_header)
+            .child(self.render_cluster_metrics_strip())
             .child(ssh_strip)
-            .child(claim_bar);
+            .child(claim_bar)
+            .child(self.render_cloud_templates_panel(cx));
 
         if let Some(ref status) = self.state.last_claim_status {
             root = root.child(
@@ -3828,7 +4418,7 @@ impl Render for CockpitView {
                     .flex_row()
                     .flex_1()
                     .overflow_hidden()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(window, cx))
                     .child(
                         div()
                             .flex()

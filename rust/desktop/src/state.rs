@@ -424,6 +424,10 @@ pub enum PaletteAction {
     MintCdpToken,
     MintSshToken,
     ExportThreadMarkdown,
+    SaveCheckpoint,
+    RestoreCheckpoint,
+    ForkThread,
+    ToggleArchivedThreads,
     RefreshLive,
     NewThread,
     SwitchTab(WorkspaceTab),
@@ -460,6 +464,8 @@ pub struct Thread {
     pub harness: Harness,
     pub sandbox_id: Option<String>,
     pub running: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub ssh_signed: bool,
     pub last_commit: Option<String>,
     #[serde(default)]
@@ -468,6 +474,53 @@ pub struct Thread {
     pub side_chat: Vec<SideChatMessage>,
     pub terminal_logs: Vec<String>,
     pub diffs: Vec<DiffEntry>,
+}
+
+#[allow(dead_code)]
+pub type ThreadSummary = Thread;
+
+/// Point-in-time checkpoint summary for a thread (`GET/POST /v1/threads/{id}/checkpoints`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub created_at: String,
+}
+
+/// Execution history record for an automation loop (`GET /v1/automations/{id}/runs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRunSummary {
+    pub id: String,
+    pub automation_id: String,
+    pub trigger: String,
+    pub status: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Live 3-service Prometheus cluster health & HTTP request counters (`GET /metrics`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMetricsSummary {
+    pub node_up: bool,
+    pub cloud_up: bool,
+    pub runner_up: bool,
+    pub node_requests: u64,
+    pub cloud_requests: u64,
+    pub runner_requests: u64,
+}
+
+/// Cloud sandbox launch template (`GET /v1/templates`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateSummary {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    #[serde(default)]
+    pub blood_browser: bool,
 }
 
 /// Firecracker microVM template.
@@ -752,6 +805,8 @@ struct RemoteThread {
     #[serde(default)]
     running: Option<bool>,
     #[serde(default)]
+    archived: bool,
+    #[serde(default)]
     ssh_signed: Option<bool>,
     #[serde(default)]
     messages: Vec<ChatMessage>,
@@ -815,6 +870,7 @@ impl RemoteThread {
             harness,
             sandbox_id: self.sandbox_id,
             running,
+            archived: self.archived,
             ssh_signed: self.ssh_signed.unwrap_or(true),
             last_commit: None,
             last_commit_message: None,
@@ -1112,6 +1168,23 @@ impl SmortboxClient {
             .map_err(|err| err.to_string())
     }
 
+    fn patch_json(&self, url: &str, payload: &Value) -> Result<String, String> {
+        let agent = Self::build_agent(url);
+        let body = payload.to_string();
+        let mut req = agent.patch(url).header("Content-Type", "application/json");
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", &auth);
+        }
+        if let Some(key) = self.config.api_key.as_deref() {
+            req = req.header("X-API-Key", key);
+        }
+        let response = req.send(&body).map_err(|err| err.to_string())?;
+        response
+            .into_body()
+            .read_to_string()
+            .map_err(|err| err.to_string())
+    }
+
     fn delete_string(&self, url: &str) -> Result<String, String> {
         let agent = Self::build_agent(url);
         let mut req = agent.delete(url);
@@ -1205,11 +1278,21 @@ impl SmortboxClient {
         Ok((content_type, buf))
     }
 
+    #[allow(dead_code)]
     pub fn fetch_threads(&self) -> Result<Vec<Thread>, String> {
+        self.fetch_threads_filtered(false)
+    }
+
+    pub fn fetch_threads_filtered(&self, include_archived: bool) -> Result<Vec<Thread>, String> {
         let Some(base) = self.runner_url() else {
             return Err("no runner URL configured".into());
         };
-        let text = self.get_string(&format!("{base}/v1/threads"))?;
+        let url = if include_archived {
+            format!("{base}/v1/threads?include_archived=true")
+        } else {
+            format!("{base}/v1/threads")
+        };
+        let text = self.get_string(&url)?;
         let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
         let arr = if parsed.is_array() {
             parsed
@@ -1221,6 +1304,164 @@ impl SmortboxClient {
         let remote: Vec<RemoteThread> =
             serde_json::from_value(arr).map_err(|err| err.to_string())?;
         Ok(remote.into_iter().map(RemoteThread::into_thread).collect())
+    }
+
+    pub fn search_threads(
+        &self,
+        query: &str,
+        include_archived: bool,
+    ) -> Result<Vec<Thread>, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let encoded_q = percent_encode_query_component(query.trim());
+        let url = if include_archived {
+            format!("{base}/v1/threads/search?q={encoded_q}&include_archived=true")
+        } else {
+            format!("{base}/v1/threads/search?q={encoded_q}")
+        };
+        let text = self.get_string(&url)?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let items = if let Some(arr) = parsed.as_array() {
+            arr.clone()
+        } else if let Some(arr) = parsed
+            .get("hits")
+            .or_else(|| parsed.get("results"))
+            .or_else(|| parsed.get("threads"))
+            .and_then(Value::as_array)
+        {
+            arr.clone()
+        } else {
+            return Err("unexpected /v1/threads/search payload".into());
+        };
+
+        let mut threads = Vec::with_capacity(items.len());
+        for item in items {
+            let candidate = item.get("thread").cloned().unwrap_or(item);
+            if let Ok(remote) = serde_json::from_value::<RemoteThread>(candidate) {
+                threads.push(remote.into_thread());
+            }
+        }
+        Ok(threads)
+    }
+
+    pub fn patch_thread_archived(&self, thread_id: &str, archived: bool) -> Result<bool, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let payload = json!({ "archived": archived });
+        let text = self.patch_json(&format!("{base}/v1/threads/{thread_id}"), &payload)?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            if let Some(val) = parsed.get("archived").and_then(Value::as_bool) {
+                return Ok(val);
+            }
+        }
+        Ok(archived)
+    }
+
+    pub fn fetch_thread_checkpoints(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<CheckpointSummary>, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let text = self.get_string(&format!("{base}/v1/threads/{thread_id}/checkpoints"))?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let items = if let Some(arr) = parsed.as_array() {
+            arr.clone()
+        } else if let Some(arr) = parsed
+            .get("checkpoints")
+            .or_else(|| parsed.get("items"))
+            .and_then(Value::as_array)
+        {
+            arr.clone()
+        } else {
+            return Err("unexpected /checkpoints payload".into());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(ckpt) = parse_checkpoint_value(&item) {
+                out.push(ckpt);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_thread_checkpoint(
+        &self,
+        thread_id: &str,
+        label: &str,
+    ) -> Result<CheckpointSummary, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let payload = json!({
+            "label": label,
+            "kind": "manual",
+        });
+        let text = self.post_json(
+            &format!("{base}/v1/threads/{thread_id}/checkpoints"),
+            &payload,
+        )?;
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        let inner = parsed.get("checkpoint").unwrap_or(&parsed);
+        if let Some(ckpt) = parse_checkpoint_value(inner) {
+            return Ok(ckpt);
+        }
+        Ok(CheckpointSummary {
+            id: format!("ckpt-live-{}", thread_id),
+            label: label.to_string(),
+            kind: "manual".into(),
+            created_at: "just now".into(),
+        })
+    }
+
+    pub fn restore_thread_checkpoint(
+        &self,
+        thread_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<String, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let text = self.post_json(
+            &format!("{base}/v1/threads/{thread_id}/checkpoints/{checkpoint_id}/restore"),
+            &json!({}),
+        )?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            if let Some(msg) = parsed
+                .get("summary")
+                .or_else(|| parsed.get("message"))
+                .or_else(|| parsed.get("status"))
+                .and_then(Value::as_str)
+            {
+                return Ok(msg.to_string());
+            }
+            if let Some(files) = parsed.get("files_restored").and_then(Value::as_u64) {
+                return Ok(format!(
+                    "Restored checkpoint {checkpoint_id} ({files} files restored)"
+                ));
+            }
+        }
+        Ok(format!("Restored checkpoint {checkpoint_id}"))
+    }
+
+    pub fn fork_thread(&self, thread_id: &str, title: &str) -> Result<Thread, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let payload = json!({ "title": title });
+        let text = self.post_json(&format!("{base}/v1/threads/{thread_id}/fork"), &payload)?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let candidate = parsed
+            .get("thread")
+            .or_else(|| parsed.get("forked_thread"))
+            .cloned()
+            .unwrap_or(parsed);
+        let remote: RemoteThread =
+            serde_json::from_value(candidate).map_err(|err| err.to_string())?;
+        Ok(remote.into_thread())
     }
 
     pub fn fetch_thread_events(&self, thread_id: &str) -> Result<Vec<ChatMessage>, String> {
@@ -1652,6 +1893,71 @@ impl SmortboxClient {
             .into_iter()
             .map(RemoteAutomation::into_loop)
             .collect())
+    }
+
+    pub fn fetch_automation_runs(
+        &self,
+        automation_id: &str,
+    ) -> Result<Vec<AutomationRunSummary>, String> {
+        let Some(base) = self.runner_url() else {
+            return Err("no runner URL configured".into());
+        };
+        let text = self.get_string(&format!("{base}/v1/automations/{automation_id}/runs"))?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let items = if let Some(arr) = parsed.as_array() {
+            arr.clone()
+        } else if let Some(arr) = parsed
+            .get("runs")
+            .or_else(|| parsed.get("items"))
+            .and_then(Value::as_array)
+        {
+            arr.clone()
+        } else {
+            return Err("unexpected /automations/{id}/runs payload".into());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("run-{idx:02}"));
+            let auto_id = item
+                .get("automation_id")
+                .and_then(Value::as_str)
+                .unwrap_or(automation_id)
+                .to_string();
+            let trigger = item
+                .get("trigger")
+                .and_then(Value::as_str)
+                .unwrap_or("manual")
+                .to_string();
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("ok")
+                .to_string();
+            let started_at = item
+                .get("started_at")
+                .or_else(|| item.get("created_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("live")
+                .to_string();
+            let error = item
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            out.push(AutomationRunSummary {
+                id,
+                automation_id: auto_id,
+                trigger,
+                status,
+                started_at,
+                error,
+            });
+        }
+        Ok(out)
     }
 
     pub fn run_automation(&self, automation_id: &str) -> Result<AutomationRunUpdate, String> {
@@ -2356,6 +2662,260 @@ impl SmortboxClient {
             },
             used_cloud,
         ))
+    }
+    // -----------------------------------------------------------------------
+    // 3-Service Cluster Prometheus Metrics & Cloud Sandbox Templates
+    // -----------------------------------------------------------------------
+
+    pub fn fetch_cluster_metrics(&self) -> Option<ClusterMetricsSummary> {
+        let mut any_ok = false;
+
+        let (node_up, node_requests) = match self.config.cloud_url.as_deref() {
+            Some(base) => match self.get_string(&format!("{base}/metrics")) {
+                Ok(text) => {
+                    any_ok = true;
+                    (true, parse_prometheus_requests_total(&text))
+                }
+                Err(_) => (false, 0),
+            },
+            None => (false, 0),
+        };
+
+        let (cloud_up, cloud_requests) = match self.config.cloud_control_url.as_deref() {
+            Some(base) => match self.get_cloud_string(&format!("{base}/metrics")) {
+                Ok(text) => {
+                    any_ok = true;
+                    (true, parse_prometheus_requests_total(&text))
+                }
+                Err(_) => (false, 0),
+            },
+            None => (false, 0),
+        };
+
+        let (runner_up, runner_requests) = match self.config.runner_url.as_deref() {
+            Some(base) => match self.get_string(&format!("{base}/metrics")) {
+                Ok(text) => {
+                    any_ok = true;
+                    (true, parse_prometheus_requests_total(&text))
+                }
+                Err(_) => (false, 0),
+            },
+            None => (false, 0),
+        };
+
+        if any_ok {
+            Some(ClusterMetricsSummary {
+                node_up,
+                cloud_up,
+                runner_up,
+                node_requests,
+                cloud_requests,
+                runner_requests,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn fetch_cloud_templates(&self) -> Result<(Vec<TemplateSummary>, bool), String> {
+        let (text, used_cloud) = if let Some(cloud_base) = self.cloud_control_url() {
+            (
+                self.get_cloud_string(&format!("{cloud_base}/v1/templates"))?,
+                true,
+            )
+        } else if let Some(node_base) = self.sandbox_url() {
+            (self.get_string(&format!("{node_base}/v1/templates"))?, false)
+        } else {
+            return Err("no cloud or node URL configured".into());
+        };
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+        let arr = if parsed.is_array() {
+            parsed
+        } else if let Some(inner) = parsed
+            .get("templates")
+            .or_else(|| parsed.get("items"))
+        {
+            inner.clone()
+        } else {
+            return Err("unexpected /v1/templates payload".into());
+        };
+        let items = arr
+            .as_array()
+            .ok_or_else(|| "templates payload is not an array".to_string())?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("tpl-unknown")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let image = item
+                .get("image")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_string();
+            let cpus = item
+                .get("cpus")
+                .or_else(|| item.get("vcpu"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2) as u32;
+            let memory_mb = item
+                .get("memory_mb")
+                .or_else(|| item.get("ram_mb"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2048) as u32;
+            let blood_browser = item
+                .get("blood_browser")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| image.to_ascii_lowercase().contains("browser"));
+            out.push(TemplateSummary {
+                id,
+                name,
+                image,
+                cpus,
+                memory_mb,
+                blood_browser,
+            });
+        }
+        Ok((out, used_cloud))
+    }
+
+    pub fn launch_template_sandbox(
+        &self,
+        template_id: &str,
+    ) -> Result<(Option<SandboxVm>, bool), String> {
+        let payload = json!({ "template_id": template_id });
+        let (text, used_cloud) = if let Some(cloud_base) = self.cloud_control_url() {
+            (
+                self.post_cloud_json(&format!("{cloud_base}/v1/sandboxes"), &payload)?,
+                true,
+            )
+        } else if let Some(node_base) = self.sandbox_url() {
+            (
+                self.post_json(&format!("{node_base}/v1/sandboxes"), &payload)?,
+                false,
+            )
+        } else {
+            return Err("no cloud or node URL configured".into());
+        };
+        if let Ok(single) = serde_json::from_str::<RemoteSandbox>(&text) {
+            return Ok((Some(single.into_vm()), used_cloud));
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            if let Some(sbx_val) = parsed.get("sandbox") {
+                if let Ok(single) = serde_json::from_value::<RemoteSandbox>(sbx_val.clone()) {
+                    return Ok((Some(single.into_vm()), used_cloud));
+                }
+            }
+        }
+        Ok((None, used_cloud))
+    }
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_checkpoint_value(item: &Value) -> Option<CheckpointSummary> {
+    let id = item.get("id").and_then(Value::as_str)?.to_string();
+    let label = item
+        .get("label")
+        .or_else(|| item.get("name"))
+        .or_else(|| item.get("summary"))
+        .or_else(|| item.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let kind = item
+        .get("kind")
+        .or_else(|| item.get("checkpoint_kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("manual")
+        .to_string();
+    let created_at = item
+        .get("created_at")
+        .or_else(|| item.get("timestamp"))
+        .and_then(Value::as_str)
+        .unwrap_or("live")
+        .to_string();
+    Some(CheckpointSummary {
+        id,
+        label,
+        kind,
+        created_at,
+    })
+}
+
+/// Parses a Prometheus text exposition payload and sums the primary HTTP request counter.
+pub fn parse_prometheus_requests_total(text: &str) -> u64 {
+    let mut primary_sum = 0u64;
+    let mut found_primary = false;
+    let mut fallback_sum = 0u64;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (metric_part, value_part) = if let Some(brace_end) = line.rfind('}') {
+            let metric = line[..=brace_end].trim();
+            let rest = line[brace_end + 1..].trim();
+            (metric, rest)
+        } else {
+            let mut parts = line.split_whitespace();
+            let Some(m) = parts.next() else { continue };
+            let Some(v) = parts.next() else { continue };
+            (m, v)
+        };
+        let metric_name = metric_part
+            .split('{')
+            .next()
+            .unwrap_or(metric_part)
+            .trim();
+        let val_token = value_part.split_whitespace().next().unwrap_or("");
+        let Ok(val_f) = val_token.parse::<f64>() else {
+            continue;
+        };
+        if !val_f.is_finite() || val_f < 0.0 {
+            continue;
+        }
+        let val_u = val_f.round() as u64;
+
+        let lower = metric_name.to_ascii_lowercase();
+        let is_primary = lower.ends_with("_requests_total")
+            || lower == "http_requests_total"
+            || lower == "requests_total";
+        let is_excluded = lower.contains("rate_limited")
+            || lower.contains("error")
+            || lower.contains("failed");
+
+        if is_primary && !is_excluded {
+            found_primary = true;
+            primary_sum = primary_sum.saturating_add(val_u);
+        } else if lower.contains("request") && !is_excluded {
+            fallback_sum = fallback_sum.saturating_add(val_u);
+        }
+    }
+
+    if found_primary {
+        primary_sum
+    } else {
+        fallback_sum
     }
 }
 
@@ -3288,6 +3848,13 @@ pub struct CockpitState {
     pub side_chat_draft: String,
     pub commit_message_draft: String,
     pub claim_code_draft: String,
+    pub thread_search_query: String,
+    pub show_archived_threads: bool,
+    thread_search_remote_ids: Option<Vec<String>>,
+    pub checkpoints: Vec<CheckpointSummary>,
+    pub automation_runs: Vec<AutomationRunSummary>,
+    pub cluster_metrics: ClusterMetricsSummary,
+    pub cloud_templates: Vec<TemplateSummary>,
     pub guard_banner: Option<GuardBanner>,
     pub connection: ConnectionState,
     pub client: SmortboxClient,
@@ -3305,6 +3872,8 @@ pub struct CockpitState {
     next_prompt_seq: usize,
     next_cmd_seq: usize,
     next_commit_seq: usize,
+    next_checkpoint_seq: usize,
+    next_run_seq: usize,
 }
 
 impl CockpitState {
@@ -3335,6 +3904,7 @@ impl CockpitState {
                 harness: Harness::ClaudeCode,
                 sandbox_id: None,
                 running: true,
+                archived: false,
                 ssh_signed: true,
                 last_commit: Some("9f41a2b".into()),
                 last_commit_message: None,
@@ -3449,6 +4019,7 @@ impl CockpitState {
                 harness: Harness::Codex,
                 sandbox_id: Some("sbx-browser-01".into()),
                 running: true,
+                archived: false,
                 ssh_signed: true,
                 last_commit: Some("3d10c8e".into()),
                 last_commit_message: None,
@@ -3505,6 +4076,7 @@ impl CockpitState {
                 harness: Harness::Gemini,
                 sandbox_id: None,
                 running: false,
+                archived: false,
                 ssh_signed: true,
                 last_commit: Some("7b22f01".into()),
                 last_commit_message: None,
@@ -3694,6 +4266,84 @@ impl CockpitState {
             },
         ];
 
+        let checkpoints = vec![
+            CheckpointSummary {
+                id: "ckpt-01".into(),
+                label: "Pre-refactor baseline".into(),
+                kind: "git_snapshot".into(),
+                created_at: "2026-12-29T19:50:00Z".into(),
+            },
+            CheckpointSummary {
+                id: "ckpt-02".into(),
+                label: "Warm uffd restore green".into(),
+                kind: "manual".into(),
+                created_at: "2026-12-29T20:14:00Z".into(),
+            },
+        ];
+
+        let automation_runs = vec![
+            AutomationRunSummary {
+                id: "run-03".into(),
+                automation_id: "loop-01".into(),
+                trigger: "scheduled".into(),
+                status: "ok".into(),
+                started_at: "2026-12-29T20:00:00Z".into(),
+                error: None,
+            },
+            AutomationRunSummary {
+                id: "run-02".into(),
+                automation_id: "loop-01".into(),
+                trigger: "manual".into(),
+                status: "ok".into(),
+                started_at: "2026-12-29T19:45:00Z".into(),
+                error: None,
+            },
+            AutomationRunSummary {
+                id: "run-01".into(),
+                automation_id: "loop-01".into(),
+                trigger: "scheduled".into(),
+                status: "failed".into(),
+                started_at: "2026-12-29T19:30:00Z".into(),
+                error: Some("transient registry timeout (retried)".into()),
+            },
+        ];
+
+        let cluster_metrics = ClusterMetricsSummary {
+            node_up: true,
+            cloud_up: true,
+            runner_up: true,
+            node_requests: 148,
+            cloud_requests: 312,
+            runner_requests: 94,
+        };
+
+        let cloud_templates = vec![
+            TemplateSummary {
+                id: "tpl-blood-browser".into(),
+                name: "Blood Browser Zero-Chromium".into(),
+                image: "agent-browser".into(),
+                cpus: 2,
+                memory_mb: 2048,
+                blood_browser: true,
+            },
+            TemplateSummary {
+                id: "tpl-rust-dev".into(),
+                name: "Rust Firecracker Devbox".into(),
+                image: "default".into(),
+                cpus: 4,
+                memory_mb: 4096,
+                blood_browser: false,
+            },
+            TemplateSummary {
+                id: "tpl-android-35".into(),
+                name: "Android API 35 Emulator".into(),
+                image: "android".into(),
+                cpus: 4,
+                memory_mb: 8192,
+                blood_browser: true,
+            },
+        ];
+
         Self {
             active_env: Environment::Personal,
             active_tab: WorkspaceTab::Chat,
@@ -3732,6 +4382,13 @@ impl CockpitState {
             side_chat_draft: String::new(),
             commit_message_draft: String::new(),
             claim_code_draft: String::new(),
+            thread_search_query: String::new(),
+            show_archived_threads: false,
+            thread_search_remote_ids: None,
+            checkpoints,
+            automation_runs,
+            cluster_metrics,
+            cloud_templates,
             guard_banner: None,
             connection: ConnectionState::LocalInteractive,
             client,
@@ -3749,6 +4406,8 @@ impl CockpitState {
             next_prompt_seq: 1,
             next_cmd_seq: 1,
             next_commit_seq: 1,
+            next_checkpoint_seq: 3,
+            next_run_seq: 4,
         }
     }
 
@@ -3771,7 +4430,10 @@ impl CockpitState {
         let active_id_before = self.active_thread().id.clone();
 
         // 1. Live threads
-        if let Ok(live_threads) = self.client.fetch_threads() {
+        if let Ok(live_threads) = self
+            .client
+            .fetch_threads_filtered(self.show_archived_threads)
+        {
             any_live = true;
             if !live_threads.is_empty() {
                 let count = live_threads.len();
@@ -3785,7 +4447,7 @@ impl CockpitState {
             }
         }
 
-        // 2. Active thread events & live Git diff
+        // 2. Active thread events, live Git diff & checkpoints
         let active_id = self.active_thread().id.clone();
         if let Ok(events) = self.client.fetch_thread_events(&active_id) {
             any_live = true;
@@ -3802,6 +4464,11 @@ impl CockpitState {
                     .selected_diff_idx
                     .min(self.active_thread().diffs.len().saturating_sub(1));
             }
+        }
+        if let Ok(live_checkpoints) = self.client.fetch_thread_checkpoints(&active_id) {
+            any_live = true;
+            counts.push(format!("{} ckpts", live_checkpoints.len()));
+            self.checkpoints = live_checkpoints;
         }
 
         // 3. Live sandboxes
@@ -3820,7 +4487,7 @@ impl CockpitState {
             }
         }
 
-        // 4. Live automations
+        // 4. Live automations & selected automation run history
         if let Ok(live_loops) = self.client.fetch_automations() {
             any_live = true;
             if !live_loops.is_empty() {
@@ -3832,6 +4499,12 @@ impl CockpitState {
                 counts.push(format!("{count} loops"));
             }
         }
+        let selected_loop_id = self.selected_loop().id.clone();
+        if let Ok(live_runs) = self.client.fetch_automation_runs(&selected_loop_id) {
+            any_live = true;
+            counts.push(format!("{} runs", live_runs.len()));
+            self.automation_runs = live_runs;
+        }
 
         // 4b. Live BYOS encrypted credential vault metadata (never includes secrets)
         if let Ok(live_creds) = self.client.fetch_byos_credentials() {
@@ -3840,7 +4513,7 @@ impl CockpitState {
             self.byos_credentials = live_creds;
         }
 
-        // 5. Live Smortbox Cloud Control Plane (usage, fleet nodes, audit logs)
+        // 5. Live Smortbox Cloud Control Plane (usage, fleet nodes, audit logs, templates)
         self.cloud_live = false;
         if self.client.cloud_control_url().is_some() {
             if let Ok(usage) = self.client.fetch_cloud_usage() {
@@ -3867,6 +4540,29 @@ impl CockpitState {
                     self.cloud_audit_logs = logs;
                 }
             }
+        }
+        if let Ok((live_templates, used_cloud)) = self.client.fetch_cloud_templates() {
+            any_live = true;
+            if used_cloud {
+                self.cloud_live = true;
+            }
+            if !live_templates.is_empty() {
+                counts.push(format!("{} templates", live_templates.len()));
+                self.cloud_templates = live_templates;
+            }
+        }
+
+        // 6. Live 3-service Prometheus cluster metrics (`/metrics`)
+        if let Some(metrics) = self.client.fetch_cluster_metrics() {
+            any_live = true;
+            if metrics.cloud_up {
+                self.cloud_live = true;
+            }
+            counts.push(format!(
+                "metrics({}/{}/{})",
+                metrics.node_requests, metrics.cloud_requests, metrics.runner_requests
+            ));
+            self.cluster_metrics = metrics;
         }
 
         if any_live {
@@ -4149,6 +4845,30 @@ impl CockpitState {
                 action: PaletteAction::ExportThreadMarkdown,
             },
             PaletteEntry {
+                id: "act-checkpoint-save".into(),
+                label: "Save Checkpoint".into(),
+                category: "Action".into(),
+                action: PaletteAction::SaveCheckpoint,
+            },
+            PaletteEntry {
+                id: "act-checkpoint-restore".into(),
+                label: "Restore Checkpoint".into(),
+                category: "Action".into(),
+                action: PaletteAction::RestoreCheckpoint,
+            },
+            PaletteEntry {
+                id: "act-thread-fork".into(),
+                label: "Fork Thread".into(),
+                category: "Action".into(),
+                action: PaletteAction::ForkThread,
+            },
+            PaletteEntry {
+                id: "act-toggle-archived".into(),
+                label: "Toggle Archived Threads".into(),
+                category: "Action".into(),
+                action: PaletteAction::ToggleArchivedThreads,
+            },
+            PaletteEntry {
                 id: "act-refresh-live".into(),
                 label: "Refresh Live".into(),
                 category: "Action".into(),
@@ -4221,6 +4941,10 @@ impl CockpitState {
                 self.mint_selected_sandbox_ssh_token();
             }
             PaletteAction::ExportThreadMarkdown => self.export_active_thread_markdown(),
+            PaletteAction::SaveCheckpoint => self.save_active_thread_checkpoint(),
+            PaletteAction::RestoreCheckpoint => self.restore_latest_checkpoint(),
+            PaletteAction::ForkThread => self.fork_active_thread(),
+            PaletteAction::ToggleArchivedThreads => self.toggle_show_archived_threads(),
             PaletteAction::RefreshLive => self.sync_all(),
             PaletteAction::NewThread => self.create_new_thread(),
             PaletteAction::SwitchTab(tab) => self.set_tab(tab),
@@ -4593,8 +5317,339 @@ impl CockpitState {
                         self.threads[idx].diffs = diffs;
                     }
                 }
+                if let Ok(ckpts) = self.client.fetch_thread_checkpoints(&thread_id) {
+                    self.checkpoints = ckpts;
+                }
             }
             self.last_toast = format!("Focused thread: {title}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Left-Rail Thread Search, Archive Filter, Checkpoints & Thread Fork
+    // -----------------------------------------------------------------------
+
+    pub fn visible_thread_indices(&self) -> Vec<usize> {
+        let query = self.thread_search_query.trim().to_ascii_lowercase();
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.show_archived_threads || !t.archived)
+            .filter(|(_, t)| {
+                if query.is_empty() {
+                    true
+                } else if let Some(ref remote_ids) = self.thread_search_remote_ids {
+                    remote_ids.iter().any(|id| id == &t.id)
+                } else {
+                    t.title.to_ascii_lowercase().contains(&query)
+                        || t.branch.to_ascii_lowercase().contains(&query)
+                        || t.id.to_ascii_lowercase().contains(&query)
+                        || t.harness.label().to_ascii_lowercase().contains(&query)
+                        || t.messages
+                            .iter()
+                            .any(|m| m.body.to_ascii_lowercase().contains(&query))
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn push_thread_search_text(&mut self, text: &str) {
+        self.thread_search_query.push_str(text);
+        self.thread_search_remote_ids = None;
+    }
+
+    pub fn pop_thread_search_char(&mut self) {
+        self.thread_search_query.pop();
+        self.thread_search_remote_ids = None;
+    }
+
+    pub fn clear_thread_search(&mut self) {
+        self.thread_search_query.clear();
+        self.thread_search_remote_ids = None;
+        self.last_toast = "Cleared thread search filter".into();
+    }
+
+    /// Executes thread search via live `GET /v1/threads/search?q=...` when query is non-empty,
+    /// falling back crisply to local in-memory filtering when offline.
+    pub fn submit_thread_search(&mut self) {
+        let query = self.thread_search_query.trim().to_string();
+        if query.is_empty() {
+            self.thread_search_remote_ids = None;
+            let count = self.visible_thread_indices().len();
+            self.last_toast = format!("Showing all {count} visible threads");
+            return;
+        }
+
+        if let Ok(live_hits) = self
+            .client
+            .search_threads(&query, self.show_archived_threads)
+        {
+            let mut matched_ids = Vec::with_capacity(live_hits.len());
+            for hit in live_hits {
+                matched_ids.push(hit.id.clone());
+                if let Some(existing) = self.threads.iter_mut().find(|t| t.id == hit.id) {
+                    existing.title = hit.title;
+                    existing.archived = hit.archived;
+                } else {
+                    self.threads.push(hit);
+                }
+            }
+            let match_count = matched_ids.len();
+            self.thread_search_remote_ids = Some(matched_ids);
+            self.last_toast = format!("LIVE thread search '{query}': {match_count} match(es)");
+            return;
+        }
+
+        self.thread_search_remote_ids = None;
+        let match_count = self.visible_thread_indices().len();
+        self.last_toast = format!("Local thread search '{query}': {match_count} match(es)");
+    }
+
+    pub fn toggle_show_archived_threads(&mut self) {
+        self.show_archived_threads = !self.show_archived_threads;
+        self.thread_search_remote_ids = None;
+        let visible = self.visible_thread_indices().len();
+        self.last_toast = if self.show_archived_threads {
+            format!("Showing archived threads ({visible} visible)")
+        } else {
+            format!("Hiding archived threads ({visible} active)")
+        };
+    }
+
+    /// Archives or unarchives the active thread via live `PATCH /v1/threads/{id}` (local fallback offline).
+    pub fn toggle_active_thread_archived(&mut self) {
+        let thread_id = self.active_thread().id.clone();
+        let target_archived = !self.active_thread().archived;
+        let (final_archived, is_live) = match self
+            .client
+            .patch_thread_archived(&thread_id, target_archived)
+        {
+            Ok(val) => (val, true),
+            Err(_) => (target_archived, false),
+        };
+        self.active_thread_mut().archived = final_archived;
+        let verb = if final_archived {
+            "archived"
+        } else {
+            "unarchived"
+        };
+        self.last_toast = if is_live {
+            format!("LIVE {verb} thread {thread_id}")
+        } else {
+            format!(
+                "{} thread {thread_id} (local)",
+                if final_archived {
+                    "Archived"
+                } else {
+                    "Unarchived"
+                }
+            )
+        };
+    }
+
+    /// Saves a checkpoint for the active thread via live `POST /v1/threads/{id}/checkpoints`.
+    pub fn save_active_thread_checkpoint(&mut self) {
+        let thread_id = self.active_thread().id.clone();
+        let branch = self.active_thread().branch.clone();
+        let seq = self.next_checkpoint_seq;
+        self.next_checkpoint_seq += 1;
+        let default_label = format!("Checkpoint #{seq} ({branch})");
+
+        let (ckpt, is_live) = match self
+            .client
+            .save_thread_checkpoint(&thread_id, &default_label)
+        {
+            Ok(live) => (live, true),
+            Err(_) => (
+                CheckpointSummary {
+                    id: format!("ckpt-{seq:02}"),
+                    label: default_label,
+                    kind: "manual".into(),
+                    created_at: "just now".into(),
+                },
+                false,
+            ),
+        };
+        let ckpt_id = ckpt.id.clone();
+        let ckpt_label = ckpt.label.clone();
+        self.checkpoints.push(ckpt);
+        self.active_thread_mut()
+            .terminal_logs
+            .push(format!("# checkpoint saved: {ckpt_id} ({ckpt_label})"));
+        self.last_toast = if is_live {
+            format!("LIVE saved checkpoint {ckpt_id}: {ckpt_label}")
+        } else {
+            format!("Saved checkpoint {ckpt_id}: {ckpt_label} (local)")
+        };
+    }
+
+    /// Restores the latest checkpoint via live `POST /v1/threads/{id}/checkpoints/{latest_id}/restore`.
+    pub fn restore_latest_checkpoint(&mut self) {
+        let Some(latest) = self.checkpoints.last().cloned() else {
+            self.last_toast = "No checkpoints available to restore".into();
+            return;
+        };
+        let thread_id = self.active_thread().id.clone();
+        let (summary, is_live) = match self
+            .client
+            .restore_thread_checkpoint(&thread_id, &latest.id)
+        {
+            Ok(msg) => (msg, true),
+            Err(_) => (
+                format!("Restored workspace state to {} ({})", latest.id, latest.label),
+                false,
+            ),
+        };
+
+        let thread = self.active_thread_mut();
+        thread.messages.push(ChatMessage {
+            author: "Checkpoint".into(),
+            role: "system".into(),
+            body: summary.clone(),
+            timestamp: if is_live { "live" } else { "now" }.into(),
+            tool_card: Some(ToolCard {
+                name: "checkpoint.restore".into(),
+                status: if is_live { "LIVE" } else { "RESTORED" }.into(),
+                summary: format!("{} · {}", latest.id, latest.label),
+                duration_ms: 19,
+            }),
+        });
+        thread
+            .terminal_logs
+            .push(format!("# checkpoint restored: {} ({})", latest.id, latest.label));
+        self.last_toast = if is_live {
+            format!("LIVE restored checkpoint {} ({})", latest.id, latest.label)
+        } else {
+            format!("Restored checkpoint {} ({})", latest.id, latest.label)
+        };
+    }
+
+    /// Full thread fork via live `POST /v1/threads/{id}/fork`, switching active selection to the forked thread.
+    pub fn fork_active_thread(&mut self) {
+        let source = self.active_thread().clone();
+        let seq = self.next_thread_seq;
+        self.next_thread_seq += 1;
+        let fork_title = format!("{} (Fork #{seq})", source.title);
+
+        if let Ok(mut live_fork) = self.client.fork_thread(&source.id, &fork_title) {
+            live_fork.archived = false;
+            let fork_id = live_fork.id.clone();
+            let live_title = live_fork.title.clone();
+            self.threads.push(live_fork);
+            self.active_thread_idx = self.threads.len() - 1;
+            self.selected_diff_idx = 0;
+            self.last_toast = format!(
+                "LIVE forked thread {} -> {fork_id} ({live_title})",
+                source.id
+            );
+            return;
+        }
+
+        let fork_id = format!("thr-fork-{seq:02}");
+        let mut forked = source.clone();
+        forked.id = fork_id.clone();
+        forked.title = fork_title.clone();
+        forked.branch = format!("{}-fork-{seq}", source.branch);
+        forked.archived = false;
+        forked.running = true;
+        forked.messages.push(ChatMessage {
+            author: "Fork".into(),
+            role: "system".into(),
+            body: format!(
+                "Forked full thread history from {} onto branch {}.",
+                source.id, forked.branch
+            ),
+            timestamp: "now".into(),
+            tool_card: Some(ToolCard {
+                name: "thread.fork".into(),
+                status: "FORKED".into(),
+                summary: format!("{} -> {fork_id} ({} msgs cloned)", source.id, source.messages.len()),
+                duration_ms: 14,
+            }),
+        });
+        self.threads.push(forked);
+        self.active_thread_idx = self.threads.len() - 1;
+        self.selected_diff_idx = 0;
+        self.last_toast = format!("Forked thread {} -> {fork_id} ({fork_title})", source.id);
+    }
+
+    /// Quick-launches a Cloud sandbox from a template via live `POST /v1/sandboxes` with `{"template_id": id}`.
+    pub fn launch_cloud_template(&mut self, index: usize) {
+        let Some(tpl) = self.cloud_templates.get(index).cloned() else {
+            return;
+        };
+        let seq = self.next_sandbox_seq;
+        self.next_sandbox_seq += 1;
+
+        match self.client.launch_template_sandbox(&tpl.id) {
+            Ok((live_opt, used_cloud)) => {
+                if used_cloud {
+                    self.cloud_live = true;
+                }
+                let vm = live_opt.unwrap_or_else(|| SandboxVm {
+                    id: format!("sbx-tpl-{seq:02}"),
+                    name: format!("{}-{seq}", tpl.id),
+                    template: SandboxTemplate::from_image(&tpl.image),
+                    vcpu: tpl.cpus,
+                    ram_mb: tpl.memory_mb,
+                    disk_gb: 16,
+                    state: SandboxState::Running,
+                    preview_url: format!("https://{}-{seq}.smortbox.run", tpl.id),
+                    snapshots: vec![format!("snap-{}", tpl.id)],
+                });
+                let vm_id = vm.id.clone();
+                self.sandboxes.push(vm);
+                self.selected_sandbox_idx = self.sandboxes.len() - 1;
+                self.cloud_org.total_machines += 1;
+                self.cloud_org.running_machines += 1;
+                self.cloud_audit_logs.insert(
+                    0,
+                    CloudAuditEntry {
+                        action: "template.launched".into(),
+                        actor: "cockpit-operator".into(),
+                        target_id: Some(vm_id.clone()),
+                        created_at: "just now".into(),
+                    },
+                );
+                self.cloud_audit_logs.truncate(12);
+                self.last_toast = format!(
+                    "LIVE launched sandbox {vm_id} from template {} ({})",
+                    tpl.name, tpl.id
+                );
+            }
+            Err(_) => {
+                let vm_id = format!("sbx-tpl-{seq:02}");
+                let name = format!("{}-{seq}", tpl.id);
+                self.sandboxes.push(SandboxVm {
+                    id: vm_id.clone(),
+                    name: name.clone(),
+                    template: SandboxTemplate::from_image(&tpl.image),
+                    vcpu: tpl.cpus,
+                    ram_mb: tpl.memory_mb,
+                    disk_gb: 16,
+                    state: SandboxState::Running,
+                    preview_url: format!("https://{name}.smortbox.run"),
+                    snapshots: vec![format!("snap-{}", tpl.id)],
+                });
+                self.selected_sandbox_idx = self.sandboxes.len() - 1;
+                self.cloud_org.total_machines += 1;
+                self.cloud_org.running_machines += 1;
+                self.cloud_audit_logs.insert(
+                    0,
+                    CloudAuditEntry {
+                        action: "template.launched".into(),
+                        actor: "cockpit-operator".into(),
+                        target_id: Some(vm_id.clone()),
+                        created_at: "just now".into(),
+                    },
+                );
+                self.cloud_audit_logs.truncate(12);
+                self.last_toast = format!(
+                    "Launched demo sandbox {vm_id} from template {} ({})",
+                    tpl.name, tpl.id
+                );
+            }
         }
     }
 
@@ -4626,6 +5681,7 @@ impl CockpitState {
             harness,
             sandbox_id: None,
             running: true,
+            archived: false,
             ssh_signed: true,
             last_commit: None,
             last_commit_message: None,
@@ -4729,6 +5785,7 @@ impl CockpitState {
                 harness,
                 sandbox_id,
                 running: true,
+                archived: false,
                 ssh_signed: true,
                 last_commit: None,
                 last_commit_message: None,
@@ -5562,7 +6619,36 @@ impl CockpitState {
     pub fn select_loop(&mut self, idx: usize) {
         if idx < self.loops.len() {
             self.selected_loop_idx = idx;
+            let loop_id = self.loops[idx].id.clone();
             let name = self.loops[idx].name.clone();
+            if self.connection.is_live() {
+                if let Ok(live_runs) = self.client.fetch_automation_runs(&loop_id) {
+                    self.automation_runs = live_runs;
+                }
+            } else if !self
+                .automation_runs
+                .iter()
+                .any(|r| r.automation_id == loop_id)
+            {
+                self.automation_runs = vec![
+                    AutomationRunSummary {
+                        id: format!("run-{loop_id}-02"),
+                        automation_id: loop_id.clone(),
+                        trigger: "scheduled".into(),
+                        status: "ok".into(),
+                        started_at: "2026-12-29T20:00:00Z".into(),
+                        error: None,
+                    },
+                    AutomationRunSummary {
+                        id: format!("run-{loop_id}-01"),
+                        automation_id: loop_id,
+                        trigger: "manual".into(),
+                        status: "ok".into(),
+                        started_at: "2026-12-29T19:15:00Z".into(),
+                        error: None,
+                    },
+                ];
+            }
             self.last_toast = format!("Selected automation loop: {name}");
         }
     }
@@ -5600,6 +6686,24 @@ impl CockpitState {
             });
         let name = item.name.clone();
         let count = item.run_count;
+        if let Ok(live_runs) = self.client.fetch_automation_runs(&loop_id) {
+            self.automation_runs = live_runs;
+        } else {
+            let run_seq = self.next_run_seq;
+            self.next_run_seq += 1;
+            self.automation_runs.insert(
+                0,
+                AutomationRunSummary {
+                    id: format!("run-{run_seq:02}"),
+                    automation_id: loop_id,
+                    trigger: "manual".into(),
+                    status: "ok".into(),
+                    started_at: "just now".into(),
+                    error: None,
+                },
+            );
+            self.automation_runs.truncate(12);
+        }
         self.token_usage_k += 0.9;
         self.last_toast = format!("Triggered loop '{name}' (run #{count})");
     }
