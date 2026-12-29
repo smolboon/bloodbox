@@ -25,6 +25,11 @@ pub async fn console_page() -> Response {
     html_response(CONSOLE_HTML.to_owned())
 }
 
+/// Serves the self-contained interactive Smortbox Cloud API Explorer (`GET /docs`).
+pub async fn docs_page() -> Response {
+    html_response(DOCS_HTML.to_owned())
+}
+
 /// Serves the Human Agent Self-Signup Approval UI (`GET /claim` and `GET /claim?code=XXXX-YYYY`).
 pub async fn claim_page(query: Result<Query<ClaimPageQuery>, QueryRejection>) -> Response {
     let prefill = query
@@ -772,6 +777,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
     <div class="header-meta">
       <span id="hdr-org" class="pill cyan hidden"></span>
       <span id="hdr-balance" class="pill lime hidden"></span>
+      <a href="/docs" class="pill">API Docs</a>
       <a href="/claim" class="pill">Approve Agent</a>
       <a href="/llms.txt" class="pill">llms.txt</a>
       <button id="btn-refresh" type="button" class="btn btn-sm btn-ghost hidden" onclick="refreshAll()">Refresh</button>
@@ -2009,6 +2015,707 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
         document.getElementById('signin-key').value = saved;
         enterConsole(saved);
       }
+    })();
+  </script>
+</body>
+</html>
+"#;
+
+const DOCS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smortbox Cloud — Interactive API Explorer</title>
+  <style>
+    :root {
+      --bg: #090b0f;
+      --surface: #11151d;
+      --surface-alt: #0d1118;
+      --border: #222b3a;
+      --lime: #bfff00;
+      --lime-dim: rgba(191, 255, 0, 0.13);
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.13);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.14);
+      --danger: #fb7185;
+      --danger-dim: rgba(251, 113, 133, 0.14);
+      --purple: #c084fc;
+      --purple-dim: rgba(192, 132, 252, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 90% 0%, rgba(34, 211, 238, 0.08), transparent 40%),
+        radial-gradient(circle at 10% 0%, rgba(191, 255, 0, 0.06), transparent 38%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(9, 11, 15, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--lime);
+      color: #090b0f;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 900;
+      font-size: 13px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .pill.lime { color: var(--lime); border-color: rgba(191, 255, 0, 0.35); background: var(--lime-dim); }
+    .pill.cyan { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); background: var(--cyan-dim); }
+    .pill.danger { color: var(--danger); border-color: rgba(251, 113, 133, 0.35); background: var(--danger-dim); }
+    .pill.amber { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); background: var(--amber-dim); }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .layout {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.95fr);
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      .drawer { position: static !important; max-height: none !important; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 6px; font-size: 21px; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--cyan); }
+    .muted { color: var(--muted); font-size: 13px; }
+    .mono { font-family: var(--mono); }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 13px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    textarea { min-height: 116px; resize: vertical; line-height: 1.45; }
+    input:focus, select:focus, textarea:focus { border-color: var(--cyan); }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .group-chips {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .chip {
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--lime-dim);
+      border-color: var(--lime);
+      color: var(--lime);
+    }
+    .domain-block { margin-bottom: 16px; }
+    .domain-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .ep-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      margin-bottom: 7px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .ep-row:hover { border-color: var(--cyan); }
+    .ep-row.selected {
+      border-color: var(--lime);
+      background: rgba(191, 255, 0, 0.06);
+    }
+    .method {
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 11px;
+      padding: 3px 7px;
+      border-radius: 6px;
+      min-width: 60px;
+      text-align: center;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+    .m-get { background: var(--cyan-dim); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.35); }
+    .m-post { background: var(--lime-dim); color: var(--lime); border: 1px solid rgba(191, 255, 0, 0.35); }
+    .m-put { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35); }
+    .m-delete { background: var(--danger-dim); color: var(--danger); border: 1px solid rgba(251, 113, 133, 0.35); }
+    .m-ws { background: var(--purple-dim); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.35); }
+    .ep-meta { min-width: 0; flex: 1; }
+    .ep-path { font-family: var(--mono); font-size: 13px; font-weight: 700; word-break: break-all; }
+    .ep-summary { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .drawer {
+      position: sticky;
+      top: 72px;
+      max-height: calc(100vh - 92px);
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      box-shadow: 0 14px 38px rgba(0, 0, 0, 0.38);
+    }
+    .field { margin-bottom: 12px; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .btn {
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid transparent;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-primary { background: var(--lime); color: #090b0f; }
+    .btn-ghost { background: var(--surface-alt); color: var(--text); border-color: var(--border); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    pre.codebox {
+      margin: 8px 0 0;
+      padding: 11px;
+      border-radius: 8px;
+      background: #090b0f;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 340px;
+    }
+    .resp-meta {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin: 12px 0 8px;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">SB</span>
+      <span>Smortbox Cloud</span>
+      <span class="pill lime">API EXPLORER</span>
+      <span id="spec-version" class="pill cyan">OpenAPI 3.1.0</span>
+    </div>
+    <div class="topbar-right">
+      <span id="endpoint-count" class="pill">Loading spec...</span>
+      <a href="/app" class="pill">Cloud Console</a>
+      <a href="/claim" class="pill">Approve Agent</a>
+      <a href="/v1/openapi.json" class="pill">openapi.json</a>
+      <a href="/llms.txt" class="pill">llms.txt</a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section>
+      <div class="card">
+        <h1>Smortbox Cloud Interactive API Explorer</h1>
+        <p id="spec-desc" class="muted" style="margin:0 0 14px;">
+          Dynamically loaded from <span class="mono">/v1/openapi.json</span>. Select any route to inspect parameters and send live authenticated requests.
+        </p>
+        <div class="controls">
+          <input id="search-input" type="text" placeholder="Filter endpoints by path, method, or description (e.g. browser, cdp, terminal, billing)...">
+          <button type="button" class="btn btn-ghost" onclick="loadSpec()">Reload Spec</button>
+        </div>
+        <div id="domain-chips" class="group-chips"></div>
+      </div>
+
+      <div id="endpoints-root">
+        <div class="card muted">Loading <span class="mono">/v1/openapi.json</span>...</div>
+      </div>
+    </section>
+
+    <aside class="drawer" id="try-drawer" aria-label="Try Request Drawer">
+      <h2>Try Request</h2>
+      <div class="field">
+        <label for="drawer-auth-mode">Authentication Header</label>
+        <div class="row-2">
+          <select id="drawer-auth-mode" onchange="updateCurlPreview()">
+            <option value="x-api-key">X-API-Key (sbk_...)</option>
+            <option value="bearer">Authorization: Bearer</option>
+            <option value="x-node-token">X-Node-Token</option>
+            <option value="x-cdp-token">X-CDP-Token (sbcdp_v1...)</option>
+            <option value="none">No Auth</option>
+          </select>
+          <input id="drawer-token" type="password" placeholder="sbk_... / token" autocomplete="off" oninput="saveToken(); updateCurlPreview()">
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Selected Operation</label>
+        <div id="selected-op-header" class="card" style="padding:10px 12px;margin:0;background:var(--surface-alt);">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="sel-method" class="method m-get">GET</span>
+            <span id="sel-path" class="mono" style="font-size:13px;font-weight:700;">/healthz</span>
+          </div>
+          <div id="sel-summary" class="muted" style="font-size:12px;margin-top:4px;">Service health check</div>
+        </div>
+      </div>
+
+      <div id="path-params-wrap" class="field hidden">
+        <label>Path Parameters</label>
+        <div id="path-params-grid" class="row-2"></div>
+      </div>
+
+      <div class="field">
+        <label for="drawer-query">Query String (optional)</label>
+        <input id="drawer-query" type="text" placeholder="region=us-east-1&status=online" oninput="updateCurlPreview()">
+      </div>
+
+      <div id="body-wrap" class="field hidden">
+        <label for="drawer-body">JSON Request Body</label>
+        <textarea id="drawer-body" spellcheck="false" oninput="updateCurlPreview()">{}</textarea>
+      </div>
+
+      <div id="ws-note" class="card hidden" style="padding:10px 12px;border-color:rgba(192,132,252,0.45);background:var(--purple-dim);font-size:12px;">
+        <strong>WebSocket Upgrade Route:</strong> HTTP <span class="mono">fetch()</span> returns <span class="mono">426 Upgrade Required</span>. Connect with a WebSocket client (<span class="mono">ws://</span> / <span class="mono">wss://</span>) or Playwright <span class="mono">connectOverCDP</span>.
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-send" type="button" class="btn btn-primary" onclick="sendRequest()">Send Request</button>
+        <button type="button" class="btn btn-ghost" onclick="copyCurl()">Copy curl</button>
+        <span id="copy-status" class="muted" style="font-size:12px;"></span>
+      </div>
+
+      <div class="field" style="margin-top:12px;">
+        <label>Command Preview</label>
+        <pre id="curl-preview" class="codebox"></pre>
+      </div>
+
+      <div id="response-panel" class="hidden">
+        <div class="resp-meta">
+          <span id="resp-status" class="pill lime">200 OK</span>
+          <span id="resp-time" class="pill">0 ms</span>
+          <span id="resp-rl" class="pill cyan hidden"></span>
+        </div>
+        <label>Response Headers</label>
+        <pre id="resp-headers" class="codebox" style="max-height:140px;"></pre>
+        <label style="margin-top:10px;">Response Body</label>
+        <pre id="resp-body" class="codebox"></pre>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const KEY_STORAGE = 'smortbox_cloud_api_key';
+    const DOMAINS = [
+      'All',
+      'Auth & Orgs',
+      'Fleet & Sandboxes',
+      'Blood Browser',
+      'SSH & CDP Tokens',
+      'Billing & Usage',
+      'Webhooks & Secrets',
+      'MCP & Discovery'
+    ];
+
+    let endpoints = [];
+    let activeDomain = 'All';
+    let selected = { method: 'GET', path: '/healthz', summary: 'Service health check', isWs: false };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function classifyDomain(path) {
+      if (path.includes('ssh-token') || path.includes('cdp-token') || path.endsWith('/terminal') || path.includes('/browser/cdp')) {
+        return 'SSH & CDP Tokens';
+      }
+      if (path.startsWith('/v1/browser') || path.includes('/browser/')) {
+        return 'Blood Browser';
+      }
+      if (path.startsWith('/v1/usage') || path.startsWith('/v1/billing')) {
+        return 'Billing & Usage';
+      }
+      if (path.includes('/webhooks') || path.includes('/secrets')) {
+        return 'Webhooks & Secrets';
+      }
+      if (path.startsWith('/v1/auth') || path.startsWith('/v1/orgs') || path.startsWith('/v1/keys') || path.startsWith('/v1/agent-auth')) {
+        return 'Auth & Orgs';
+      }
+      if (path.startsWith('/v1/nodes') || path.startsWith('/v1/schedule') || path.startsWith('/v1/snapshots') || path.startsWith('/v1/sandboxes')) {
+        return 'Fleet & Sandboxes';
+      }
+      return 'MCP & Discovery';
+    }
+
+    function defaultBodyFor(method, path) {
+      if (method === 'GET' || method === 'DELETE') return '';
+      if (path === '/v1/auth/signup') return JSON.stringify({ email: 'dev@example.com', name: 'Ada', org_slug: 'acme-dev', plan: 'pro' }, null, 2);
+      if (path === '/v1/sandboxes') return JSON.stringify({ name: 'agent-vm', cpus: 2, memory_mb: 1024 }, null, 2);
+      if (path === '/v1/sandboxes/{id}/exec') return JSON.stringify({ command: 'uname -a' }, null, 2);
+      if (path === '/v1/browser/{op}' || path === '/v1/sandboxes/{id}/browser/{op}') return JSON.stringify({ url: 'https://example.com' }, null, 2);
+      if (path === '/v1/sandboxes/{id}/browser/cdp-token' || path === '/v1/sandboxes/{id}/ssh-token') return JSON.stringify({ ttl_seconds: 300 }, null, 2);
+      if (path === '/mcp') return JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, null, 2);
+      return '{}';
+    }
+
+    function saveToken() {
+      const val = document.getElementById('drawer-token').value.trim();
+      if (val) sessionStorage.setItem(KEY_STORAGE, val);
+    }
+
+    function renderChips() {
+      const root = document.getElementById('domain-chips');
+      root.innerHTML = DOMAINS.map(d =>
+        '<button type="button" class="chip ' + (activeDomain === d ? 'active' : '') + '" onclick="setDomain(' + JSON.stringify(d) + ')">' + esc(d) + '</button>'
+      ).join('');
+    }
+
+    function setDomain(domain) {
+      activeDomain = domain;
+      renderChips();
+      renderEndpoints();
+    }
+
+    function renderEndpoints() {
+      const q = (document.getElementById('search-input').value || '').trim().toLowerCase();
+      const filtered = endpoints.filter(ep => {
+        if (activeDomain !== 'All' && ep.domain !== activeDomain) return false;
+        if (!q) return true;
+        return ep.path.toLowerCase().includes(q)
+          || ep.method.toLowerCase().includes(q)
+          || ep.summary.toLowerCase().includes(q)
+          || ep.domain.toLowerCase().includes(q);
+      });
+
+      const root = document.getElementById('endpoints-root');
+      if (filtered.length === 0) {
+        root.innerHTML = '<div class="card muted">No endpoints match the current filter.</div>';
+        return;
+      }
+
+      const byDomain = new Map();
+      for (const ep of filtered) {
+        if (!byDomain.has(ep.domain)) byDomain.set(ep.domain, []);
+        byDomain.get(ep.domain).push(ep);
+      }
+
+      let html = '';
+      for (const domain of DOMAINS.slice(1)) {
+        const list = byDomain.get(domain);
+        if (!list || list.length === 0) continue;
+        html += '<div class="card domain-block">';
+        html += '<div class="domain-head"><h2 style="margin:0;">' + esc(domain) + '</h2><span class="pill">' + list.length + '</span></div>';
+        for (const ep of list) {
+          const isSel = selected.method === ep.method && selected.path === ep.path;
+          const badgeClass = ep.isWs ? 'm-ws' : 'm-' + ep.method.toLowerCase();
+          const badgeLabel = ep.isWs ? 'WS' : ep.method;
+          html += '<div class="ep-row ' + (isSel ? 'selected' : '') + '" onclick="selectEndpoint(' + ep.idx + ')">';
+          html += '<span class="method ' + badgeClass + '">' + esc(badgeLabel) + '</span>';
+          html += '<div class="ep-meta"><div class="ep-path">' + esc(ep.path) + '</div><div class="ep-summary">' + esc(ep.summary) + '</div></div>';
+          html += '</div>';
+        }
+        html += '</div>';
+      }
+      root.innerHTML = html;
+    }
+
+    function extractPathParams(path) {
+      const matches = path.match(/\{([^}]+)\}/g) || [];
+      return matches.map(m => m.slice(1, -1));
+    }
+
+    function selectEndpoint(idx) {
+      const ep = endpoints[idx];
+      if (!ep) return;
+      selected = ep;
+      const badgeEl = document.getElementById('sel-method');
+      badgeEl.className = 'method ' + (ep.isWs ? 'm-ws' : 'm-' + ep.method.toLowerCase());
+      badgeEl.textContent = ep.isWs ? 'WS' : ep.method;
+      document.getElementById('sel-path').textContent = ep.path;
+      document.getElementById('sel-summary').textContent = ep.summary;
+
+      const params = extractPathParams(ep.path);
+      const wrap = document.getElementById('path-params-wrap');
+      const grid = document.getElementById('path-params-grid');
+      if (params.length > 0) {
+        wrap.classList.remove('hidden');
+        grid.innerHTML = params.map(p =>
+          '<div><label for="pp-' + esc(p) + '">{' + esc(p) + '}</label>' +
+          '<input id="pp-' + esc(p) + '" data-param="' + esc(p) + '" type="text" placeholder="' + esc(p) + '" oninput="updateCurlPreview()"></div>'
+        ).join('');
+      } else {
+        wrap.classList.add('hidden');
+        grid.innerHTML = '';
+      }
+
+      const hasBody = ep.method === 'POST' || ep.method === 'PUT' || ep.method === 'PATCH';
+      document.getElementById('body-wrap').classList.toggle('hidden', !hasBody);
+      document.getElementById('drawer-body').value = defaultBodyFor(ep.method, ep.path);
+      document.getElementById('ws-note').classList.toggle('hidden', !ep.isWs);
+      document.getElementById('drawer-query').value = '';
+
+      renderEndpoints();
+      updateCurlPreview();
+    }
+
+    function resolvedUrlPath() {
+      let p = selected.path;
+      document.querySelectorAll('#path-params-grid input[data-param]').forEach(el => {
+        const name = el.getAttribute('data-param');
+        const val = el.value.trim() || ('<' + name + '>');
+        p = p.replace('{' + name + '}', encodeURIComponent(val));
+      });
+      const qs = document.getElementById('drawer-query').value.trim().replace(/^\?/, '');
+      return qs ? (p + '?' + qs) : p;
+    }
+
+    function updateCurlPreview() {
+      const urlPath = resolvedUrlPath();
+      const origin = window.location.origin;
+      const mode = document.getElementById('drawer-auth-mode').value;
+      const tok = document.getElementById('drawer-token').value.trim();
+      const hasBody = selected.method === 'POST' || selected.method === 'PUT' || selected.method === 'PATCH';
+      const body = hasBody ? document.getElementById('drawer-body').value.trim() : '';
+
+      if (selected.isWs) {
+        const wsOrigin = origin.replace(/^http/, 'ws');
+        const authFlag = tok ? " -H 'Authorization: Bearer " + tok + "'" : " -H 'Authorization: Bearer sbk_...'";
+        document.getElementById('curl-preview').textContent = 'websocat' + authFlag + ' ' + JSON.stringify(wsOrigin + urlPath);
+        return;
+      }
+
+      const parts = ['curl -i -X ' + selected.method];
+      if (mode !== 'none') {
+        const displayTok = tok || (mode === 'x-cdp-token' ? 'sbcdp_v1...' : mode === 'x-node-token' ? 'NODE_TOKEN' : 'sbk_...');
+        if (mode === 'x-api-key') parts.push("-H 'X-API-Key: " + displayTok + "'");
+        else if (mode === 'bearer') parts.push("-H 'Authorization: Bearer " + displayTok + "'");
+        else if (mode === 'x-node-token') parts.push("-H 'X-Node-Token: " + displayTok + "'");
+        else if (mode === 'x-cdp-token') parts.push("-H 'X-CDP-Token: " + displayTok + "'");
+      }
+      if (hasBody && body) {
+        parts.push("-H 'Content-Type: application/json'");
+        parts.push("-d '" + body.replace(/'/g, "'\\''") + "'");
+      }
+      parts.push("'" + origin + urlPath + "'");
+      document.getElementById('curl-preview').textContent = parts.join(' \\\n  ');
+    }
+
+    async function copyCurl() {
+      const txt = document.getElementById('curl-preview').textContent;
+      const st = document.getElementById('copy-status');
+      try {
+        await navigator.clipboard.writeText(txt);
+        st.textContent = 'Copied!';
+        setTimeout(() => { st.textContent = ''; }, 1500);
+      } catch (_) {
+        st.textContent = 'Copy unavailable';
+      }
+    }
+
+    async function sendRequest() {
+      const urlPath = resolvedUrlPath();
+      const mode = document.getElementById('drawer-auth-mode').value;
+      const tok = document.getElementById('drawer-token').value.trim();
+      const headers = {};
+      if (tok && mode !== 'none') {
+        if (mode === 'x-api-key') headers['X-API-Key'] = tok;
+        else if (mode === 'bearer') headers['Authorization'] = 'Bearer ' + tok;
+        else if (mode === 'x-node-token') headers['X-Node-Token'] = tok;
+        else if (mode === 'x-cdp-token') headers['X-CDP-Token'] = tok;
+      }
+
+      const opts = { method: selected.method, headers };
+      const hasBody = selected.method === 'POST' || selected.method === 'PUT' || selected.method === 'PATCH';
+      if (hasBody) {
+        const rawBody = document.getElementById('drawer-body').value.trim();
+        if (rawBody) {
+          headers['Content-Type'] = 'application/json';
+          opts.body = rawBody;
+        }
+      }
+
+      const btn = document.getElementById('btn-send');
+      btn.disabled = true;
+      const started = performance.now();
+      try {
+        const res = await fetch(urlPath, opts);
+        const elapsed = Math.round(performance.now() - started);
+        const rawText = await res.text();
+
+        const panel = document.getElementById('response-panel');
+        panel.classList.remove('hidden');
+
+        const statusEl = document.getElementById('resp-status');
+        statusEl.textContent = res.status + ' ' + (res.statusText || '');
+        statusEl.className = 'pill ' + (res.status < 300 ? 'lime' : res.status < 500 ? 'amber' : 'danger');
+        document.getElementById('resp-time').textContent = elapsed + ' ms';
+
+        const rlLim = res.headers.get('x-ratelimit-limit');
+        const rlRem = res.headers.get('x-ratelimit-remaining');
+        const rlEl = document.getElementById('resp-rl');
+        if (rlLim !== null) {
+          rlEl.textContent = 'RateLimit ' + (rlRem ?? '?') + '/' + rlLim;
+          rlEl.classList.remove('hidden');
+        } else {
+          rlEl.classList.add('hidden');
+        }
+
+        const hdrLines = [];
+        res.headers.forEach((v, k) => hdrLines.push(k + ': ' + v));
+        document.getElementById('resp-headers').textContent = hdrLines.sort().join('\n') || '(none)';
+
+        let formatted = rawText;
+        try {
+          formatted = JSON.stringify(JSON.parse(rawText), null, 2);
+        } catch (_) {}
+        document.getElementById('resp-body').textContent = formatted || '(empty response body)';
+      } catch (err) {
+        const panel = document.getElementById('response-panel');
+        panel.classList.remove('hidden');
+        const statusEl = document.getElementById('resp-status');
+        statusEl.textContent = 'NETWORK ERROR';
+        statusEl.className = 'pill danger';
+        document.getElementById('resp-headers').textContent = '';
+        document.getElementById('resp-body').textContent = String(err && err.message ? err.message : err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function loadSpec() {
+      const root = document.getElementById('endpoints-root');
+      try {
+        const res = await fetch('/v1/openapi.json');
+        const spec = await res.json();
+        document.getElementById('spec-version').textContent = 'OpenAPI ' + (spec.openapi || '3.1.0') + ' · v' + ((spec.info && spec.info.version) || '0.2.0');
+        if (spec.info && spec.info.description) {
+          document.getElementById('spec-desc').textContent = spec.info.description;
+        }
+        const rows = [];
+        const paths = spec.paths || {};
+        for (const [path, ops] of Object.entries(paths)) {
+          for (const [m, detail] of Object.entries(ops || {})) {
+            const method = m.toUpperCase();
+            const isWs = path.endsWith('/terminal') || path.endsWith('/browser/cdp');
+            rows.push({
+              idx: rows.length,
+              method,
+              path,
+              summary: (detail && detail.summary) || '',
+              domain: classifyDomain(path),
+              isWs,
+            });
+          }
+        }
+        endpoints = rows;
+        document.getElementById('endpoint-count').textContent = endpoints.length + ' operations';
+        renderChips();
+        renderEndpoints();
+        if (endpoints.length > 0) {
+          selectEndpoint(0);
+        }
+      } catch (err) {
+        root.innerHTML = '<div class="card" style="border-color:var(--danger);color:#fecdd3;">Failed to load /v1/openapi.json: ' + esc(err.message) + '</div>';
+      }
+    }
+
+    (function boot() {
+      const saved = sessionStorage.getItem(KEY_STORAGE);
+      if (saved) document.getElementById('drawer-token').value = saved;
+      document.getElementById('search-input').addEventListener('input', renderEndpoints);
+      loadSpec();
     })();
   </script>
 </body>

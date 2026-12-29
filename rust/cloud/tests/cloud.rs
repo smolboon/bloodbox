@@ -32,8 +32,10 @@ use smortbox_cloud::crypto::{
 };
 use smortbox_cloud::ssh::{IssueSshTokenInput, SshCa, verify_token_with_ca_public_key};
 use smortbox_cloud::store::Store;
+use smortbox_cloud::ws_proxy::compute_ws_accept_key;
 use tempfile::tempdir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1260,6 +1262,25 @@ async fn spawn_mock_node(node_id: &str, expected_bearer: &str) -> Result<MockNod
             "/v1/sandboxes/{id}/desktop/screenshot",
             get(mock_desktop_screenshot),
         )
+        .route("/v1/sandboxes/{id}/terminal", get(mock_terminal_ws))
+        .route("/v1/snapshots/import", post(mock_import_snapshot))
+        .route("/v1/snapshots/{id}", delete(mock_delete_snapshot));
+    let router = mount_mock_browser_routes(router).with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(MockNodeHandle {
+        url: format!("http://{addr}"),
+        state,
+        task,
+    })
+}
+
+fn mount_mock_browser_routes(router: Router<MockNodeState>) -> Router<MockNodeState> {
+    router
         .route(
             "/v1/sandboxes/{id}/browser/start",
             post(mock_sandbox_browser_start),
@@ -1272,24 +1293,19 @@ async fn spawn_mock_node(node_id: &str, expected_bearer: &str) -> Result<MockNod
             "/v1/sandboxes/{id}/browser/status",
             get(mock_sandbox_browser_status),
         )
+        .route("/v1/sandboxes/{id}/browser/cdp", get(mock_browser_cdp_ws))
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/version",
+            get(mock_browser_cdp_json_version),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/list",
+            get(mock_browser_cdp_json_list),
+        )
         .route(
             "/v1/sandboxes/{id}/browser/{op}",
             post(mock_sandbox_browser_op),
         )
-        .route("/v1/snapshots/import", post(mock_import_snapshot))
-        .route("/v1/snapshots/{id}", delete(mock_delete_snapshot))
-        .with_state(state.clone());
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    Ok(MockNodeHandle {
-        url: format!("http://{addr}"),
-        state,
-        task,
-    })
 }
 
 async fn mock_create_sandbox(
@@ -4410,5 +4426,955 @@ async fn blood_browser_hosted_mcp_tools_and_console_playground() -> TestResult {
 
     assert_mcp_browser_tool_calls(&h, &api_key, &sbx_id).await?;
     assert_browser_console_and_discovery_docs(&h).await?;
+    Ok(())
+}
+
+// ---------- Wave 5: Live WebSocket Terminal & CDP Gateway, Rate Limiter, /metrics & /docs ----------
+
+async fn ws_write_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    masked: bool,
+) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(14 + payload.len());
+    header.push(0x80 | (opcode & 0x0f));
+    let mask_bit: u8 = if masked { 0x80 } else { 0x00 };
+    if payload.len() < 126 {
+        let len_u8 = u8::try_from(payload.len())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        header.push(mask_bit | len_u8);
+    } else if let Ok(len_u16) = u16::try_from(payload.len()) {
+        header.push(mask_bit | 0x7e);
+        header.extend_from_slice(&len_u16.to_be_bytes());
+    } else {
+        header.push(mask_bit | 0x7f);
+        let len_u64 = u64::try_from(payload.len())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        header.extend_from_slice(&len_u64.to_be_bytes());
+    }
+    if masked {
+        let mask_key = [0x37u8, 0xfa, 0x21, 0x3d];
+        header.extend_from_slice(&mask_key);
+        for (idx, &byte) in payload.iter().enumerate() {
+            header.push(byte ^ mask_key[idx % 4]);
+        }
+    } else {
+        header.extend_from_slice(payload);
+    }
+    writer.write_all(&header).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn ws_read_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).await?;
+    let opcode = head[0] & 0x0f;
+    let masked = (head[1] & 0x80) != 0;
+    let len_code = head[1] & 0x7f;
+    let payload_len: usize = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await?;
+            usize::try_from(u64::from_be_bytes(ext))
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
+        }
+    };
+    let mask_key = if masked {
+        let mut k = [0u8; 4];
+        reader.read_exact(&mut k).await?;
+        Some(k)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).await?;
+    if let Some(k) = mask_key {
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b ^= k[idx % 4];
+        }
+    }
+    Ok((opcode, payload))
+}
+
+struct LiveWsClient {
+    stream: TcpStream,
+    leftover: Vec<u8>,
+}
+
+impl LiveWsClient {
+    async fn read_frame(&mut self) -> Result<(u8, Vec<u8>), Box<dyn Error>> {
+        if !self.leftover.is_empty() {
+            let mut combined = std::io::Cursor::new(std::mem::take(&mut self.leftover));
+            let res = ws_read_frame(&mut combined).await;
+            if let Ok(frame) = res {
+                let pos = usize::try_from(combined.position())?;
+                let inner = combined.into_inner();
+                if pos < inner.len() {
+                    self.leftover = inner[pos..].to_vec();
+                }
+                return Ok(frame);
+            }
+        }
+        Ok(ws_read_frame(&mut self.stream).await?)
+    }
+
+    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), Box<dyn Error>> {
+        ws_write_frame(&mut self.stream, opcode, payload, true).await?;
+        Ok(())
+    }
+}
+
+async fn ws_client_handshake(
+    addr: std::net::SocketAddr,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String, LiveWsClient), Box<dyn Error>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let mut req = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    for &(name, val) in extra_headers {
+        req.push_str(name);
+        req.push_str(": ");
+        req.push_str(val);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("server closed before HTTP headers completed".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let leftover = buf[header_end + 4..].to_vec();
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let status: u16 = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or("missing HTTP status")?
+        .parse()?;
+    Ok((status, header_text, LiveWsClient { stream, leftover }))
+}
+
+async fn mock_terminal_ws(
+    State(st): State<MockNodeState>,
+    Path(id): Path<String>,
+    mut req: Request<Body>,
+) -> Result<Response, StatusCode> {
+    let label = match req.uri().query() {
+        Some(q) => format!("WS /v1/sandboxes/{id}/terminal?{q}"),
+        None => format!("WS /v1/sandboxes/{id}/terminal"),
+    };
+    st.authorize(req.headers(), &label)?;
+    let key = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_owned();
+    let accept = compute_ws_accept_key(&key);
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+        while let Ok((opcode, payload)) = ws_read_frame(&mut io).await {
+            match opcode {
+                0x2 => {
+                    let mut reply = b"PTY:".to_vec();
+                    reply.extend_from_slice(&payload);
+                    if ws_write_frame(&mut io, 0x2, &reply, false).await.is_err() {
+                        break;
+                    }
+                }
+                0x1 => {
+                    let text = String::from_utf8_lossy(&payload);
+                    let reply = format!("{{\"ack\":{text}}}");
+                    if ws_write_frame(&mut io, 0x1, reply.as_bytes(), false)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                0x8 => {
+                    let _ = ws_write_frame(&mut io, 0x8, &[], false).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut resp = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if let Ok(val) = HeaderValue::from_str(&accept) {
+        resp.headers_mut().insert(
+            axum::http::HeaderName::from_static("sec-websocket-accept"),
+            val,
+        );
+    }
+    Ok(resp)
+}
+
+async fn mock_browser_cdp_ws(
+    State(st): State<MockNodeState>,
+    Path(id): Path<String>,
+    mut req: Request<Body>,
+) -> Result<Response, StatusCode> {
+    let label = match req.uri().query() {
+        Some(q) => format!("WS /v1/sandboxes/{id}/browser/cdp?{q}"),
+        None => format!("WS /v1/sandboxes/{id}/browser/cdp"),
+    };
+    st.authorize(req.headers(), &label)?;
+    let key = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_owned();
+    let accept = compute_ws_accept_key(&key);
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+        while let Ok((opcode, payload)) = ws_read_frame(&mut io).await {
+            if opcode == 0x8 {
+                let _ = ws_write_frame(&mut io, 0x8, &[], false).await;
+                break;
+            }
+            if opcode == 0x1 {
+                let parsed: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                let rpc_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                let method = parsed
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let reply = json!({
+                    "id": rpc_id,
+                    "result": {
+                        "method": method,
+                        "sandbox_id": id,
+                        "engine": "blood-browser",
+                    }
+                });
+                let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                if ws_write_frame(&mut io, 0x1, &bytes, false).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut resp = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if let Ok(val) = HeaderValue::from_str(&accept) {
+        resp.headers_mut().insert(
+            axum::http::HeaderName::from_static("sec-websocket-accept"),
+            val,
+        );
+    }
+    Ok(resp)
+}
+
+async fn mock_browser_cdp_json_version(
+    State(st): State<MockNodeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Result<Json<Value>, StatusCode> {
+    let label = match uri.query() {
+        Some(q) => format!("GET /v1/sandboxes/{id}/browser/cdp/json/version?{q}"),
+        None => format!("GET /v1/sandboxes/{id}/browser/cdp/json/version"),
+    };
+    st.authorize(&headers, &label)?;
+    Ok(Json(json!({
+        "Browser": "BloodBrowser/1.0",
+        "Protocol-Version": "1.3",
+        "webSocketDebuggerUrl": format!("ws://127.0.0.1:9222/devtools/browser/{id}"),
+    })))
+}
+
+async fn mock_browser_cdp_json_list(
+    State(st): State<MockNodeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Result<Json<Value>, StatusCode> {
+    let label = match uri.query() {
+        Some(q) => format!("GET /v1/sandboxes/{id}/browser/cdp/json/list?{q}"),
+        None => format!("GET /v1/sandboxes/{id}/browser/cdp/json/list"),
+    };
+    st.authorize(&headers, &label)?;
+    Ok(Json(json!([
+        {
+            "id": "target-page-1",
+            "type": "page",
+            "title": "Smortbox Page",
+            "url": "https://example.com/",
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:9222/devtools/page/{id}-1"),
+        }
+    ])))
+}
+
+struct LiveCloudServer {
+    addr: std::net::SocketAddr,
+    harness: Harness,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveCloudServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_live_cloud_server() -> Result<LiveCloudServer, Box<dyn Error>> {
+    let key = MasterKey::from_passphrase("smortbox-cloud-live-ws-test-key");
+    let store = Store::open_in_memory(key)?;
+    let state = CloudState::new(store.clone()).with_node_token(NODE_TOKEN);
+    let app = api::router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let serve_app = app.clone();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    Ok(LiveCloudServer {
+        addr,
+        harness: Harness { app, store },
+        task,
+    })
+}
+
+#[tokio::test]
+async fn live_websocket_terminal_proxy_bidirectional_and_tenant_isolation() -> TestResult {
+    let node_key = "node_ws_pty_secret_99";
+    let node = spawn_mock_node("node-ws-pty-1", node_key).await?;
+    let cloud = spawn_live_cloud_server().await?;
+    let h = &cloud.harness;
+
+    let (_org_a, key_a) = h.signup("ws-a@example.com", "Alice", "ws-org-a", "pro").await?;
+    let (_org_b, key_b) = h.signup("ws-b@example.com", "Bob", "ws-org-b", "pro").await?;
+    h.register_node(json!({
+        "id": "node-ws-pty-1",
+        "region": "us-east-1",
+        "url": node.url,
+        "total_cpus": 8,
+        "total_memory_mb": 16_384,
+        "total_disk_gb": 100,
+        "api_key": node_key,
+    }))
+    .await?;
+
+    let (status, sbx) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", &key_a)],
+            Some(json!({ "name": "pty-vm" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sbx_id = str_field(&sbx, &["id"])?.to_owned();
+
+    // Non-upgrade HTTP request gets 426 Upgrade Required.
+    let (status, body) = h
+        .send(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx_id}/terminal"),
+            &[("X-API-Key", &key_a)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(body["error"]["code"], "upgrade_required");
+
+    // Read-only key lacking machines:write gets 403.
+    let ro_key = mint_scoped_key(h, &key_a, "pty-ro", &["machines:read"]).await?;
+    let (status, _, _) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx_id}/terminal"),
+        &[("X-API-Key", &ro_key)],
+    )
+    .await?;
+    assert_eq!(status, 403);
+
+    // Cross-tenant Org B is rejected with 404.
+    let (status, _, _) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx_id}/terminal"),
+        &[("Authorization", &format!("Bearer {key_b}"))],
+    )
+    .await?;
+    assert_eq!(status, 404);
+
+    // Live RFC 6455 WebSocket upgrade with ?token=sbk_... (must strip token, keep cols/rows, inject node bearer!).
+    let (status, hdrs, mut client) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx_id}/terminal?cols=120&token={key_a}&rows=40"),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 101, "expected 101 Switching Protocols, got:\n{hdrs}");
+    assert!(
+        hdrs.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "missing RFC 6455 Sec-WebSocket-Accept:\n{hdrs}"
+    );
+
+    // Bidirectional binary PTY frame exchange.
+    client.send_frame(0x2, b"echo hello-pty\n").await?;
+    let (opcode, bin_reply) = client.read_frame().await?;
+    assert_eq!(opcode, 0x2);
+    assert_eq!(bin_reply, b"PTY:echo hello-pty\n");
+
+    // Bidirectional text resize control frame exchange.
+    let resize_msg = r#"{"type":"resize","cols":120,"rows":40}"#;
+    client.send_frame(0x1, resize_msg.as_bytes()).await?;
+    let (opcode, txt_reply) = client.read_frame().await?;
+    assert_eq!(opcode, 0x1);
+    let txt_json: Value = serde_json::from_slice(&txt_reply)?;
+    assert_eq!(txt_json["ack"]["cols"], 120);
+    assert_eq!(txt_json["ack"]["rows"], 40);
+
+    client.send_frame(0x8, &[]).await?;
+
+    // Verify upstream node received clean path without client ?token=... and validated node bearer.
+    let recorded = node
+        .state
+        .requests
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r == &format!("WS /v1/sandboxes/{sbx_id}/terminal?cols=120&rows=40")),
+        "expected sanitized upstream query in {recorded:?}"
+    );
+    assert!(
+        recorded.iter().all(|r| !r.contains(&key_a) && !r.contains("token=")),
+        "client API key leaked to upstream node: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_websocket_cdp_proxy_and_discovery_with_api_key_and_ephemeral_token() -> TestResult {
+    let node_key = "node_ws_cdp_secret_77";
+    let node = spawn_mock_node("node-ws-cdp-1", node_key).await?;
+    let cloud = spawn_live_cloud_server().await?;
+    let h = &cloud.harness;
+
+    let (_org_a, key_a) = h.signup("cdp-ws-a@example.com", "Alice", "cdp-ws-org-a", "pro").await?;
+    let (_org_b, key_b) = h.signup("cdp-ws-b@example.com", "Bob", "cdp-ws-org-b", "pro").await?;
+    h.register_node(json!({
+        "id": "node-ws-cdp-1",
+        "region": "us-east-1",
+        "url": node.url,
+        "total_cpus": 8,
+        "total_memory_mb": 16_384,
+        "total_disk_gb": 100,
+        "api_key": node_key,
+    }))
+    .await?;
+
+    let (status, sbx1) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", &key_a)],
+            Some(json!({ "name": "cdp-vm-1" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sbx1_id = str_field(&sbx1, &["id"])?.to_owned();
+
+    let (status, sbx2) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", &key_a)],
+            Some(json!({ "name": "cdp-vm-2" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sbx2_id = str_field(&sbx2, &["id"])?.to_owned();
+
+    // Issue ephemeral Ed25519 sbcdp_v1 token bound strictly to sbx1.
+    let (status, tok_resp) = h
+        .send(
+            Method::POST,
+            &format!("/v1/sandboxes/{sbx1_id}/browser/cdp-token"),
+            &[("X-API-Key", &key_a)],
+            Some(json!({ "ttl_seconds": 300 })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let cdp_token = str_field(&tok_resp, &["token"])?.to_owned();
+    assert!(cdp_token.starts_with("sbcdp_v1."));
+
+    assert_cdp_discovery_and_rejections(&cloud, &key_a, &key_b, &sbx1_id, &sbx2_id, &cdp_token)
+        .await?;
+    assert_cdp_ws_roundtrips(&cloud, &node, &key_a, &sbx1_id, &cdp_token).await?;
+    Ok(())
+}
+
+async fn assert_cdp_discovery_and_rejections(
+    cloud: &LiveCloudServer,
+    key_a: &str,
+    key_b: &str,
+    sbx1_id: &str,
+    sbx2_id: &str,
+    cdp_token: &str,
+) -> TestResult {
+    let h = &cloud.harness;
+
+    // 1) /cdp/json/version & /cdp/json/list with browser:read API key rewrite webSocketDebuggerUrl.
+    let read_key = mint_scoped_key(h, key_a, "cdp-ro", &["browser:read"]).await?;
+    let (status, ver_json) = h
+        .send(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx1_id}/browser/cdp/json/version"),
+            &[("X-API-Key", &read_key), ("Host", "api.smortbox.dev")],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "json/version failed: {ver_json}");
+    assert_eq!(ver_json["Browser"], "BloodBrowser/1.0");
+    assert_eq!(
+        ver_json["webSocketDebuggerUrl"],
+        format!("ws://api.smortbox.dev/v1/sandboxes/{sbx1_id}/browser/cdp")
+    );
+
+    // 2) /cdp/json/list with ephemeral sbcdp_v1 query token also succeeds and rewrites debugger URLs.
+    let (status, list_json) = h
+        .send(
+            Method::GET,
+            &format!("/v1/sandboxes/{sbx1_id}/browser/cdp/json/list?token={cdp_token}"),
+            &[("Host", "api.smortbox.dev"), ("X-Forwarded-Proto", "https")],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "json/list failed: {list_json}");
+    assert_eq!(
+        list_json[0]["webSocketDebuggerUrl"],
+        format!("wss://api.smortbox.dev/v1/sandboxes/{sbx1_id}/browser/cdp")
+    );
+
+    // 3) Tampered sbcdp_v1 token -> 401; wrong-sandbox token -> 403; cross-tenant -> 404.
+    let mut tampered = cdp_token.to_owned();
+    let last = tampered.pop().unwrap_or('A');
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let (status, _, _) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx1_id}/browser/cdp?token={tampered}"),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 401);
+
+    let (status, _, _) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx2_id}/browser/cdp"),
+        &[("X-CDP-Token", cdp_token)],
+    )
+    .await?;
+    assert_eq!(status, 403);
+
+    let (status, _, _) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx1_id}/browser/cdp"),
+        &[("X-API-Key", key_b)],
+    )
+    .await?;
+    assert_eq!(status, 404);
+    Ok(())
+}
+
+async fn assert_cdp_ws_roundtrips(
+    cloud: &LiveCloudServer,
+    node: &MockNodeHandle,
+    key_a: &str,
+    sbx1_id: &str,
+    cdp_token: &str,
+) -> TestResult {
+    // Live bidirectional CDP JSON-RPC over WebSocket using ephemeral ?token=sbcdp_v1...
+    let (status, _, mut cdp_client) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx1_id}/browser/cdp?token={cdp_token}"),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 101);
+    let rpc_req = json!({
+        "id": 42,
+        "method": "Runtime.evaluate",
+        "params": { "expression": "1 + 1" }
+    });
+    cdp_client
+        .send_frame(0x1, &serde_json::to_vec(&rpc_req)?)
+        .await?;
+    let (opcode, raw_reply) = cdp_client.read_frame().await?;
+    assert_eq!(opcode, 0x1);
+    let rpc_reply: Value = serde_json::from_slice(&raw_reply)?;
+    assert_eq!(rpc_reply["id"], 42);
+    assert_eq!(rpc_reply["result"]["method"], "Runtime.evaluate");
+    assert_eq!(rpc_reply["result"]["sandbox_id"], sbx1_id);
+    cdp_client.send_frame(0x8, &[]).await?;
+
+    // Live bidirectional CDP JSON-RPC over WebSocket using scoped browser:write sbk_... key.
+    let write_key = mint_scoped_key(&cloud.harness, key_a, "cdp-rw", &["browser:write"]).await?;
+    let (status, _, mut key_client) = ws_client_handshake(
+        cloud.addr,
+        &format!("/v1/sandboxes/{sbx1_id}/browser/cdp"),
+        &[("Authorization", &format!("Bearer {write_key}"))],
+    )
+    .await?;
+    assert_eq!(status, 101);
+    key_client
+        .send_frame(0x1, br#"{"id":7,"method":"Page.navigate"}"#)
+        .await?;
+    let (opcode, raw_reply2) = key_client.read_frame().await?;
+    assert_eq!(opcode, 0x1);
+    let rpc_reply2: Value = serde_json::from_slice(&raw_reply2)?;
+    assert_eq!(rpc_reply2["id"], 7);
+    assert_eq!(rpc_reply2["result"]["method"], "Page.navigate");
+    key_client.send_frame(0x8, &[]).await?;
+
+    // Ensure token query param was never forwarded upstream.
+    let recorded = node
+        .state
+        .requests
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert!(
+        recorded
+            .iter()
+            .all(|r| !r.contains("sbcdp_v1") && !r.contains("token=")),
+        "CDP token leaked to upstream node: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_org_rate_limiter_enforces_rpm_headers_and_org_isolation() -> TestResult {
+    let key = MasterKey::from_passphrase("smortbox-cloud-ratelimit-test-key");
+    let store = Store::open_in_memory(key)?;
+    let state = CloudState::new(store.clone())
+        .with_node_token(NODE_TOKEN)
+        .with_rate_limit_rpm(Some(3));
+    let h = Harness {
+        app: api::router(state),
+        store,
+    };
+
+    let (_org_a, key_a) = h.signup("rl-a@example.com", "Alice", "rl-org-a", "pro").await?;
+    let (_org_b, key_b) = h.signup("rl-b@example.com", "Bob", "rl-org-b", "free").await?;
+
+    // First 3 requests for Org A succeed with X-RateLimit-Limit: 3 and decreasing remaining.
+    for expected_rem in ["2", "1", "0"] {
+        let (status, headers, _bytes) = h
+            .send_bytes(Method::GET, "/v1/orgs", &[("X-API-Key", &key_a)], Vec::new())
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("x-ratelimit-limit").and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(
+            headers
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_rem)
+        );
+        assert!(headers.get("x-ratelimit-reset").is_some());
+    }
+
+    // 4th request for Org A is rejected with 429 rate_limit_exceeded + Retry-After.
+    let (status, headers, body_bytes) = h
+        .send_bytes(Method::GET, "/v1/orgs", &[("X-API-Key", &key_a)], Vec::new())
+        .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = serde_json::from_slice(&body_bytes)?;
+    assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(body["error"]["retryable"], true);
+    assert_eq!(
+        headers.get("x-ratelimit-limit").and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
+    assert_eq!(
+        headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    let retry_after: u64 = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Retry-After header")?
+        .parse()?;
+    assert!(retry_after >= 1);
+
+    // Org B has an independent token bucket and succeeds immediately.
+    let (status, headers, _bytes) = h
+        .send_bytes(Method::GET, "/v1/orgs", &[("X-API-Key", &key_b)], Vec::new())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("x-ratelimit-limit").and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
+    assert_eq!(
+        headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+
+    // Verify Prometheus counter captured the 1 rate-limited request.
+    let (status, _ct, metrics_bytes) = h
+        .send_raw(Method::GET, "/metrics", &[("X-Node-Token", NODE_TOKEN)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let metrics_text = String::from_utf8(metrics_bytes)?;
+    assert!(
+        metrics_text.contains("smortbox_cloud_rate_limited_total 1\n"),
+        "expected rate_limited_total 1 in:\n{metrics_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prometheus_metrics_and_interactive_openapi_docs_explorer() -> TestResult {
+    let pool_token = "pool_metrics_tok";
+    let pool = spawn_mock_blood_browser(pool_token).await?;
+    let node_key = "node_metrics_key";
+    let node = spawn_mock_node("node-metrics-1", node_key).await?;
+    let h = Harness::with_blood_browser(&pool.url, Some(pool_token))?;
+
+    let (_org1, key1) = h.signup("m1@example.com", "M1", "metrics-org-1", "pro").await?;
+    let (_org2, _key2) = h.signup("m2@example.com", "M2", "metrics-org-2", "free").await?;
+    h.register_node(json!({
+        "id": "node-metrics-1",
+        "region": "us-east-1",
+        "url": node.url,
+        "total_cpus": 16,
+        "total_memory_mb": 32_768,
+        "total_disk_gb": 200,
+        "api_key": node_key,
+    }))
+    .await?;
+    h.register_node(json!({
+        "id": "node-metrics-2",
+        "region": "eu-west-1",
+        "url": "http://127.0.0.1:9",
+        "total_cpus": 8,
+        "total_memory_mb": 16_384,
+        "total_disk_gb": 100,
+    }))
+    .await?;
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/nodes/node-metrics-2/heartbeat",
+            &[("X-Node-Token", NODE_TOKEN)],
+            Some(json!({
+                "used_cpus": 0,
+                "used_memory_mb": 0,
+                "used_disk_gb": 0,
+                "status": "draining",
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Create 2 sandboxes and pause 1 so running=1 and paused=1.
+    let (status, sbx_run) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", &key1)],
+            Some(json!({ "name": "run-vm", "region": "us-east-1" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(sbx_run["id"].is_string());
+
+    let (status, sbx_pause) = h
+        .send(
+            Method::POST,
+            "/v1/sandboxes",
+            &[("X-API-Key", &key1)],
+            Some(json!({ "name": "pause-vm", "region": "us-east-1" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let pause_id = str_field(&sbx_pause, &["id"])?.to_owned();
+    let (status, _) = h
+        .send(
+            Method::POST,
+            &format!("/v1/sandboxes/{pause_id}/pause"),
+            &[("X-API-Key", &key1)],
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Execute 1 Blood Browser job so smortbox_cloud_browser_jobs_total == 1.
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/v1/browser/markdown",
+            &[("X-API-Key", &key1)],
+            Some(json!({ "url": "https://example.com/" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_prometheus_metrics_endpoints(&h, &key1).await?;
+    assert_docs_explorer_and_openapi(&h).await?;
+    Ok(())
+}
+
+async fn assert_prometheus_metrics_endpoints(h: &Harness, key1: &str) -> TestResult {
+    // Unauthenticated /metrics -> 401.
+    let (status, unauth) = h.send(Method::GET, "/metrics", &[], None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth["error"]["code"], "unauthorized");
+
+    // Scoped key without orgs:read -> 403.
+    let no_orgs_key = mint_scoped_key(h, key1, "metrics-denied", &["machines:read"]).await?;
+    let (status, forbidden) = h
+        .send(Method::GET, "/metrics", &[("X-API-Key", &no_orgs_key)], None)
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden["error"]["code"], "missing_scope");
+
+    // X-Node-Token -> 200 text/plain; version=0.0.4 with live gauges & counters.
+    let (status, ct, bytes) = h
+        .send_raw(Method::GET, "/metrics", &[("X-Node-Token", NODE_TOKEN)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ct.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let prom = String::from_utf8(bytes)?;
+    for expected in [
+        "smortbox_cloud_orgs_total 2",
+        "smortbox_cloud_nodes_total{status=\"online\"} 1",
+        "smortbox_cloud_nodes_total{status=\"draining\"} 1",
+        "smortbox_cloud_nodes_total{status=\"offline\"} 0",
+        "smortbox_cloud_sandboxes_total{state=\"running\"} 1",
+        "smortbox_cloud_sandboxes_total{state=\"paused\"} 1",
+        "smortbox_cloud_browser_jobs_total 1",
+        "smortbox_cloud_requests_total ",
+        "smortbox_cloud_rate_limited_total 0",
+        "smortbox_cloud_uptime_seconds ",
+    ] {
+        assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
+    }
+
+    // Admin sbk_... key with orgs:read (wildcard *) also works on /metrics.
+    let (status, ct2, _) = h
+        .send_raw(Method::GET, "/metrics", &[("X-API-Key", key1)], None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ct2.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    Ok(())
+}
+
+async fn assert_docs_explorer_and_openapi(h: &Harness) -> TestResult {
+    // GET /docs returns self-contained CSP-safe Obsidian+Lime Interactive API Explorer.
+    let (status, headers, docs_bytes) = h
+        .send_bytes(Method::GET, "/docs", &[], Vec::new())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'self'"), "unexpected CSP: {csp}");
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get(header::X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let docs_html = String::from_utf8(docs_bytes)?;
+    for needle in [
+        "Smortbox Cloud Interactive API Explorer",
+        "/v1/openapi.json",
+        "Try Request",
+        "#090b0f",
+        "#bfff00",
+        "Auth & Orgs",
+        "Blood Browser",
+        "SSH & CDP Tokens",
+    ] {
+        assert!(docs_html.contains(needle), "missing '{needle}' in /docs HTML");
+    }
+    assert!(!docs_html.contains("https://cdn."), "unexpected CDN in /docs HTML");
+    assert!(!docs_html.contains("unpkg.com"), "unexpected CDN in /docs HTML");
+
+    // OpenAPI spec advertises all new Wave 5 endpoints.
+    let (status, openapi) = h.send(Method::GET, "/v1/openapi.json", &[], None).await?;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/docs",
+        "/metrics",
+        "/v1/sandboxes/{id}/terminal",
+        "/v1/sandboxes/{id}/browser/cdp",
+        "/v1/sandboxes/{id}/browser/cdp/json/version",
+        "/v1/sandboxes/{id}/browser/cdp/json/list",
+    ] {
+        assert!(
+            openapi["paths"][path].is_object(),
+            "OpenAPI spec missing path {path}"
+        );
+    }
     Ok(())
 }

@@ -771,6 +771,14 @@ pub struct SandboxRoute {
     pub node_bearer_token: Option<String>,
 }
 
+/// Aggregated control-plane inventory counts for Prometheus `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMetricsSnapshot {
+    pub orgs_total: u64,
+    pub nodes_by_status: BTreeMap<String, u64>,
+    pub sandboxes_by_state: BTreeMap<String, u64>,
+}
+
 /// Checks whether `granted` scopes authorize the `required` scope string.
 ///
 /// Supports exact matches, full wildcard (`*`), and namespace wildcards (`billing:*`).
@@ -3389,6 +3397,115 @@ impl Store {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    /// Lightweight read-only lookup resolving a valid (non-revoked, non-expired) API key
+    /// to its `(org_id, Plan)` for per-organization rate limiting.
+    ///
+    /// Returns `None` if the key does not exist, is revoked, or has expired so that the
+    /// downstream route handler produces the authoritative `401` response.
+    #[must_use]
+    pub fn lookup_org_plan_for_api_key(&self, raw_key: &str) -> Option<(String, Plan)> {
+        let key_hash = sha256_hex(raw_key.as_bytes());
+        let now = now_unix();
+        let conn = self.lock();
+        let row: Option<(String, String, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT k.org_id, o.plan, k.expires_at, k.revoked_at
+                 FROM api_keys k
+                 JOIN orgs o ON o.id = k.org_id
+                 WHERE k.key_hash = ?1",
+                params![key_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()?;
+
+        let (org_id, plan_str, expires_at, revoked_at) = row?;
+        if revoked_at.is_some() {
+            return None;
+        }
+        if let Some(exp) = expires_at
+            && now >= exp
+        {
+            return None;
+        }
+        let plan = Plan::from_str(&plan_str).unwrap_or(Plan::Free);
+        Some((org_id, plan))
+    }
+
+    /// Resolves an organization's [`Plan`] by `org_id`, returning `None` if not found.
+    #[must_use]
+    pub fn get_org_plan(&self, org_id: &str) -> Option<Plan> {
+        let conn = self.lock();
+        let plan_str: Option<String> = conn
+            .query_row(
+                "SELECT plan FROM orgs WHERE id = ?1",
+                params![org_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?;
+        Some(Plan::from_str(&plan_str?).unwrap_or(Plan::Free))
+    }
+
+    /// Collects consistent org, fleet-node, and sandbox counts for Prometheus `/metrics`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] on database query failure.
+    pub fn metrics_snapshot(
+        &self,
+        heartbeat_ttl_secs: i64,
+    ) -> Result<StoreMetricsSnapshot, StoreError> {
+        let now = now_unix();
+        let conn = self.lock();
+
+        let orgs_raw: i64 = conn.query_row("SELECT COUNT(*) FROM orgs", [], |r| r.get(0))?;
+        let orgs_total = u64::try_from(orgs_raw).unwrap_or(0);
+
+        let mut nodes_by_status = BTreeMap::new();
+        nodes_by_status.insert("online".to_owned(), 0);
+        nodes_by_status.insert("draining".to_owned(), 0);
+        nodes_by_status.insert("offline".to_owned(), 0);
+
+        let mut node_stmt = conn.prepare("SELECT status, last_heartbeat FROM nodes")?;
+        let node_rows = node_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in node_rows {
+            let (status, last_heartbeat) = row?;
+            let effective = if status == "online"
+                && heartbeat_ttl_secs > 0
+                && now.saturating_sub(last_heartbeat) > heartbeat_ttl_secs
+            {
+                "offline".to_owned()
+            } else {
+                status
+            };
+            *nodes_by_status.entry(effective).or_insert(0) += 1;
+        }
+
+        let mut sandboxes_by_state = BTreeMap::new();
+        sandboxes_by_state.insert("running".to_owned(), 0);
+        sandboxes_by_state.insert("paused".to_owned(), 0);
+        sandboxes_by_state.insert("deleted".to_owned(), 0);
+
+        let mut sbx_stmt =
+            conn.prepare("SELECT state, COUNT(*) FROM sandboxes_index GROUP BY state")?;
+        let sbx_rows = sbx_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in sbx_rows {
+            let (state, count) = row?;
+            let count_u64 = u64::try_from(count).unwrap_or(0);
+            *sandboxes_by_state.entry(state).or_insert(0) += count_u64;
+        }
+
+        Ok(StoreMetricsSnapshot {
+            orgs_total,
+            nodes_by_status,
+            sandboxes_by_state,
+        })
     }
 }
 

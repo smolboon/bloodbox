@@ -1,13 +1,17 @@
 //! Axum HTTP REST API and hosted Streamable HTTP MCP server for `smortbox-cloud`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -32,6 +36,7 @@ use crate::crypto::{
 use crate::proxy::{
     NodeProxy, ProxyError, ProxyMethod, ProxyRequest, ProxyResponse, build_node_create_payload,
 };
+use crate::ratelimit::{RateLimitDecision, RateLimiter};
 use crate::scheduler::{DEFAULT_HEARTBEAT_TTL_SECS, NodeStatus};
 use crate::ssh::{IssueSshTokenInput, SshCa, SshError};
 use crate::store::{
@@ -41,6 +46,10 @@ use crate::store::{
 };
 use crate::web;
 use crate::webhooks::WebhookDispatcher;
+use crate::ws_proxy::{
+    self, WsProxyConfig, WsProxyError, extract_query_token, path_with_sanitized_query,
+    rewrite_cdp_debugger_urls,
+};
 
 const MAX_JSON_BYTES: usize = 256 * 1024;
 const MAX_BROWSER_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -63,6 +72,11 @@ pub struct CloudState {
     ssh_ca: Option<SshCa>,
     pub blood_browser: Option<BrowserPoolConfig>,
     cdp_ca: Option<CdpTokenAuthority>,
+    pub rate_limiter: RateLimiter,
+    pub total_requests: Arc<AtomicU64>,
+    pub total_browser_jobs: Arc<AtomicU64>,
+    pub total_rate_limited: Arc<AtomicU64>,
+    started_at: Instant,
 }
 
 impl CloudState {
@@ -83,7 +97,25 @@ impl CloudState {
             ssh_ca,
             blood_browser: None,
             cdp_ca,
+            rate_limiter: RateLimiter::new(None),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            total_browser_jobs: Arc::new(AtomicU64::new(0)),
+            total_rate_limited: Arc::new(AtomicU64::new(0)),
+            started_at: Instant::now(),
         }
+    }
+
+    /// Overrides the per-organization rate limit in requests per minute (`None` restores plan defaults).
+    #[must_use]
+    pub fn with_rate_limit_rpm(mut self, rpm: Option<u32>) -> Self {
+        self.rate_limiter = RateLimiter::new(rpm);
+        self
+    }
+
+    /// Returns elapsed uptime in whole seconds since this [`CloudState`] was created.
+    #[must_use]
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
     }
 
     /// Configures a shared serverless `blood-browser` pool URL and optional bearer token.
@@ -218,13 +250,15 @@ impl CloudState {
 /// Builds the full `smortbox-cloud` Axum router.
 pub fn router(state: CloudState) -> Router {
     let app = Router::new()
-        // Interactive Web Console & Agent Claim UI (unauthenticated)
+        // Interactive Web Console, API Explorer & Agent Claim UI (unauthenticated)
         .route("/", get(web::console_page))
         .route("/app", get(web::console_page))
+        .route("/docs", get(web::docs_page))
         .route("/claim", get(web::claim_page))
         .route("/claim/{code}", get(web::claim_page_with_path))
-        // Discovery & health (unauthenticated)
+        // Discovery, health & Prometheus observability
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         .route("/llms.txt", get(llms_txt))
         .route("/v1/openapi.json", get(openapi_json))
         // Auth & Organizations
@@ -311,6 +345,10 @@ pub fn router(state: CloudState) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_and_metrics_middleware,
+        ))
         .with_state(state)
 }
 
@@ -378,7 +416,9 @@ fn mount_sandbox_gateway_routes(router: Router<CloudState>) -> Router<CloudState
                 .post(proxy_desktop_post)
                 .delete(proxy_desktop_delete),
         )
-        // Per-Sandbox Isolated Blood Browser Routes
+        // Live WebSocket Interactive Terminal Gateway
+        .route("/v1/sandboxes/{id}/terminal", get(sandbox_terminal_ws))
+        // Per-Sandbox Isolated Blood Browser & Live CDP WebSocket Gateway Routes
         .route(
             "/v1/sandboxes/{id}/browser/start",
             post(start_sandbox_browser),
@@ -390,6 +430,18 @@ fn mount_sandbox_gateway_routes(router: Router<CloudState>) -> Router<CloudState
         .route(
             "/v1/sandboxes/{id}/browser/status",
             get(sandbox_browser_status),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp",
+            get(sandbox_browser_cdp_ws),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/version",
+            get(sandbox_browser_cdp_json_version),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/list",
+            get(sandbox_browser_cdp_json_list),
         )
         .route(
             "/v1/sandboxes/{id}/browser/cdp-token",
@@ -597,6 +649,12 @@ impl From<BrowserValidationError> for ApiError {
     }
 }
 
+impl From<WsProxyError> for ApiError {
+    fn from(err: WsProxyError) -> Self {
+        Self::new(err.status_code(), err.code(), err.to_string(), err.retryable())
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = ErrorEnvelope {
@@ -611,9 +669,100 @@ impl IntoResponse for ApiError {
         let response = (self.status, Json(body)).into_response();
         if self.status == StatusCode::UNAUTHORIZED {
             ([(header::WWW_AUTHENTICATE, "Bearer")], response).into_response()
+        } else if self.status == StatusCode::UPGRADE_REQUIRED {
+            (
+                [
+                    (header::UPGRADE, "websocket"),
+                    (header::CONNECTION, "Upgrade"),
+                ],
+                response,
+            )
+                .into_response()
         } else {
             response
         }
+    }
+}
+
+async fn rate_limit_and_metrics_middleware(
+    State(state): State<CloudState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    let decision = evaluate_request_rate_limit(&state, req.headers(), req.uri());
+    if let Some(dec) = decision {
+        if !dec.allowed {
+            state.total_rate_limited.fetch_add(1, Ordering::Relaxed);
+            let mut resp = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                format!(
+                    "organization rate limit of {} requests/minute exceeded; retry after {}s",
+                    dec.limit, dec.retry_after_secs
+                ),
+                true,
+            )
+            .with_details(json!({
+                "limit_rpm": dec.limit,
+                "retry_after_secs": dec.retry_after_secs,
+                "reset_unix": dec.reset_unix,
+            }))
+            .into_response();
+            apply_rate_limit_headers(&mut resp, dec);
+            if let Ok(val) = HeaderValue::from_str(&dec.retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
+        let mut resp = next.run(req).await;
+        apply_rate_limit_headers(&mut resp, dec);
+        return resp;
+    }
+
+    next.run(req).await
+}
+
+fn evaluate_request_rate_limit(
+    state: &CloudState,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<RateLimitDecision> {
+    if extract_node_token(headers).is_some_and(|tok| state.matches_node_token(tok)) {
+        return None;
+    }
+
+    let cdp_header = headers
+        .get("x-cdp-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_tok = extract_query_token(uri);
+    let candidate = cdp_header
+        .or_else(|| extract_header_token(headers))
+        .or(query_tok.as_deref())?;
+
+    if candidate.starts_with("sbcdp_v1.") {
+        let claims = state.cdp_ca.as_ref()?.verify_token(candidate).ok()?;
+        let plan = state.store.get_org_plan(&claims.org_id).unwrap_or(Plan::Free);
+        return Some(state.rate_limiter.check_org(&claims.org_id, plan));
+    }
+
+    let (org_id, plan) = state.store.lookup_org_plan_for_api_key(candidate)?;
+    Some(state.rate_limiter.check_org(&org_id, plan))
+}
+
+fn apply_rate_limit_headers(response: &mut Response, decision: RateLimitDecision) {
+    let headers = response.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&decision.limit.to_string()) {
+        headers.insert(HeaderName::from_static("x-ratelimit-limit"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&decision.remaining.to_string()) {
+        headers.insert(HeaderName::from_static("x-ratelimit-remaining"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&decision.reset_unix.to_string()) {
+        headers.insert(HeaderName::from_static("x-ratelimit-reset"), val);
     }
 }
 
@@ -736,6 +885,94 @@ async fn healthz() -> Json<Value> {
     }))
 }
 
+async fn prometheus_metrics(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _caller = authenticate_node_or_key(&state, &headers, "orgs:read")?;
+    let snap = state.store.metrics_snapshot(state.heartbeat_ttl_secs)?;
+    let total_requests = state.total_requests.load(Ordering::Relaxed);
+    let total_browser_jobs = state.total_browser_jobs.load(Ordering::Relaxed);
+    let total_rate_limited = state.total_rate_limited.load(Ordering::Relaxed);
+    let uptime_seconds = state.uptime_seconds();
+
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "# HELP smortbox_cloud_orgs_total Total registered organizations.");
+    let _ = writeln!(out, "# TYPE smortbox_cloud_orgs_total gauge");
+    let _ = writeln!(out, "smortbox_cloud_orgs_total {}", snap.orgs_total);
+
+    let _ = writeln!(out, "# HELP smortbox_cloud_nodes_total Fleet compute nodes grouped by status.");
+    let _ = writeln!(out, "# TYPE smortbox_cloud_nodes_total gauge");
+    for (status, count) in &snap.nodes_by_status {
+        let escaped = escape_prom_label(status);
+        let _ = writeln!(out, "smortbox_cloud_nodes_total{{status=\"{escaped}\"}} {count}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_cloud_sandboxes_total Indexed sandboxes grouped by lifecycle state."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_cloud_sandboxes_total gauge");
+    for (sbx_state, count) in &snap.sandboxes_by_state {
+        let escaped = escape_prom_label(sbx_state);
+        let _ = writeln!(
+            out,
+            "smortbox_cloud_sandboxes_total{{state=\"{escaped}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_cloud_requests_total Total HTTP requests handled by smortbox-cloud."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_cloud_requests_total counter");
+    let _ = writeln!(out, "smortbox_cloud_requests_total {total_requests}");
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_cloud_browser_jobs_total Total Blood Browser jobs processed."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_cloud_browser_jobs_total counter");
+    let _ = writeln!(out, "smortbox_cloud_browser_jobs_total {total_browser_jobs}");
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_cloud_rate_limited_total Total requests rejected with HTTP 429 rate limiting."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_cloud_rate_limited_total counter");
+    let _ = writeln!(out, "smortbox_cloud_rate_limited_total {total_rate_limited}");
+
+    let _ = writeln!(
+        out,
+        "# HELP smortbox_cloud_uptime_seconds Control plane process uptime in seconds."
+    );
+    let _ = writeln!(out, "# TYPE smortbox_cloud_uptime_seconds gauge");
+    let _ = writeln!(out, "smortbox_cloud_uptime_seconds {uptime_seconds}");
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response())
+}
+
+fn escape_prom_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 async fn llms_txt() -> Response {
     const BODY: &str = "\
 # Smortbox Cloud Control Plane (v0.2.0)
@@ -757,8 +994,10 @@ Send a scoped org API key (`sbk_...`) using either:
 
 ## Core Endpoints
 - `GET  /` / `GET /app`                   Interactive Smortbox Cloud Web Console
+- `GET  /docs`                            Interactive Smortbox Cloud OpenAPI Explorer
 - `GET  /claim` / `GET /claim?code=...`   Human Agent Self-Signup Approval UI
 - `GET  /healthz`                         Service health check
+- `GET  /metrics`                         Prometheus metrics (`X-Node-Token` or `orgs:read`)
 - `GET  /llms.txt`                        This agent guide
 - `GET  /v1/openapi.json`                 OpenAPI 3.1.0 specification
 - `POST /v1/auth/signup`                  Create user, personal org, initial credits & admin key
@@ -786,12 +1025,15 @@ Send a scoped org API key (`sbk_...`) using either:
 - `GET/PUT/DELETE /v1/sandboxes/{id}/files` & `GET/PUT /files/content` File & binary content proxy (`machines:read`/`machines:write`, 64 MiB limit)
 - `GET/POST /v1/sandboxes/{id}/programs`, `GET/DELETE /programs/{pid}`, `GET /programs/{pid}/output` Background program proxy (`machines:read`/`machines:write`)
 - `GET/POST/DELETE /v1/sandboxes/{id}/ports` & `/desktop/*` Live node proxy (`machines:read`/`machines:write`)
+- `GET  /v1/sandboxes/{id}/terminal`      Live bidirectional WebSocket PTY terminal tunnel (`machines:write`; supports `X-API-Key`, `Authorization: Bearer`, or `?token=sbk_...`)
 - `POST /v1/sandboxes/{id}/ssh-token`     Issue Ed25519-signed ephemeral SSH/Connect access token (`machines:write`)
 - `POST /v1/ssh-token/verify`             Verify Ed25519 signature and expiry of an ephemeral SSH/Connect token
 - `GET  /v1/browser/health`               Probe Blood Browser engine pool or report sandbox-only mode (`browser:read`)
 - `POST /v1/browser/{op}`                 Serverless/hybrid Blood Browser job (`render|screenshot|markdown|html|text|links|metadata|tables|extract|evaluate|pdf`; `browser:read` or `browser:write` for `evaluate`/`actions`/`script`; optional `sandbox_id` routes to isolated microVM)
 - `POST /v1/sandboxes/{id}/browser/start|stop` Start or stop per-sandbox isolated Blood Browser daemon (`browser:write` or `machines:write`)
 - `GET  /v1/sandboxes/{id}/browser/status` Inspect per-sandbox Blood Browser status (`browser:read` or `machines:read`)
+- `GET  /v1/sandboxes/{id}/browser/cdp`   Live bidirectional WebSocket CDP tunnel (`sbk_...` with `browser:write`/`machines:write` or ephemeral `sbcdp_v1...` token)
+- `GET  /v1/sandboxes/{id}/browser/cdp/json/version|list` CDP discovery endpoints with rewritten cloud `webSocketDebuggerUrl` (`browser:read`/`machines:read` or `sbcdp_v1...`)
 - `POST /v1/sandboxes/{id}/browser/{op}`  Run Blood Browser operation inside an isolated Firecracker sandbox (`browser:read`/`browser:write` or `machines:write`)
 - `POST /v1/sandboxes/{id}/browser/cdp-token` Issue ephemeral Ed25519 `sbcdp_v1` CDP access token (`browser:write` or `machines:write`)
 - `POST /v1/browser/cdp-token/verify`     Verify Ed25519 signature, binding, and expiry of an ephemeral `sbcdp_v1` CDP token
@@ -891,7 +1133,9 @@ fn insert_extra_openapi_paths(paths: &mut Map<String, Value>) {
     for (path, spec) in [
         ("/", json!({ "get": { "summary": "Interactive Smortbox Cloud Web Console" } })),
         ("/app", json!({ "get": { "summary": "Interactive Smortbox Cloud Web Console" } })),
+        ("/docs", json!({ "get": { "summary": "Interactive Smortbox Cloud OpenAPI Explorer" } })),
         ("/claim", json!({ "get": { "summary": "Human Agent Self-Signup Approval UI" } })),
+        ("/metrics", json!({ "get": { "summary": "Prometheus text exposition metrics (X-Node-Token or orgs:read)" } })),
         ("/v1/snapshots", json!({ "get": { "summary": "Aggregate cached snapshots across online fleet nodes" } })),
         ("/v1/snapshots/import", json!({ "post": { "summary": "Import a snapshot onto a healthy online fleet node" } })),
         ("/v1/snapshots/{id}", json!({ "delete": { "summary": "Delete a snapshot from fleet nodes and inventory" } })),
@@ -939,9 +1183,13 @@ fn insert_extra_openapi_paths(paths: &mut Map<String, Value>) {
         ("/v1/browser/health", json!({ "get": { "summary": "Probe Blood Browser worker pool or report sandbox-only mode (scope: browser:read)" } })),
         ("/v1/browser/{op}", json!({ "post": { "summary": "Execute serverless or hybrid Blood Browser operation (scopes: browser:read / browser:write)" } })),
         ("/v1/browser/cdp-token/verify", json!({ "post": { "summary": "Cryptographically verify an ephemeral Ed25519 sbcdp_v1 CDP token" } })),
+        ("/v1/sandboxes/{id}/terminal", json!({ "get": { "summary": "Live bidirectional WebSocket PTY terminal tunnel to owning node (scope: machines:write)" } })),
         ("/v1/sandboxes/{id}/browser/start", json!({ "post": { "summary": "Start per-sandbox isolated Blood Browser via owning node (scopes: browser:write / machines:write)" } })),
         ("/v1/sandboxes/{id}/browser/stop", json!({ "post": { "summary": "Stop per-sandbox isolated Blood Browser via owning node (scopes: browser:write / machines:write)" } })),
         ("/v1/sandboxes/{id}/browser/status", json!({ "get": { "summary": "Inspect per-sandbox Blood Browser status via owning node (scopes: browser:read / machines:read)" } })),
+        ("/v1/sandboxes/{id}/browser/cdp", json!({ "get": { "summary": "Live bidirectional WebSocket CDP tunnel to owning node (sbk_... or ephemeral sbcdp_v1... token)" } })),
+        ("/v1/sandboxes/{id}/browser/cdp/json/version", json!({ "get": { "summary": "Proxy CDP /json/version with rewritten cloud webSocketDebuggerUrl (browser:read or sbcdp_v1...)" } })),
+        ("/v1/sandboxes/{id}/browser/cdp/json/list", json!({ "get": { "summary": "Proxy CDP /json/list with rewritten cloud webSocketDebuggerUrl (browser:read or sbcdp_v1...)" } })),
         ("/v1/sandboxes/{id}/browser/{op}", json!({ "post": { "summary": "Execute Blood Browser operation inside an isolated Firecracker sandbox (scopes: browser:read / browser:write / machines:write)" } })),
         ("/v1/sandboxes/{id}/browser/cdp-token", json!({ "post": { "summary": "Issue an ephemeral Ed25519 sbcdp_v1 CDP access token for a sandbox (scopes: browser:write / machines:write)" } })),
         ("/mcp", json!({ "post": { "summary": "Hosted Streamable HTTP MCP endpoint (JSON-RPC 2.0)" } })),
@@ -3877,6 +4125,7 @@ async fn serverless_browser_op(
     Ok(with_browser_engine_header(upstream.into_axum_response()))
 }
 
+
 enum BrowserTarget<'a> {
     SharedPool(&'a BrowserPoolConfig),
     Sandbox(Box<SandboxRoute>),
@@ -3924,6 +4173,7 @@ async fn execute_serverless_browser_job(
         cost,
         state.credits_enabled,
     )?;
+    state.total_browser_jobs.fetch_add(1, Ordering::Relaxed);
 
     let (mode_label, upstream) = match target {
         BrowserTarget::SharedPool(pool) => {
@@ -4026,6 +4276,7 @@ async fn start_sandbox_browser(
     Ok(with_browser_engine_header(upstream.into_axum_response()))
 }
 
+
 async fn stop_sandbox_browser(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -4070,6 +4321,7 @@ async fn stop_sandbox_browser(
     Ok(with_browser_engine_header(upstream.into_axum_response()))
 }
 
+
 async fn sandbox_browser_status(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -4100,6 +4352,7 @@ async fn sandbox_browser_status(
     Ok(with_browser_engine_header(upstream.into_axum_response()))
 }
 
+
 async fn sandbox_browser_op(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -4119,6 +4372,7 @@ async fn sandbox_browser_op(
     }
 
     let route = state.store.get_sandbox_route(&auth.org_id, &sandbox_id)?;
+    state.total_browser_jobs.fetch_add(1, Ordering::Relaxed);
     let upstream = state
         .proxy
         .forward(ProxyRequest {
@@ -4150,6 +4404,258 @@ async fn sandbox_browser_op(
             "status": upstream.status,
         }),
     );
+
+    Ok(with_browser_engine_header(upstream.into_axum_response()))
+}
+
+
+// ---------- Live WebSocket Gateway (Interactive PTY Terminal & Blood Browser CDP) ----------
+
+fn extract_key_or_query_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    extract_header_token(headers)
+        .map(str::to_owned)
+        .or_else(|| extract_query_token(uri))
+}
+
+async fn sandbox_terminal_ws(
+    State(state): State<CloudState>,
+    id: PathStr,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let Path(sandbox_id) = id?;
+    let Some(raw_token) = extract_key_or_query_token(req.headers(), req.uri()) else {
+        return Err(ApiError::unauthorized(
+            "unauthorized",
+            "provide an API key via 'X-API-Key', 'Authorization: Bearer <sbk_...>', or '?token=<sbk_...>'",
+        ));
+    };
+    let auth = state.store.authenticate_api_key(&raw_token)?;
+    require_scope(&auth, "machines:write")?;
+    let route = state.store.get_sandbox_route(&auth.org_id, &sandbox_id)?;
+
+    let upstream_path =
+        path_with_sanitized_query(&format!("/v1/sandboxes/{sandbox_id}/terminal"), req.uri());
+    let bearer = state.resolve_node_bearer(route.node_bearer_token);
+    let response =
+        ws_proxy::tunnel_websocket(req, WsProxyConfig::new(route.node.url, upstream_path, bearer))
+            .await?;
+
+    state.audit(
+        &auth.org_id,
+        auth.actor(),
+        "sandbox.terminal_connected",
+        Some(&sandbox_id),
+        &json!({ "node_id": route.node.id }),
+    );
+
+    Ok(response)
+}
+
+struct VerifiedCdpCaller {
+    route: SandboxRoute,
+    org_id: String,
+    actor: String,
+    auth_mode: &'static str,
+}
+
+fn verify_cdp_token_for_sandbox(
+    state: &CloudState,
+    token: &str,
+    sandbox_id: &str,
+) -> Result<VerifiedCdpCaller, ApiError> {
+    let claims = state.cdp_ca()?.verify_token(token).map_err(|err| {
+        let code = match err {
+            CdpTokenError::Expired { .. } => "cdp_token_expired",
+            CdpTokenError::InvalidSignature => "invalid_cdp_signature",
+            _ => "invalid_cdp_token",
+        };
+        ApiError::unauthorized(code, err.to_string())
+    })?;
+
+    if claims.sandbox_id != sandbox_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "cdp_token_binding_mismatch",
+            format!(
+                "CDP token is bound to sandbox '{}', not '{sandbox_id}'",
+                claims.sandbox_id
+            ),
+            false,
+        ));
+    }
+
+    let route = state.store.get_sandbox_route(&claims.org_id, sandbox_id)?;
+    if claims.node_id != route.node.id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "cdp_token_binding_mismatch",
+            "CDP token node binding does not match sandbox placement",
+            false,
+        ));
+    }
+
+    Ok(VerifiedCdpCaller {
+        route,
+        org_id: claims.org_id,
+        actor: format!("cdp:{}", claims.jti),
+        auth_mode: "cdp_token",
+    })
+}
+
+fn authenticate_cdp_or_key(
+    state: &CloudState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    sandbox_id: &str,
+    allowed_key_scopes: &[&str],
+) -> Result<VerifiedCdpCaller, ApiError> {
+    if let Some(cdp_tok) = headers
+        .get("x-cdp-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return verify_cdp_token_for_sandbox(state, cdp_tok, sandbox_id);
+    }
+
+    if let Some(api_key) = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let auth = state.store.authenticate_api_key(api_key)?;
+        require_any_scope(&auth, allowed_key_scopes)?;
+        let route = state.store.get_sandbox_route(&auth.org_id, sandbox_id)?;
+        return Ok(VerifiedCdpCaller {
+            route,
+            org_id: auth.org_id.clone(),
+            actor: auth.actor().to_owned(),
+            auth_mode: "api_key",
+        });
+    }
+
+    let Some(token) = extract_bearer(headers)
+        .map(str::to_owned)
+        .or_else(|| extract_query_token(uri))
+    else {
+        return Err(ApiError::unauthorized(
+            "unauthorized",
+            "provide an API key ('X-API-Key' / 'Authorization: Bearer sbk_...') or an ephemeral CDP token ('X-CDP-Token' / 'Authorization: Bearer sbcdp_v1...' / '?token=sbcdp_v1...')",
+        ));
+    };
+
+    if token.starts_with("sbcdp_v1.") {
+        return verify_cdp_token_for_sandbox(state, &token, sandbox_id);
+    }
+
+    let auth = state.store.authenticate_api_key(&token)?;
+    require_any_scope(&auth, allowed_key_scopes)?;
+    let route = state.store.get_sandbox_route(&auth.org_id, sandbox_id)?;
+    Ok(VerifiedCdpCaller {
+        route,
+        org_id: auth.org_id.clone(),
+        actor: auth.actor().to_owned(),
+        auth_mode: "api_key",
+    })
+}
+
+async fn sandbox_browser_cdp_ws(
+    State(state): State<CloudState>,
+    id: PathStr,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let Path(sandbox_id) = id?;
+    let caller = authenticate_cdp_or_key(
+        &state,
+        req.headers(),
+        req.uri(),
+        &sandbox_id,
+        &["browser:write", "machines:write"],
+    )?;
+
+    let upstream_path =
+        path_with_sanitized_query(&format!("/v1/sandboxes/{sandbox_id}/browser/cdp"), req.uri());
+    let bearer = state.resolve_node_bearer(caller.route.node_bearer_token);
+    let response = ws_proxy::tunnel_websocket(
+        req,
+        WsProxyConfig::new(caller.route.node.url, upstream_path, bearer),
+    )
+    .await?;
+
+    state.audit(
+        &caller.org_id,
+        &caller.actor,
+        "browser.cdp_connected",
+        Some(&sandbox_id),
+        &json!({
+            "engine": "blood-browser",
+            "node_id": caller.route.node.id,
+            "auth_mode": caller.auth_mode,
+        }),
+    );
+
+    Ok(response)
+}
+
+async fn sandbox_browser_cdp_json_version(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let Path(sandbox_id) = id?;
+    proxy_sandbox_cdp_json(&state, &headers, &sandbox_id, &uri, "version").await
+}
+
+async fn sandbox_browser_cdp_json_list(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    id: PathStr,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let Path(sandbox_id) = id?;
+    proxy_sandbox_cdp_json(&state, &headers, &sandbox_id, &uri, "list").await
+}
+
+async fn proxy_sandbox_cdp_json(
+    state: &CloudState,
+    headers: &HeaderMap,
+    sandbox_id: &str,
+    uri: &Uri,
+    endpoint: &str,
+) -> Result<Response, ApiError> {
+    let caller = authenticate_cdp_or_key(
+        state,
+        headers,
+        uri,
+        sandbox_id,
+        &["browser:read", "machines:read"],
+    )?;
+
+    let upstream_path = path_with_sanitized_query(
+        &format!("/v1/sandboxes/{sandbox_id}/browser/cdp/json/{endpoint}"),
+        uri,
+    );
+    let mut upstream = state
+        .proxy
+        .forward(ProxyRequest {
+            method: ProxyMethod::Get,
+            node_url: caller.route.node.url,
+            path_and_query: upstream_path,
+            bearer_token: state.resolve_node_bearer(caller.route.node_bearer_token),
+            content_type: None,
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        })
+        .await?;
+
+    if upstream.is_success()
+        && let Some(rewritten) = rewrite_cdp_debugger_urls(&upstream.body, headers, sandbox_id)
+    {
+        upstream.body = rewritten;
+        upstream.content_type = Some("application/json".into());
+    }
 
     Ok(with_browser_engine_header(upstream.into_axum_response()))
 }
