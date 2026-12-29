@@ -293,11 +293,43 @@ fn run_headless_verification() {
     click_element(&cx, &handle, "tab-loops");
     let runs_before = cx.read(|cx| handle.read(cx).unwrap().state.selected_loop().run_count);
     click_element(&cx, &handle, "loop-run");
-    let runs_after = cx.read(|cx| handle.read(cx).unwrap().state.selected_loop().run_count);
+    let (runs_after, run_history_len) = cx.read(|cx| {
+        let s = &handle.read(cx).unwrap().state;
+        (s.selected_loop().run_count, s.automation_runs.len())
+    });
     assert_eq!(runs_after, runs_before + 1);
+    assert!(run_history_len >= 1, "expected automation run history entries");
+    for id in ["automation-runs-panel", "automation-run-0"] {
+        assert!(
+            cx.update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap()
+                .is_some(),
+            "expected laid-out bounds for '{id}'"
+        );
+    }
 
-    // 10. Cloud tab: Claim Code Input + Approve Claim + Mint SSH Token + BYOS Vault + Refresh Live
+    // 10. Cloud tab: Cluster Metrics Strip, Cloud Templates Quick-Launch, Claim Code, SSH Token, BYOS Vault, Refresh Live
     click_element(&cx, &handle, "tab-cloud");
+    for id in [
+        "cluster-metrics-strip",
+        "cloud-templates-panel",
+        "template-launch-0",
+    ] {
+        assert!(
+            cx.update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap()
+                .is_some(),
+            "expected laid-out bounds for '{id}'"
+        );
+    }
+    let vm_before_tpl = cx.read(|cx| handle.read(cx).unwrap().state.sandboxes.len());
+    click_element(&cx, &handle, "template-launch-0");
+    let (vm_after_tpl, metrics_snap) = cx.read(|cx| {
+        let s = &handle.read(cx).unwrap().state;
+        (s.sandboxes.len(), s.cluster_metrics.clone())
+    });
+    assert_eq!(vm_after_tpl, vm_before_tpl + 1);
+
     click_element(&cx, &handle, "claim-code-input");
     type_text(&cx, &handle, "ABCD-1234");
     click_element(&cx, &handle, "claim-approve");
@@ -323,10 +355,52 @@ fn run_headless_verification() {
     assert!(palette_closed, "expected Command Palette to close on Enter");
     assert_eq!(palette_teleported_mode, ExecutionMode::Cloud);
 
+    // 12. Wave 6A: Checkpoints Save/Restore, Full Thread Fork, Left-Rail Thread Search & Archive Toggle
+    click_element(&cx, &handle, "tab-chat");
+    let ckpts_before = cx.read(|cx| handle.read(cx).unwrap().state.checkpoints.len());
+    click_element(&cx, &handle, "checkpoint-save-btn");
+    let ckpts_after = cx.read(|cx| handle.read(cx).unwrap().state.checkpoints.len());
+    assert_eq!(ckpts_after, ckpts_before + 1);
+    click_element(&cx, &handle, "checkpoint-restore-btn");
+    assert!(cx.read(|cx| handle
+        .read(cx)
+        .unwrap()
+        .state
+        .last_toast
+        .contains("Restored checkpoint")));
+
+    let threads_before_fork = cx.read(|cx| handle.read(cx).unwrap().state.threads.len());
+    click_element(&cx, &handle, "thread-fork-btn");
+    let (threads_after_fork, forked_id) = cx.read(|cx| {
+        let s = &handle.read(cx).unwrap().state;
+        (s.threads.len(), s.active_thread().id.clone())
+    });
+    assert_eq!(threads_after_fork, threads_before_fork + 1);
+    assert!(forked_id.starts_with("thr-fork-"));
+
+    click_element(&cx, &handle, "thread-search-input");
+    type_text(&cx, &handle, "Fork");
+    press_key(&cx, &handle, "enter");
+    let search_matches = cx.read(|cx| {
+        handle
+            .read(cx)
+            .unwrap()
+            .state
+            .visible_thread_indices()
+            .len()
+    });
+    assert!(search_matches >= 1, "expected thread search to match forked thread");
+    click_element(&cx, &handle, "archive-thread-btn");
+    assert!(cx.read(|cx| handle.read(cx).unwrap().state.active_thread().archived));
+    click_element(&cx, &handle, "toggle-archived-btn");
+    assert!(cx.read(|cx| handle.read(cx).unwrap().state.show_archived_threads));
+    click_element(&cx, &handle, "archive-thread-btn");
+    assert!(!cx.read(|cx| handle.read(cx).unwrap().state.active_thread().archived));
+
     println!("Smortbox Desktop Cockpit (BloodUI) headless verification PASSED");
     println!("  Initial scene: {batches} batches, {quads} quads");
     println!("  Tabs verified: Chat -> Terminal -> Diffs -> Computer -> Fleet -> Loops -> Cloud -> Chat");
-    println!("  Keyboard inputs: composer, terminal, side-chat, commit-msg, claim-code, browser-url, palette all verified");
+    println!("  Keyboard inputs: composer, terminal, side-chat, commit-msg, claim-code, browser-url, palette, thread-search (8 FocusHandles) all verified");
     println!("  Command Palette: Cmd/Ctrl+K + palette-btn filter ('teleport') -> executed & closed");
     println!("  Command Guard: blocked 'rm -rf ~', asked & approved 'git push --force'");
     println!("  Harness cycled: Claude Code -> {}", harness_after.label());
@@ -346,7 +420,19 @@ fn run_headless_verification() {
         browser_cdp.unwrap_or_default()
     );
     println!("  Fleet microVMs: pause/resume OK, fork {vm_before} -> {vm_after} VMs");
-    println!("  Automation Loop: run_count {runs_before} -> {runs_after}");
+    println!("  Automation Loop & Run History: run_count {runs_before} -> {runs_after}, history={run_history_len} runs");
+    println!(
+        "  Cluster Metrics Strip: node={} ({} req), cloud={} ({} req), runner={} ({} req)",
+        metrics_snap.node_up,
+        metrics_snap.node_requests,
+        metrics_snap.cloud_up,
+        metrics_snap.cloud_requests,
+        metrics_snap.runner_up,
+        metrics_snap.runner_requests
+    );
+    println!("  Cloud Template Launch: {vm_before_tpl} -> {vm_after_tpl} sandboxes");
+    println!("  Checkpoints & Thread Fork: checkpoints {ckpts_before} -> {ckpts_after} (save+restore OK), fork {threads_before_fork} -> {threads_after_fork} ({forked_id})");
+    println!("  Thread Search & Archive: query='Fork' ({search_matches} match), archive/toggle/unarchive OK");
     println!("  Cloud Control Plane: claim approved, BYOS vault OK, SSH minted ({})", ssh_cmd.unwrap_or_default());
 }
 
@@ -2728,5 +2814,684 @@ mod tests {
         assert!(recorded.iter().any(|r| {
             r.method == "POST" && r.path == "/v1/sandboxes/sbx-browser-01/browser/stop"
         }));
+    }
+
+    // -----------------------------------------------------------------------
+    // WAVE 6A TESTS: Thread Search & Archive Filter (8th FocusHandle),
+    //                Checkpoints Save/Restore & Full Thread Fork,
+    //                Automation Run History, 3-Service Cluster Metrics & Cloud Templates
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bloodui_thread_search_input_and_archive_toggle_live_http() {
+        let server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/threads") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "thr-s-01",
+                            "title": "Alpha Auth Service",
+                            "harness": "claude_code",
+                            "mode": "local",
+                            "git_branch": "feat/auth",
+                            "state": "running",
+                            "archived": false
+                        },
+                        {
+                            "id": "thr-s-02",
+                            "title": "Beta Storage Engine",
+                            "harness": "codex",
+                            "mode": "worktree",
+                            "git_branch": "feat/storage",
+                            "state": "running",
+                            "archived": false
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/threads/search") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "thread": {
+                                "id": "thr-s-02",
+                                "title": "Beta Storage Engine",
+                                "harness": "codex",
+                                "mode": "worktree",
+                                "git_branch": "feat/storage",
+                                "state": "running",
+                                "archived": false
+                            },
+                            "matched_fields": ["events"],
+                            "matching_events_count": 2,
+                            "snippet": "tsch query matched event"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("PATCH", "/v1/threads/thr-s-01") => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                    let archived = parsed["archived"].as_bool().unwrap_or(true);
+                    (
+                        200,
+                        "application/json",
+                        json!({
+                            "id": "thr-s-01",
+                            "title": "Alpha Auth Service",
+                            "archived": archived
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let api_key = "sbk_wave6a_search_key";
+        let mut initial = CockpitState::with_config(SyncConfig {
+            runner_url: Some(server.base_url.clone()),
+            cloud_url: None,
+            api_key: Some(api_key.into()),
+            cloud_control_url: None,
+            cloud_api_key: None,
+        });
+        initial.sync_all();
+
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, initial));
+
+        // 1. Verify search box, archived filter pill, and per-active-thread archive button are laid out
+        for id in [
+            "thread-search-input",
+            "toggle-archived-btn",
+            "archive-thread-btn",
+        ] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}'");
+        }
+
+        // 2. Focus 8th FocusHandle (thread-search-input) and type shortcut keys 't','s','c','h','z' + Backspace
+        click_element(&cx, &handle, "thread-search-input");
+        type_text(&cx, &handle, "tschz");
+        press_key(&cx, &handle, "backspace");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.thread_search_query, "tsch");
+            // Single-key cockpit shortcuts MUST NOT have fired while typing in thread-search-input!
+            assert_eq!(s.active_thread().mode, ExecutionMode::Local);
+            assert!(!s.streamer_mode);
+            assert!(!s.side_chat_open);
+            assert_eq!(s.active_thread().harness, Harness::ClaudeCode);
+            assert_eq!(s.threads.len(), 2);
+        });
+
+        // 3. Press Enter -> calls live GET /v1/threads/search?q=tsch and filters visible list to thr-s-02
+        press_key(&cx, &handle, "enter");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            let visible = s.visible_thread_indices();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(s.threads[visible[0]].id, "thr-s-02");
+            assert!(s.last_toast.contains("LIVE thread search 'tsch'"));
+        });
+
+        // 4. First Escape clears search filter; second Escape restores cockpit shortcuts
+        press_key(&cx, &handle, "escape");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.thread_search_query.is_empty());
+            assert_eq!(s.visible_thread_indices().len(), 2);
+        });
+        press_key(&cx, &handle, "escape");
+
+        // 5. Click archive-thread-btn on thr-s-01 -> live PATCH /v1/threads/thr-s-01 {archived: true}
+        click_element(&cx, &handle, "archive-thread-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.active_thread().id, "thr-s-01");
+            assert!(s.active_thread().archived);
+            assert!(!s.show_archived_threads);
+            let visible = s.visible_thread_indices();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(s.threads[visible[0]].id, "thr-s-02");
+            assert!(s.last_toast.contains("LIVE archived thread thr-s-01"));
+        });
+
+        // 6. Toggle Archived filter ON -> archived thread thr-s-01 becomes visible again
+        click_element(&cx, &handle, "toggle-archived-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.show_archived_threads);
+            assert_eq!(s.visible_thread_indices().len(), 2);
+        });
+
+        // 7. Click archive-thread-btn again -> live PATCH /v1/threads/thr-s-01 {archived: false}
+        click_element(&cx, &handle, "archive-thread-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(!s.active_thread().archived);
+            assert!(s.last_toast.contains("LIVE unarchived thread thr-s-01"));
+        });
+
+        // 8. Verify live HTTP calls & Bearer auth
+        let recorded = server.recorded();
+        let expected_auth = format!("Bearer {api_key}");
+        assert!(recorded
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_auth.as_str())));
+        assert!(recorded.iter().any(|r| {
+            r.method == "GET" && r.path == "/v1/threads/search?q=tsch"
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "PATCH"
+                && r.path == "/v1/threads/thr-s-01"
+                && r.body.contains("\"archived\":true")
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "PATCH"
+                && r.path == "/v1/threads/thr-s-01"
+                && r.body.contains("\"archived\":false")
+        }));
+    }
+
+    #[test]
+    fn bloodui_checkpoints_save_restore_and_full_thread_fork_live_http() {
+        let server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/threads") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "thr-ckpt-01",
+                            "title": "Checkpoint & Fork Thread",
+                            "harness": "claude_code",
+                            "mode": "local",
+                            "git_branch": "feat/checkpoints",
+                            "state": "running"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-ckpt-01/events") => (
+                    200,
+                    "application/json",
+                    json!({ "events": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-ckpt-01/diff") => (
+                    200,
+                    "application/json",
+                    json!({ "diffs": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-ckpt-01/checkpoints") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "ckpt-init-01",
+                            "label": "Initial clean branch",
+                            "kind": "git_snapshot",
+                            "created_at": "2026-12-29T21:00:00Z"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/threads/thr-ckpt-01/checkpoints") => (
+                    201,
+                    "application/json",
+                    json!({
+                        "id": "ckpt-live-02",
+                        "label": "Before risky refactor",
+                        "kind": "manual",
+                        "created_at": "2026-12-29T21:15:00Z"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/threads/thr-ckpt-01/checkpoints/ckpt-live-02/restore") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "status": "restored",
+                        "checkpoint_id": "ckpt-live-02",
+                        "summary": "Restored workspace to ckpt-live-02 cleanly"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/threads/thr-ckpt-01/fork") => (
+                    201,
+                    "application/json",
+                    json!({
+                        "thread": {
+                            "id": "thr-fork-99",
+                            "title": "Checkpoint & Fork Thread (Fork)",
+                            "harness": "claude_code",
+                            "mode": "worktree",
+                            "git_branch": "feat/checkpoints-fork",
+                            "state": "running"
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let api_key = "sbk_wave6a_ckpt_key";
+        let mut initial = CockpitState::with_config(SyncConfig {
+            runner_url: Some(server.base_url.clone()),
+            cloud_url: None,
+            api_key: Some(api_key.into()),
+            cloud_control_url: None,
+            cloud_api_key: None,
+        });
+        initial.sync_all();
+
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, initial));
+
+        // 1. Verify initial live checkpoint hydrated & header buttons laid out on Chat tab
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.checkpoints.len(), 1);
+            assert_eq!(s.checkpoints[0].id, "ckpt-init-01");
+            let labels: Vec<String> = s
+                .palette_entries()
+                .into_iter()
+                .map(|e| e.label)
+                .collect();
+            assert!(labels.iter().any(|l| l == "Save Checkpoint"));
+            assert!(labels.iter().any(|l| l == "Restore Checkpoint"));
+            assert!(labels.iter().any(|l| l == "Fork Thread"));
+            assert!(labels.iter().any(|l| l == "Toggle Archived Threads"));
+        });
+        for id in [
+            "checkpoint-fork-bar",
+            "checkpoint-save-btn",
+            "checkpoint-restore-btn",
+            "thread-fork-btn",
+        ] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}' on Chat tab");
+        }
+
+        // 2. Click Checkpoint -> live POST /v1/threads/thr-ckpt-01/checkpoints appends ckpt-live-02
+        click_element(&cx, &handle, "checkpoint-save-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.checkpoints.len(), 2);
+            assert_eq!(s.checkpoints[1].id, "ckpt-live-02");
+            assert!(s.last_toast.contains("LIVE saved checkpoint ckpt-live-02"));
+        });
+
+        // 3. Click Restore -> live POST /v1/threads/thr-ckpt-01/checkpoints/ckpt-live-02/restore
+        click_element(&cx, &handle, "checkpoint-restore-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s
+                .last_toast
+                .contains("LIVE restored checkpoint ckpt-live-02"));
+            assert!(s
+                .active_thread()
+                .messages
+                .iter()
+                .any(|m| m.body.contains("Restored workspace to ckpt-live-02")));
+        });
+
+        // 4. Switch to Diffs tab -> verify Checkpoint/Fork bar also rendered there & click Fork!
+        click_element(&cx, &handle, "tab-diffs");
+        for id in [
+            "checkpoint-save-btn",
+            "checkpoint-restore-btn",
+            "thread-fork-btn",
+        ] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}' on Diffs tab");
+        }
+        click_element(&cx, &handle, "thread-fork-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.threads.len(), 2);
+            assert_eq!(s.active_thread().id, "thr-fork-99");
+            assert_eq!(s.active_thread().mode, ExecutionMode::Worktree);
+            assert!(s.last_toast.contains("LIVE forked thread thr-ckpt-01 -> thr-fork-99"));
+        });
+
+        // 5. Verify exact live HTTP requests & Bearer auth
+        let recorded = server.recorded();
+        let expected_auth = format!("Bearer {api_key}");
+        assert!(recorded
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_auth.as_str())));
+        assert!(recorded.iter().any(|r| {
+            r.method == "GET" && r.path == "/v1/threads/thr-ckpt-01/checkpoints"
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST" && r.path == "/v1/threads/thr-ckpt-01/checkpoints"
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST" && r.path == "/v1/threads/thr-ckpt-01/checkpoints/ckpt-live-02/restore"
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST" && r.path == "/v1/threads/thr-ckpt-01/fork"
+        }));
+    }
+
+    #[test]
+    fn bloodui_automation_run_history_cluster_metrics_and_cloud_templates_live_http() {
+        let node_server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/sandboxes") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "sbx-node-01",
+                            "name": "node-vm-01",
+                            "state": "running",
+                            "image": "default",
+                            "cpus": 2,
+                            "memory_mb": 2048
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/metrics") => (
+                    200,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    b"# TYPE smortbox_http_requests_total counter\nsmortbox_http_requests_total 42\n"
+                        .to_vec(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let cloud_server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/usage") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "org_id": "org-mesh",
+                        "plan": "enterprise",
+                        "credit_balance_usd": 420.00,
+                        "total_machines": 4,
+                        "running_machines": 3
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/nodes") => (
+                    200,
+                    "application/json",
+                    json!({ "nodes": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/orgs/org-mesh/audit-logs") => (
+                    200,
+                    "application/json",
+                    json!({ "audit_logs": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/metrics") => (
+                    200,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    b"# TYPE smortbox_cloud_requests_total counter\nsmortbox_cloud_requests_total 128\nsmortbox_cloud_rate_limited_total 3\n"
+                        .to_vec(),
+                ),
+                ("GET", "/v1/templates") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "templates": [
+                            {
+                                "id": "tpl-bb-live",
+                                "name": "Blood Browser MicroVM",
+                                "image": "agent-browser",
+                                "cpus": 2,
+                                "memory_mb": 2048,
+                                "blood_browser": true
+                            },
+                            {
+                                "id": "tpl-gpu-live",
+                                "name": "CUDA Worker",
+                                "image": "default",
+                                "cpus": 8,
+                                "memory_mb": 16384,
+                                "blood_browser": false
+                            }
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/sandboxes") => (
+                    201,
+                    "application/json",
+                    json!({
+                        "id": "sbx-launched-77",
+                        "name": "bb-launched-77",
+                        "state": "running",
+                        "image": "agent-browser",
+                        "cpus": 2,
+                        "memory_mb": 2048
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let runner_server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/threads") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "thr-mesh-01",
+                            "title": "Mesh Telemetry Thread",
+                            "harness": "claude_code",
+                            "mode": "local",
+                            "git_branch": "main",
+                            "state": "running"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/automations") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "auto-hist-01",
+                            "name": "Nightly Cluster Verification",
+                            "interval_seconds": 600,
+                            "harness": "claude_code",
+                            "enabled": true,
+                            "run_count": 9
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/automations/auto-hist-01/runs") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "run-live-02",
+                            "automation_id": "auto-hist-01",
+                            "trigger": "manual",
+                            "status": "ok",
+                            "started_at": "2026-12-29T22:10:00Z",
+                            "error": null
+                        },
+                        {
+                            "id": "run-live-01",
+                            "automation_id": "auto-hist-01",
+                            "trigger": "scheduled",
+                            "status": "failed",
+                            "started_at": "2026-12-29T22:00:00Z",
+                            "error": "upstream registry timeout"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/metrics") => (
+                    200,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    b"# TYPE smortbox_runner_http_requests_total counter\nsmortbox_runner_http_requests_total 77\n"
+                        .to_vec(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let api_key = "sbk_wave6a_mesh_key";
+        let cloud_key = "sbk_wave6a_cloud_key";
+        let mut initial = CockpitState::with_config(SyncConfig {
+            runner_url: Some(runner_server.base_url.clone()),
+            cloud_url: Some(node_server.base_url.clone()),
+            api_key: Some(api_key.into()),
+            cloud_control_url: Some(cloud_server.base_url.clone()),
+            cloud_api_key: Some(cloud_key.into()),
+        });
+        initial.sync_all();
+
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, initial));
+
+        // 1. Verify 3-service Prometheus metrics parsed cleanly & live automation runs + templates hydrated
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.cluster_metrics.node_up);
+            assert!(s.cluster_metrics.cloud_up);
+            assert!(s.cluster_metrics.runner_up);
+            assert_eq!(s.cluster_metrics.node_requests, 42);
+            assert_eq!(s.cluster_metrics.cloud_requests, 128);
+            assert_eq!(s.cluster_metrics.runner_requests, 77);
+
+            assert_eq!(s.automation_runs.len(), 2);
+            assert_eq!(s.automation_runs[0].trigger, "manual");
+            assert_eq!(s.automation_runs[0].status, "ok");
+            assert_eq!(s.automation_runs[1].trigger, "scheduled");
+            assert_eq!(s.automation_runs[1].status, "failed");
+            assert_eq!(
+                s.automation_runs[1].error.as_deref(),
+                Some("upstream registry timeout")
+            );
+
+            assert_eq!(s.cloud_templates.len(), 2);
+            assert_eq!(s.cloud_templates[0].id, "tpl-bb-live");
+            assert!(s.cloud_templates[0].blood_browser);
+        });
+
+        // 2. Loops tab: verify automation-runs-panel and automation-run-0 / automation-run-1 laid out
+        click_element(&cx, &handle, "tab-loops");
+        for id in [
+            "automation-runs-panel",
+            "automation-run-0",
+            "automation-run-1",
+        ] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}'");
+        }
+
+        // 3. Cloud tab: verify cluster-metrics-strip + cloud-templates-panel + launch template-launch-0
+        click_element(&cx, &handle, "tab-cloud");
+        for id in [
+            "cluster-metrics-strip",
+            "cloud-templates-panel",
+            "template-launch-0",
+            "template-launch-1",
+        ] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}' on Cloud tab");
+        }
+
+        click_element(&cx, &handle, "template-launch-0");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.sandboxes.len(), 2);
+            assert_eq!(s.selected_sandbox().id, "sbx-launched-77");
+            assert!(s
+                .last_toast
+                .contains("LIVE launched sandbox sbx-launched-77"));
+        });
+
+        // 4. Fleet tab: verify cluster-metrics-strip & cloud-templates-panel also render cleanly there
+        click_element(&cx, &handle, "tab-fleet");
+        for id in ["cluster-metrics-strip", "cloud-templates-panel"] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}' on Fleet tab");
+        }
+
+        // 5. Verify all 3 services received their exact live HTTP requests with Bearer auth
+        let node_reqs = node_server.recorded();
+        let cloud_reqs = cloud_server.recorded();
+        let runner_reqs = runner_server.recorded();
+
+        assert!(node_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/metrics"));
+        assert!(cloud_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/metrics"));
+        assert!(runner_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/metrics"));
+        assert!(runner_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/automations/auto-hist-01/runs"));
+        assert!(cloud_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/templates"));
+        assert!(cloud_reqs.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1/sandboxes"
+                && r.body.contains("\"template_id\":\"tpl-bb-live\"")
+        }));
+        let expected_cloud_auth = format!("Bearer {cloud_key}");
+        assert!(cloud_reqs
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_cloud_auth.as_str())));
+        let expected_api_auth = format!("Bearer {api_key}");
+        assert!(node_reqs
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_api_auth.as_str())));
+        assert!(runner_reqs
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_api_auth.as_str())));
     }
 }
