@@ -16,6 +16,7 @@ actions!(
         ToggleSideChat,
         CycleHarness,
         SpawnZergSwarm,
+        TogglePalette,
     ]
 );
 
@@ -47,6 +48,13 @@ pub struct CockpitView {
     pub commit_msg_focus: FocusHandle,
     pub claim_code_focus: FocusHandle,
     pub browser_url_focus: FocusHandle,
+    pub palette_focus: FocusHandle,
+}
+
+fn is_palette_shortcut(ks: &Keystroke) -> bool {
+    ks.key.eq_ignore_ascii_case("k")
+        && (ks.modifiers.platform || ks.modifiers.control)
+        && !ks.modifiers.alt
 }
 
 fn key_down_text(ks: &Keystroke) -> Option<String> {
@@ -85,6 +93,7 @@ impl CockpitView {
             commit_msg_focus: cx.focus_handle(),
             claim_code_focus: cx.focus_handle(),
             browser_url_focus: cx.focus_handle(),
+            palette_focus: cx.focus_handle(),
         }
     }
 
@@ -95,6 +104,61 @@ impl CockpitView {
             || self.commit_msg_focus.is_focused(window)
             || self.claim_code_focus.is_focused(window)
             || self.browser_url_focus.is_focused(window)
+            || self.palette_focus.is_focused(window)
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window) {
+        if self.state.palette_open {
+            self.state.close_palette();
+            self.focus.focus(window);
+            self.state.last_toast = "Closed Command Palette · shortcuts active".into();
+        } else {
+            self.state.open_palette();
+            self.palette_focus.focus(window);
+        }
+    }
+
+    fn handle_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.state.close_palette();
+            self.focus.focus(window);
+            self.state.last_toast = "Closed Command Palette · shortcuts active".into();
+            cx.notify();
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" | "return" => {
+                if self.state.execute_top_palette_entry() {
+                    self.focus.focus(window);
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                self.state.pop_palette_char();
+                cx.notify();
+            }
+            "escape" => {
+                if !self.state.palette_query.is_empty() {
+                    self.state.clear_palette_query();
+                } else {
+                    self.state.close_palette();
+                    self.focus.focus(window);
+                    self.state.last_toast = "Closed Command Palette · shortcuts active".into();
+                }
+                cx.notify();
+            }
+            _ => {
+                if let Some(text) = key_down_text(&event.keystroke) {
+                    self.state.push_palette_text(&text);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn handle_composer_key_down(
@@ -103,6 +167,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.submit_prompt();
@@ -138,6 +207,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.submit_terminal_cmd();
@@ -173,6 +247,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.send_side_chat_note();
@@ -206,6 +285,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.commit_active_thread_diffs();
@@ -239,6 +323,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.submit_cloud_claim(true);
@@ -272,6 +361,11 @@ impl CockpitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_palette_shortcut(&event.keystroke) {
+            self.toggle_palette(window);
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "enter" | "return" => {
                 self.state.run_blood_browser();
@@ -627,9 +721,29 @@ impl CockpitView {
                             .text_size(px(11.0))
                             .flex_shrink_0()
                             .child(format!(
-                                "ENV: {} · Keys: [Enter] Prompt  [T] Teleport  [S] Streamer",
+                                "ENV: {} · [⌘K] Palette  [T] Teleport  [S] Streamer",
                                 self.state.active_env.label()
                             )),
+                    )
+                    .child(
+                        Self::pill_button(
+                            "palette-btn",
+                            "Palette (⌘K)",
+                            self.state.palette_open,
+                            ACCENT_LIME,
+                        )
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .border_color(rgb(ACCENT_LIME))
+                        .text_color(rgb(if self.state.palette_open {
+                            BG_OBSIDIAN
+                        } else {
+                            ACCENT_LIME
+                        }))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_palette(window);
+                            cx.notify();
+                        })),
                     )
                     .child(
                         Self::pill_button("refresh-live", "Refresh Live", false, ACCENT_LIME)
@@ -767,6 +881,15 @@ impl CockpitView {
                     view.state.cycle_computer_access();
                     cx.notify();
                 })),
+            )
+            .child(
+                Self::pill_button("export-thread-btn", "Export Markdown", false, ACCENT_CYAN)
+                    .border_color(rgb(ACCENT_CYAN))
+                    .text_color(rgb(ACCENT_CYAN))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.state.export_active_thread_markdown();
+                        cx.notify();
+                    })),
             );
 
         div()
@@ -1523,6 +1646,7 @@ impl CockpitView {
         let thread = self.state.active_thread();
         let total_add: u32 = thread.diffs.iter().map(|d| d.additions).sum();
         let total_del: u32 = thread.diffs.iter().map(|d| d.deletions).sum();
+        let staged_count = thread.diffs.iter().filter(|d| d.staged).count();
         let selected_idx = self
             .state
             .selected_diff_idx
@@ -1539,6 +1663,13 @@ impl CockpitView {
 
         for (idx, diff) in thread.diffs.iter().enumerate().take(8) {
             let is_sel = idx == selected_idx;
+            let staged_mark = if diff.staged { "[x]" } else { "[ ]" };
+            let staged_color = if diff.staged { ACCENT_LIME } else { TEXT_DIM };
+            let path_color = if diff.staged {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
             file_list = file_list.child(
                 div()
                     .id(format!("diff-file-{idx}"))
@@ -1549,11 +1680,17 @@ impl CockpitView {
                     .gap(px(4.0))
                     .bg(rgb(if is_sel { BG_ELEVATED } else { BG_CARD }))
                     .border_1()
-                    .border_color(rgb(if is_sel { ACCENT_LIME } else { BORDER_SUBTLE }))
+                    .border_color(rgb(if is_sel {
+                        ACCENT_LIME
+                    } else if diff.staged {
+                        BORDER_SUBTLE
+                    } else {
+                        BG_ELEVATED
+                    }))
                     .rounded_md()
                     .flex_shrink_0()
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.state.select_diff(idx);
+                        view.state.toggle_diff_file_staged(idx);
                         cx.notify();
                     }))
                     .child(
@@ -1571,6 +1708,13 @@ impl CockpitView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(staged_color))
+                                            .text_size(px(11.0))
+                                            .flex_shrink_0()
+                                            .child(staged_mark),
+                                    )
                                     .child(Self::badge(
                                         diff.status.clone(),
                                         ACCENT_CYAN,
@@ -1578,7 +1722,7 @@ impl CockpitView {
                                     ))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(path_color))
                                             .text_size(px(12.0))
                                             .overflow_hidden()
                                             .child(diff.path.clone()),
@@ -1826,7 +1970,7 @@ impl CockpitView {
                                     .text_color(rgb(TEXT_MUTED))
                                     .text_size(px(12.0))
                                     .child(format!(
-                                        "{} files · +{total_add} / -{total_del}",
+                                        "{staged_count}/{} staged · +{total_add} / -{total_del}",
                                         thread.diffs.len()
                                     )),
                             )
@@ -1858,6 +2002,56 @@ impl CockpitView {
                     ),
             )
             .child(commit_input_bar)
+            .when_some(self.state.last_export_preview.clone(), |el, preview| {
+                let first_line = preview
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("# Thread Export")
+                    .trim()
+                    .to_string();
+                let line_count = preview.lines().count();
+                el.child(
+                    div()
+                        .id("export-preview-bar")
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .bg(rgb(BG_OBSIDIAN))
+                        .border_1()
+                        .border_color(rgb(ACCENT_CYAN))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .overflow_hidden()
+                                .child(Self::badge("MARKDOWN EXPORT", ACCENT_CYAN, BG_CARD))
+                                .child(
+                                    div()
+                                        .text_color(rgb(ACCENT_LIME))
+                                        .text_size(px(11.0))
+                                        .overflow_hidden()
+                                        .child(self.state.redact(&first_line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_DIM))
+                                .text_size(px(10.0))
+                                .flex_shrink_0()
+                                .child(format!("{line_count} lines · {} B", preview.len())),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -2007,7 +2201,7 @@ impl CockpitView {
             .child(
                 div()
                     .w_full()
-                    .h(px(24.0))
+                    .h(px(28.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2028,14 +2222,53 @@ impl CockpitView {
                             )
                             .child(Self::badge("26 MB ENGINE", ACCENT_CYAN, BG_OBSIDIAN)),
                     )
-                    .child(Self::badge(
-                        format!(
-                            "Blood Browser · 26 MB · {} ms",
-                            self.state.browser_last_latency_ms
-                        ),
-                        ACCENT_LIME,
-                        BG_OBSIDIAN,
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(Self::badge(
+                                format!(
+                                    "Blood Browser · 26 MB · {} ms",
+                                    self.state.browser_last_latency_ms
+                                ),
+                                ACCENT_LIME,
+                                BG_OBSIDIAN,
+                            ))
+                            .child(
+                                Self::pill_button(
+                                    "browser-daemon-toggle",
+                                    if self.state.browser_daemon_running {
+                                        "Stop Blood Browser"
+                                    } else {
+                                        "Start Blood Browser"
+                                    },
+                                    self.state.browser_daemon_running,
+                                    if self.state.browser_daemon_running {
+                                        ACCENT_ROSE
+                                    } else {
+                                        ACCENT_LIME
+                                    },
+                                )
+                                .h(px(26.0))
+                                .border_color(rgb(if self.state.browser_daemon_running {
+                                    ACCENT_ROSE
+                                } else {
+                                    ACCENT_LIME
+                                }))
+                                .text_color(rgb(if self.state.browser_daemon_running {
+                                    BG_OBSIDIAN
+                                } else {
+                                    ACCENT_LIME
+                                }))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.state.toggle_blood_browser_daemon();
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -3067,17 +3300,388 @@ impl CockpitView {
             );
         }
 
+        let mut byos_col = div()
+            .id("byos-vault-panel")
+            .flex_1()
+            .h_full()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .bg(rgb(BG_PANEL))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_md()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_color(rgb(ACCENT_AMBER))
+                            .text_size(px(12.0))
+                            .child(format!(
+                                "BYOS VAULT ({})",
+                                self.state.byos_credentials.len()
+                            )),
+                    )
+                    .child(
+                        Self::pill_button(
+                            "byos-add-claude",
+                            "+ Add Demo BYOS Key",
+                            false,
+                            ACCENT_LIME,
+                        )
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .border_color(rgb(ACCENT_LIME))
+                        .text_color(rgb(ACCENT_LIME))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.state.add_demo_byos_credential(
+                                "claude_code",
+                                "Claude Code · Host Vault",
+                            );
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(10.0))
+                    .flex_shrink_0()
+                    .child("AES-256-GCM host vault · plaintext keys never shown"),
+            );
+
+        if self.state.byos_credentials.is_empty() {
+            byos_col = byos_col.child(
+                div()
+                    .p(px(8.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(11.0))
+                    .child("No BYOS credentials vaulted yet."),
+            );
+        } else {
+            for (idx, cred) in self.state.byos_credentials.iter().enumerate().take(6) {
+                byos_col = byos_col.child(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .bg(rgb(BG_CARD))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .child(Self::badge(
+                                            cred.provider.to_ascii_uppercase(),
+                                            ACCENT_CYAN,
+                                            BG_OBSIDIAN,
+                                        ))
+                                        .child(Self::badge("ENCRYPTED", ACCENT_LIME, BG_OBSIDIAN)),
+                                )
+                                .child(
+                                    Self::pill_button(
+                                        format!("byos-delete-{idx}"),
+                                        "Revoke",
+                                        false,
+                                        ACCENT_ROSE,
+                                    )
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .border_color(rgb(ACCENT_ROSE))
+                                    .text_color(rgb(ACCENT_ROSE))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.state.revoke_byos_credential(idx);
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_size(px(11.0))
+                                        .overflow_hidden()
+                                        .child(self.state.redact(&cred.label)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_DIM))
+                                        .text_size(px(10.0))
+                                        .flex_shrink_0()
+                                        .child(cred.updated_at.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+
         root.child(
             div()
                 .w_full()
                 .flex_1()
                 .flex()
                 .flex_row()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .overflow_hidden()
                 .child(nodes_col)
+                .child(byos_col)
                 .child(audit_col),
         )
+    }
+
+    fn render_command_palette(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let matches = self.state.filtered_palette_entries();
+        let match_count = matches.len();
+        let focused = self.palette_focus.is_focused(window);
+        let query_visible = self.state.redact(&self.state.palette_query);
+        let input_display = if query_visible.is_empty() && !focused {
+            "Search actions, tabs, or threads... (Enter to run, Esc to close)".to_string()
+        } else if focused {
+            format!("{query_visible}▌")
+        } else {
+            query_visible.clone()
+        };
+        let input_color = if query_visible.is_empty() && !focused {
+            TEXT_MUTED
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let mut results_list = div()
+            .w_full()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .overflow_hidden();
+
+        if matches.is_empty() {
+            results_list = results_list.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .rounded_md()
+                    .text_color(rgb(TEXT_DIM))
+                    .text_size(px(12.0))
+                    .child(format!(
+                        "No commands match '{}'",
+                        self.state.redact(&self.state.palette_query)
+                    )),
+            );
+        } else {
+            for (idx, entry) in matches.into_iter().take(8).enumerate() {
+                let is_top = idx == 0;
+                let cat_color = match entry.category.as_str() {
+                    "Action" => ACCENT_LIME,
+                    "Tab" => ACCENT_CYAN,
+                    _ => ACCENT_AMBER,
+                };
+                let action = entry.action.clone();
+                let label = self.state.redact(&entry.label);
+                let category = entry.category.clone();
+                let entry_id = entry.id.clone();
+
+                results_list = results_list.child(
+                    div()
+                        .id(format!("palette-item-{idx}"))
+                        .w_full()
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .bg(rgb(if is_top { BG_ELEVATED } else { BG_CARD }))
+                        .border_1()
+                        .border_color(rgb(if is_top { ACCENT_LIME } else { BORDER_SUBTLE }))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.state.execute_palette_action(action.clone());
+                            view.focus.focus(window);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .overflow_hidden()
+                                .child(Self::badge(
+                                    category.to_ascii_uppercase(),
+                                    cat_color,
+                                    BG_OBSIDIAN,
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_size(px(12.0))
+                                        .overflow_hidden()
+                                        .child(label),
+                                ),
+                        )
+                        .child(if is_top {
+                            Self::badge("ENTER ↵", ACCENT_LIME, BG_OBSIDIAN)
+                        } else {
+                            div()
+                                .text_color(rgb(TEXT_DIM))
+                                .text_size(px(10.0))
+                                .flex_shrink_0()
+                                .child(entry_id)
+                        }),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG_OBSIDIAN))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("command-palette")
+                    .w(px(680.0))
+                    .h(px(470.0))
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .bg(rgb(BG_PANEL))
+                    .border_1()
+                    .border_color(rgb(ACCENT_LIME))
+                    .rounded_md()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(28.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(ACCENT_LIME))
+                                            .text_sm()
+                                            .child("COMMAND PALETTE"),
+                                    )
+                                    .child(Self::badge(
+                                        format!("{match_count} matches"),
+                                        ACCENT_CYAN,
+                                        BG_OBSIDIAN,
+                                    )),
+                            )
+                            .child(
+                                Self::pill_button("palette-close", "Esc · Close", false, TEXT_MUTED)
+                                    .h(px(24.0))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.state.close_palette();
+                                        view.focus.focus(window);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("palette-input")
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .bg(rgb(BG_OBSIDIAN))
+                            .border_1()
+                            .border_color(rgb(if focused { ACCENT_LIME } else { ACCENT_CYAN }))
+                            .rounded(px(4.0))
+                            .text_color(rgb(input_color))
+                            .text_size(px(13.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .track_focus(&self.palette_focus)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.palette_focus.focus(window);
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                                view.handle_palette_key_down(event, window, cx);
+                            }))
+                            .child(input_display),
+                    )
+                    .child(results_list)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .text_size(px(10.0))
+                                    .child("Type to filter actions, tabs, and threads"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(ACCENT_CYAN))
+                                    .text_size(px(10.0))
+                                    .child("[Enter] Run top match · [Esc] Clear / Close · [⌘K] Toggle"),
+                            ),
+                    ),
+            )
     }
 
     fn render_status_bar(&self) -> Div {
@@ -3169,7 +3773,11 @@ impl Render for CockpitView {
         if let Some(banner) = guard_banner {
             workspace_shell = workspace_shell.child(banner);
         }
-        workspace_shell = workspace_shell.child(workspace_pane);
+        if self.state.palette_open {
+            workspace_shell = workspace_shell.child(self.render_command_palette(window, cx));
+        } else {
+            workspace_shell = workspace_shell.child(workspace_pane);
+        }
 
         div()
             .id("cockpit-root")
@@ -3209,6 +3817,10 @@ impl Render for CockpitView {
                 view.state.spawn_zerg_swarm();
                 cx.notify();
             }))
+            .on_action(cx.listener(|view, _: &TogglePalette, window, cx| {
+                view.toggle_palette(window);
+                cx.notify();
+            }))
             .child(
                 div()
                     .w_full()
@@ -3241,6 +3853,8 @@ pub fn bind_cockpit_keys(cx: &mut App) {
         KeyBinding::new("c", ToggleSideChat, Some("Cockpit")),
         KeyBinding::new("h", CycleHarness, Some("Cockpit")),
         KeyBinding::new("z", SpawnZergSwarm, Some("Cockpit")),
+        KeyBinding::new("cmd-k", TogglePalette, Some("Cockpit")),
+        KeyBinding::new("ctrl-k", TogglePalette, Some("Cockpit")),
     ]);
 }
 

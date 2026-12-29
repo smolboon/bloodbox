@@ -193,20 +193,50 @@ fn run_headless_verification() {
     click_element(&cx, &handle, "guard-approve");
     assert!(cx.read(|cx| handle.read(cx).unwrap().state.guard_banner.is_none()));
 
-    // 7. Diffs custom Commit Message + Sign & Commit
+    // 7. Diffs selective per-file staging + custom Commit Message + Sign & Commit + Export Markdown
     click_element(&cx, &handle, "tab-diffs");
+    click_element(&cx, &handle, "diff-file-1");
+    let (staged_0, staged_1) = cx.read(|cx| {
+        let diffs = &handle.read(cx).unwrap().state.active_thread().diffs;
+        (diffs[0].staged, diffs[1].staged)
+    });
+    assert!(staged_0, "expected diff-file-0 to remain staged");
+    assert!(!staged_1, "expected diff-file-1 to be unstaged on click");
+
     click_element(&cx, &handle, "commit-msg-input");
     type_text(&cx, &handle, "feat: wave3 bloodui cockpit");
     click_element(&cx, &handle, "diff-commit");
     let last_commit = cx.read(|cx| {
-        let t = handle.read(cx).unwrap().state.active_thread();
+        let s = &handle.read(cx).unwrap().state;
+        let t = s.active_thread();
         assert_eq!(
             t.last_commit_message.as_deref(),
             Some("feat: wave3 bloodui cockpit")
         );
+        assert!(
+            s.last_toast.contains("2/3 staged files"),
+            "expected commit toast to report 2/3 staged files, got: {}",
+            s.last_toast
+        );
         t.last_commit.clone()
     });
     assert!(last_commit.is_some());
+
+    click_element(&cx, &handle, "export-thread-btn");
+    let export_len = cx.read(|cx| {
+        handle
+            .read(cx)
+            .unwrap()
+            .state
+            .last_export_preview
+            .as_deref()
+            .map(|md| {
+                assert!(md.contains("## Transcript"));
+                md.len()
+            })
+            .unwrap_or(0)
+    });
+    assert!(export_len > 0, "expected Markdown export preview");
 
     // 8. Zerg 3x parallel swarm
     click_element(&cx, &handle, "tab-chat");
@@ -225,6 +255,10 @@ fn run_headless_verification() {
     type_text(&cx, &handle, "https://smortbox.run/docs");
     click_element(&cx, &handle, "browser-go");
     click_element(&cx, &handle, "browser-cdp-token");
+    click_element(&cx, &handle, "browser-daemon-toggle");
+    assert!(cx.read(|cx| handle.read(cx).unwrap().state.browser_daemon_running));
+    click_element(&cx, &handle, "browser-daemon-toggle");
+    assert!(!cx.read(|cx| handle.read(cx).unwrap().state.browser_daemon_running));
     let (took_control, frames, browser_lines, browser_cdp) = cx.read(|cx| {
         let s = &handle.read(cx).unwrap().state;
         (
@@ -262,12 +296,14 @@ fn run_headless_verification() {
     let runs_after = cx.read(|cx| handle.read(cx).unwrap().state.selected_loop().run_count);
     assert_eq!(runs_after, runs_before + 1);
 
-    // 10. Cloud tab: Claim Code Input + Approve Claim + Mint SSH Token + Refresh Live
+    // 10. Cloud tab: Claim Code Input + Approve Claim + Mint SSH Token + BYOS Vault + Refresh Live
     click_element(&cx, &handle, "tab-cloud");
     click_element(&cx, &handle, "claim-code-input");
     type_text(&cx, &handle, "ABCD-1234");
     click_element(&cx, &handle, "claim-approve");
     click_element(&cx, &handle, "mint-ssh-token");
+    click_element(&cx, &handle, "byos-add-claude");
+    click_element(&cx, &handle, "byos-delete-0");
     click_element(&cx, &handle, "refresh-live");
     let ssh_cmd = cx.read(|cx| handle.read(cx).unwrap().state.last_ssh_command.clone());
     assert!(
@@ -275,10 +311,23 @@ fn run_headless_verification() {
         "expected minted SSH command in Cloud tab"
     );
 
+    // 11. Command Palette: open via palette-btn, filter by keyboard ("teleport"), execute via Enter
+    click_element(&cx, &handle, "palette-btn");
+    assert!(cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+    type_text(&cx, &handle, "teleport");
+    press_key(&cx, &handle, "enter");
+    let (palette_closed, palette_teleported_mode) = cx.read(|cx| {
+        let s = &handle.read(cx).unwrap().state;
+        (!s.palette_open, s.active_thread().mode)
+    });
+    assert!(palette_closed, "expected Command Palette to close on Enter");
+    assert_eq!(palette_teleported_mode, ExecutionMode::Cloud);
+
     println!("Smortbox Desktop Cockpit (BloodUI) headless verification PASSED");
     println!("  Initial scene: {batches} batches, {quads} quads");
     println!("  Tabs verified: Chat -> Terminal -> Diffs -> Computer -> Fleet -> Loops -> Cloud -> Chat");
-    println!("  Keyboard inputs: composer, terminal, side-chat, commit-msg, claim-code, browser-url all verified");
+    println!("  Keyboard inputs: composer, terminal, side-chat, commit-msg, claim-code, browser-url, palette all verified");
+    println!("  Command Palette: Cmd/Ctrl+K + palette-btn filter ('teleport') -> executed & closed");
     println!("  Command Guard: blocked 'rm -rf ~', asked & approved 'git push --force'");
     println!("  Harness cycled: Claude Code -> {}", harness_after.label());
     println!(
@@ -286,19 +335,19 @@ fn run_headless_verification() {
         cloud_vm.unwrap_or_default()
     );
     println!(
-        "  Diffs Sign & Commit: {}",
+        "  Diffs Selective Staging & Commit: {} (2/3 staged) · Markdown export ({export_len} B)",
         last_commit.unwrap_or_default()
     );
     println!("  Zerg 3x swarm: {before_threads} -> {after_threads} threads");
     println!("  Chat/SideChat/Streamer: side_open={side_open}, streamer={streamer_on}, messages={msg_count}");
     println!("  Computer Desktop: stream=true, screenshots={frames}, take_control={took_control}");
     println!(
-        "  Blood Browser: zero-chromium headless ({browser_lines} lines), CDP minted ({})",
+        "  Blood Browser: zero-chromium headless ({browser_lines} lines), daemon start/stop OK, CDP minted ({})",
         browser_cdp.unwrap_or_default()
     );
     println!("  Fleet microVMs: pause/resume OK, fork {vm_before} -> {vm_after} VMs");
     println!("  Automation Loop: run_count {runs_before} -> {runs_after}");
-    println!("  Cloud Control Plane: claim approved, SSH minted ({})", ssh_cmd.unwrap_or_default());
+    println!("  Cloud Control Plane: claim approved, BYOS vault OK, SSH minted ({})", ssh_cmd.unwrap_or_default());
 }
 
 fn run_headless_live_verification() {
@@ -2227,6 +2276,457 @@ mod tests {
         }));
         assert!(recorded.iter().any(|r| {
             r.method == "POST" && r.path == "/v1/sandboxes/sbx-browser-01/browser/cdp-token"
+        }));
+    }
+
+    // -----------------------------------------------------------------------
+    // WAVE 5 TESTS: Command Palette, Selective Diff Staging & Markdown Export,
+    //               BYOS Credential Vault & Blood Browser Daemon Toggle
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bloodui_command_palette_opens_filters_by_keyboard_and_executes_action() {
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, CockpitState::bootstrap(false)));
+
+        assert_eq!(
+            cx.read(|cx| handle.read(cx).unwrap().state.active_thread().mode),
+            ExecutionMode::Local
+        );
+        assert!(!cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+
+        // 1. Open Command Palette via top header button (`id("palette-btn")`)
+        click_element(&cx, &handle, "palette-btn");
+        assert!(cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+        for id in ["command-palette", "palette-input", "palette-item-0", "palette-item-1"] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}'");
+        }
+
+        // 2. Focus palette-input and type "teleport" via real BloodUI keystrokes
+        //    ('t' is a single-key cockpit shortcut and MUST NOT teleport while typing!)
+        click_element(&cx, &handle, "palette-input");
+        type_text(&cx, &handle, "teleport");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.palette_query, "teleport");
+            assert_eq!(
+                s.active_thread().mode,
+                ExecutionMode::Local,
+                "single-key 't' shortcut must not fire while typing into palette-input"
+            );
+            let matches = s.filtered_palette_entries();
+            assert!(!matches.is_empty());
+            assert_eq!(matches[0].label, "Teleport Thread");
+        });
+
+        // 3. Press Enter -> executes top match ("Teleport Thread") and closes palette
+        press_key(&cx, &handle, "enter");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(!s.palette_open, "palette should close after executing action");
+            assert!(s.palette_query.is_empty());
+            assert_eq!(s.active_thread().mode, ExecutionMode::Cloud);
+            assert!(s.active_thread().sandbox_id.is_some());
+        });
+
+        // 4. Reopen with Cmd+K, type query, Escape clears query first, second Escape closes palette
+        press_key(&cx, &handle, "cmd-k");
+        assert!(cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+        type_text(&cx, &handle, "cloud");
+        assert_eq!(
+            cx.read(|cx| handle.read(cx).unwrap().state.palette_query.clone()),
+            "cloud"
+        );
+        press_key(&cx, &handle, "escape");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.palette_open, "first Escape should clear query before closing");
+            assert!(s.palette_query.is_empty());
+        });
+        press_key(&cx, &handle, "escape");
+        assert!(!cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+
+        // 5. Reopen with Ctrl+K and click filtered row palette-item-0 to jump to Fleet tab
+        press_key(&cx, &handle, "ctrl-k");
+        assert!(cx.read(|cx| handle.read(cx).unwrap().state.palette_open));
+        type_text(&cx, &handle, "fleet");
+        click_element(&cx, &handle, "palette-item-0");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(!s.palette_open);
+            assert_eq!(s.active_tab, WorkspaceTab::Fleet);
+        });
+    }
+
+    #[test]
+    fn bloodui_selective_diff_staging_sends_only_checked_paths_and_exports_markdown() {
+        let server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/threads") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "thr-stage-01",
+                            "title": "Selective Diff Staging Thread",
+                            "harness": "claude_code",
+                            "mode": "local",
+                            "git_branch": "feat/selective-staging",
+                            "state": "running"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-stage-01/events") => (
+                    200,
+                    "application/json",
+                    json!({ "events": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-stage-01/diff") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "diffs": [
+                            {
+                                "path": "rust/desktop/src/state.rs",
+                                "status": "M",
+                                "additions": 18,
+                                "deletions": 2,
+                                "summary": "Add selective staging and export client"
+                            },
+                            {
+                                "path": "rust/desktop/src/ui.rs",
+                                "status": "M",
+                                "additions": 25,
+                                "deletions": 4,
+                                "summary": "Render clickable diff checkboxes"
+                            }
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/threads/thr-stage-01/commit") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "sha": "57a9e01",
+                        "signed": true,
+                        "summary": "Committed selective staged paths"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-stage-01/export") => (
+                    200,
+                    "text/markdown; charset=utf-8",
+                    b"# Selective Diff Staging Thread\n\n- Branch: `feat/selective-staging`\n- Exported live from smortbox-runner\n".to_vec(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let api_key = "sbk_wave5_diff_key";
+        let mut initial = CockpitState::with_config(SyncConfig {
+            runner_url: Some(server.base_url.clone()),
+            cloud_url: None,
+            api_key: Some(api_key.into()),
+            cloud_control_url: None,
+            cloud_api_key: None,
+        });
+        initial.sync_all();
+
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, initial));
+
+        // 1. Switch to Diffs tab and verify both diffs start staged
+        click_element(&cx, &handle, "tab-diffs");
+        cx.read(|cx| {
+            let diffs = &handle.read(cx).unwrap().state.active_thread().diffs;
+            assert_eq!(diffs.len(), 2);
+            assert!(diffs[0].staged);
+            assert!(diffs[1].staged);
+        });
+
+        // 2. Uncheck diff-file-1 so ONLY rust/desktop/src/state.rs remains staged
+        click_element(&cx, &handle, "diff-file-1");
+        cx.read(|cx| {
+            let diffs = &handle.read(cx).unwrap().state.active_thread().diffs;
+            assert!(diffs[0].staged);
+            assert!(!diffs[1].staged);
+        });
+
+        // 3. Type commit message and click diff-commit
+        click_element(&cx, &handle, "commit-msg-input");
+        type_text(&cx, &handle, "feat: stage state only");
+        click_element(&cx, &handle, "diff-commit");
+
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.active_thread().last_commit.as_deref(), Some("57a9e01"));
+            assert!(s.last_toast.contains("1/2 staged files"));
+        });
+
+        // 4. Verify live mock HTTP POST /v1/threads/thr-stage-01/commit received ONLY staged path
+        let recorded_after_commit = server.recorded();
+        let commit_reqs: Vec<_> = recorded_after_commit
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/threads/thr-stage-01/commit")
+            .collect();
+        assert_eq!(commit_reqs.len(), 1);
+        let commit_body: serde_json::Value =
+            serde_json::from_str(&commit_reqs[0].body).expect("parse commit JSON body");
+        assert_eq!(commit_body["message"], json!("feat: stage state only"));
+        assert_eq!(commit_body["paths"], json!(["rust/desktop/src/state.rs"]));
+
+        // 5. Uncheck the remaining file (diff-file-0) -> clicking diff-commit warns without HTTP commit
+        click_element(&cx, &handle, "diff-file-0");
+        click_element(&cx, &handle, "diff-commit");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.last_toast.contains("0 files staged"));
+        });
+        let commit_count_after_empty = server
+            .recorded()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/threads/thr-stage-01/commit")
+            .count();
+        assert_eq!(
+            commit_count_after_empty, 1,
+            "must not send commit HTTP request when 0 files are staged"
+        );
+
+        // 6. Click export-thread-btn -> calls GET /v1/threads/thr-stage-01/export?format=markdown
+        click_element(&cx, &handle, "export-thread-btn");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            let preview = s
+                .last_export_preview
+                .as_deref()
+                .expect("expected last_export_preview after export");
+            assert!(preview.contains("# Selective Diff Staging Thread"));
+            assert!(preview.contains("Exported live from smortbox-runner"));
+            assert!(s.last_toast.contains("LIVE exported Markdown"));
+        });
+        let export_bar_bounds = cx
+            .update(|cx| handle.update_window(cx, |w, _| w.element_bounds("export-preview-bar")))
+            .unwrap();
+        assert!(export_bar_bounds.is_some());
+
+        let recorded_all = server.recorded();
+        let expected_auth = format!("Bearer {api_key}");
+        assert!(recorded_all
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_auth.as_str())));
+        assert!(recorded_all.iter().any(|r| {
+            r.method == "GET" && r.path == "/v1/threads/thr-stage-01/export?format=markdown"
+        }));
+    }
+
+    #[test]
+    fn bloodui_byos_vault_and_browser_daemon_toggle_live_http() {
+        let server = MockHttpServer::start_with(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/v1/threads") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "thr-byos-01",
+                            "title": "BYOS Vault & Browser Daemon Thread",
+                            "harness": "claude_code",
+                            "mode": "cloud",
+                            "sandbox_id": "sbx-browser-01",
+                            "git_branch": "main",
+                            "state": "running"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-byos-01/events") => (
+                    200,
+                    "application/json",
+                    json!({ "events": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/threads/thr-byos-01/diff") => (
+                    200,
+                    "application/json",
+                    json!({ "diffs": [] }).to_string().into_bytes(),
+                ),
+                ("GET", "/v1/sandboxes") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "id": "sbx-browser-01",
+                            "name": "browser-01",
+                            "state": "running",
+                            "image": "agent-browser",
+                            "cpus": 2,
+                            "memory_mb": 2048
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/credentials") => (
+                    200,
+                    "application/json",
+                    json!([
+                        {
+                            "provider": "codex",
+                            "label": "OpenAI Pro · Host Vault",
+                            "auth_paths": [".codex/auth.json"],
+                            "updated_at": "2026-12-29T10:00:00Z"
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/v1/credentials") => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                    let provider = parsed["provider"].as_str().unwrap_or("claude_code");
+                    let label = parsed["label"].as_str().unwrap_or("Claude Code · Host Vault");
+                    (
+                        201,
+                        "application/json",
+                        json!({
+                            "provider": provider,
+                            "label": label,
+                            "auth_paths": [".claude.json", ".claude/.credentials.json"],
+                            "updated_at": "2026-12-29T11:30:00Z"
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+                ("DELETE", "/v1/credentials/claude_code") => (
+                    200,
+                    "application/json",
+                    json!({ "deleted": true, "provider": "claude_code" })
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("POST", "/v1/sandboxes/sbx-browser-01/browser/start") => (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "details": "blood-browser daemon active" })
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("POST", "/v1/sandboxes/sbx-browser-01/browser/stop") => (
+                    200,
+                    "application/json",
+                    json!({ "ok": true, "details": "blood-browser daemon halted" })
+                        .to_string()
+                        .into_bytes(),
+                ),
+                _ => (404, "application/json", b"{\"error\":\"not_found\"}".to_vec()),
+            }
+        });
+
+        let api_key = "sbk_wave5_vault_browser_key";
+        let mut initial = CockpitState::with_config(SyncConfig {
+            runner_url: Some(server.base_url.clone()),
+            cloud_url: Some(server.base_url.clone()),
+            api_key: Some(api_key.into()),
+            cloud_control_url: None,
+            cloud_api_key: None,
+        });
+        initial.sync_all();
+
+        let cx = TestAppContext::new();
+        let handle = cx.update(|cx| open_cockpit(cx, initial));
+
+        // 1. Verify GET /v1/credentials hydrated BYOS vault without exposing any plaintext secrets
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.byos_credentials.len(), 1);
+            assert_eq!(s.byos_credentials[0].provider, "codex");
+            assert_eq!(s.byos_credentials[0].label, "OpenAI Pro · Host Vault");
+        });
+
+        // 2. Switch to Cloud tab -> verify BYOS vault controls, add demo key (POST), then revoke (DELETE)
+        click_element(&cx, &handle, "tab-cloud");
+        for id in ["byos-vault-panel", "byos-add-claude", "byos-delete-0"] {
+            let bounds = cx
+                .update(|cx| handle.update_window(cx, |w, _| w.element_bounds(id)))
+                .unwrap();
+            assert!(bounds.is_some(), "expected laid-out bounds for '{id}'");
+        }
+
+        click_element(&cx, &handle, "byos-add-claude");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.byos_credentials.len(), 2);
+            assert_eq!(s.byos_credentials[0].provider, "claude_code");
+            assert!(s.last_toast.contains("LIVE stored BYOS key"));
+            assert!(!s.byos_credentials[0].label.contains("sk-"));
+            assert!(!s.byos_credentials[0].label.contains("sbsec_"));
+        });
+
+        click_element(&cx, &handle, "byos-delete-0");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert_eq!(s.byos_credentials.len(), 1);
+            assert_eq!(s.byos_credentials[0].provider, "codex");
+            assert!(s.last_toast.contains("LIVE revoked BYOS credential for claude_code"));
+        });
+
+        // 3. Switch to Computer tab -> toggle Blood Browser daemon Start -> Stop via live HTTP
+        click_element(&cx, &handle, "tab-computer");
+        let toggle_bounds = cx
+            .update(|cx| handle.update_window(cx, |w, _| w.element_bounds("browser-daemon-toggle")))
+            .unwrap();
+        assert!(toggle_bounds.is_some());
+        assert!(!cx.read(|cx| handle.read(cx).unwrap().state.browser_daemon_running));
+
+        click_element(&cx, &handle, "browser-daemon-toggle");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(s.browser_daemon_running);
+            assert!(s.last_toast.contains("LIVE Blood Browser daemon started"));
+            assert!(s.last_toast.contains("blood-browser daemon active"));
+        });
+
+        click_element(&cx, &handle, "browser-daemon-toggle");
+        cx.read(|cx| {
+            let s = &handle.read(cx).unwrap().state;
+            assert!(!s.browser_daemon_running);
+            assert!(s.last_toast.contains("LIVE Blood Browser daemon stopped"));
+            assert!(s.last_toast.contains("blood-browser daemon halted"));
+        });
+
+        // 4. Verify live HTTP calls & Bearer authorization header on all requests
+        let recorded = server.recorded();
+        let expected_auth = format!("Bearer {api_key}");
+        assert!(recorded
+            .iter()
+            .all(|r| r.auth.as_deref() == Some(expected_auth.as_str())));
+        assert!(recorded
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/credentials"));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1/credentials"
+                && r.body.contains("\"claude_code\"")
+        }));
+        assert!(recorded
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/v1/credentials/claude_code"));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST" && r.path == "/v1/sandboxes/sbx-browser-01/browser/start"
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.method == "POST" && r.path == "/v1/sandboxes/sbx-browser-01/browser/stop"
         }));
     }
 }
