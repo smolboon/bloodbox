@@ -727,6 +727,12 @@ impl Orchestrator for Firecracker {
         true
     }
 
+    fn disk_mb(&self, id: &str) -> Option<u64> {
+        disk_mb(&self.vms.join(id).join(DISK))
+            .or_else(|_| disk_mb(&self.saved.join(id).join(DISK)))
+            .ok()
+    }
+
     async fn pause(&self, id: &str) -> Result<(), VmError> {
         self.check_setup(id).await?;
         self.save_and_end(id).await

@@ -62,10 +62,17 @@ impl<O: Orchestrator> Sandboxes<O> {
             }
             return Err(Error::Backend(format!("could not pause: {reason}")));
         }
-        store
+        let paused = store
             .finish_pause(id.clone(), State::Pausing, String::new())
             .await?
-            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while pausing")))
+            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while pausing")))?;
+        self.emit_event(
+            "sandbox.paused",
+            Some(paused.id.clone()),
+            None,
+            serde_json::to_value(&paused).unwrap_or_default(),
+        );
+        Ok(paused)
     }
 
     /// Continues a paused sandbox where it stopped.
@@ -120,10 +127,17 @@ impl<O: Orchestrator> Sandboxes<O> {
             }
             return Err(Error::StartFailed { id, reason });
         }
-        store
+        let resumed = store
             .finish_start(id.clone(), Ok(()))
             .await?
-            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while resuming")))
+            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while resuming")))?;
+        self.emit_event(
+            "sandbox.resumed",
+            Some(resumed.id.clone()),
+            None,
+            serde_json::to_value(&resumed).unwrap_or_default(),
+        );
+        Ok(resumed)
     }
 
     /// Saves a copy of a running sandbox. New sandboxes can start from it.
@@ -162,6 +176,12 @@ impl<O: Orchestrator> Sandboxes<O> {
                 .insert_snapshot(snapshot.clone(), max_saved)
                 .await;
             if matches!(added, Ok(true)) {
+                this.emit_event(
+                    "snapshot.created",
+                    Some(id.clone()),
+                    Some(snapshot.id.clone()),
+                    serde_json::to_value(&snapshot).unwrap_or_default(),
+                );
                 return Ok(snapshot);
             }
             this.forget_saved(&snapshot.id).await;
@@ -232,6 +252,16 @@ impl<O: Orchestrator> Sandboxes<O> {
             for copy in &copies {
                 self.discard(&copy.id).await;
             }
+        } else if let Ok(ref created) = made {
+            self.emit_event(
+                "sandbox.forked",
+                Some(id.to_owned()),
+                None,
+                serde_json::json!({
+                    "source_id": id,
+                    "copies": created,
+                }),
+            );
         }
         made
     }

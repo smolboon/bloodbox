@@ -95,6 +95,11 @@ pub trait Orchestrator: Send + Sync + 'static {
     fn delete_saved(&self, _id: &str) -> impl Future<Output = Result<(), VmError>> + Send {
         async { Ok(()) }
     }
+
+    /// Approximate disk usage in MiB for sandbox `id`, if known by the backend.
+    fn disk_mb(&self, _id: &str) -> Option<u64> {
+        None
+    }
 }
 
 fn cannot_save() -> VmError {
