@@ -19,24 +19,32 @@
 
 | Tab | Element ID | Purpose |
 |---|---|---|
-| **Chat** | `tab-chat` | Multi-harness thread timeline, real keyboard prompt composer, Side-Chat split pane, Streamer Mode secret redaction, 1-click Local ↔ Cloud Teleport, and 3x Zerg Swarm launch |
+| **Chat** | `tab-chat` | Multi-harness thread timeline, real keyboard prompt composer, Side-Chat split pane, Streamer Mode secret redaction, 1-click Local ↔ Cloud Teleport, **Export Markdown** (`export-thread-btn` + `export-preview-bar`), and 3x Zerg Swarm launch |
 | **Terminal** | `tab-terminal` | Interactive command runner for the active thread/sandbox with inline Command Guard `Block` and `Ask` (Approve / Dismiss) banners |
-| **Diffs** | `tab-diffs` | Working-tree changed file list, unified diff inspection, and 1-click host-only Ed25519 **Sign & Commit** (`diff-commit`) |
-| **Computer** | `tab-computer` | Live graphical desktop & Android sandbox viewport (`agent-browser` noVNC Chromium / `android` scrcpy), Start Desktop, Screenshot capture, and interactive **Take Control** toggle |
+| **Diffs** | `tab-diffs` | Working-tree changed file list with **selective per-file staging checkboxes** (`diff-file-{i}` `[x]`/`[ ]`), unified diff inspection, and 1-click host-only Ed25519 **Sign & Commit** (`diff-commit`, committing only staged paths) |
+| **Computer** | `tab-computer` | Live graphical desktop, Android (`scrcpy`), and **Blood Browser** card (`blood-browser-card`): Start Desktop, Screenshot capture, **Take Control** toggle, live **Blood Browser daemon Start/Stop toggle** (`browser-daemon-toggle`), URL render, and `sbcdp_v1` CDP token minter |
 | **Fleet** | `tab-fleet` | Live Firecracker microVM inventory with ~100 ms **Pause / Resume**, ~1.5 s XFS **Live CoW Fork**, and resource telemetry |
 | **Loops** | `tab-loops` | Scheduled Automation loops list, cadence/harness metadata, run counts, and immediate **Run Now** trigger |
-| **Cloud** | `tab-cloud` | Smortbox Cloud control plane dashboard: org plan & microdollar credit balance, scoped API keys, pending autonomous agent claim approvals, fleet nodes, and immutable audit logs |
+| **Cloud** | `tab-cloud` | Smortbox Cloud control plane dashboard: org plan & microdollar credit balance, scoped API keys, pending autonomous agent claim approvals, **BYOS Credential Vault UI** (`byos-vault-panel` — list/store/revoke provider keys via `/v1/credentials` without exposing plaintext secrets), fleet nodes, and immutable audit logs |
 
 ---
 
 ## Keyboard Controls & Shortcuts
 
+### BloodUI Command Palette (`Cmd/Ctrl+K`)
+
+Press **`Cmd+K`** (macOS) or **`Ctrl+K`** (Linux/Windows)—or click `palette-btn` in the top bar—from any tab or input to open the fuzzy **Command Palette**:
+- Type to filter tabs and cockpit actions (e.g., `teleport`, `fleet`, `export`, `streamer`).
+- Press **`Enter`** (or click `palette-item-0`) to execute the top matching command and close the palette.
+- Press **`Escape`** to clear the search query first, and **`Escape`** again (or `Cmd/Ctrl+K`) to close the palette.
+
 ### Global Cockpit Shortcuts
 
-Active whenever neither the chat composer nor terminal input is focused (`key_context("Cockpit")`):
+Active whenever no text input or the Command Palette is focused (`key_context("Cockpit")`):
 
 | Key | Action | Description |
 |---|---|---|
+| `Cmd/Ctrl+K` | `ToggleCommandPalette` | Open or close the fuzzy BloodUI Command Palette from anywhere |
 | `Enter` | `SendPrompt` | Submit the current prompt (Chat tab) or shell command (Terminal tab) |
 | `t` | `TeleportThread` | Live Local ↔ Cloud Teleport for the active thread |
 | `s` | `ToggleStreamerMode` | Toggle Streamer Mode to mask API keys and sensitive tokens on screen |

@@ -36,16 +36,21 @@ Key environment variables:
 - `SMORTBOX_CLOUD_MASTER_KEY` — 64-hex-char AES-256-GCM master key (used to encrypt org secrets, webhook signing keys, and claim tokens, and to derive the Ed25519 SSH/CDP CA seed).
 - `SMORTBOX_CLOUD_NODE_TOKEN` — shared internal token accepted from fleet `smortbox` nodes on `/v1/nodes/*`, `/v1/billing/meter`, and `/v1/orgs/{org}/secrets/resolve`.
 - `SMORTBOX_STRIPE_WEBHOOK_SECRET` — optional Stripe signing secret (`whsec_...`) enabling `Stripe-Signature` HMAC-SHA256 verification on billing webhooks.
-- `SMORTBOX_BLOOD_BROWSER_URL` — optional internal URL for the hardened 26 MB Blood Browser serverless API pool (e.g. `http://blood-browser:9222`).
+- `SMORTBOX_BLOOD_BROWSER_URL` — optional internal URL for the hardened 26 MB Blood Browser serverless API pool (e.g. `http://blood-browser:9222` or `http://127.0.0.1:9223`).
 - `SMORTBOX_BLOOD_BROWSER_TOKEN` — bearer token used by `smortbox-cloud` when authenticating to the internal Blood Browser pool.
+- `SMORTBOX_CLOUD_RATE_LIMIT_RPM` *(or `--rate-limit-rpm <N>`)* — optional global per-organization requests-per-minute override (when unset, each org uses its plan's default RPM).
 
 ---
 
-## Web Console (`/app`) & Agent Claim UI (`/claim`)
+## Web Console (`/app`), Interactive API Explorer (`/docs`) & Agent Claim UI (`/claim`)
 
 ### Cloud Console (`/app`)
 
 `smortbox-cloud` serves a built-in server-rendered Cloud Console at `/app` for inspecting organizations, plan limits, live credit balance, fleet nodes, scoped `sbk_...` API keys, org secrets metadata, webhooks, and immutable audit logs without any external frontend build pipeline.
+
+### Zero-CDN Interactive OpenAPI Explorer (`/docs`)
+
+`GET /docs` serves a self-contained, CSP-hardened (`Content-Security-Policy`, `X-Frame-Options: DENY`) interactive API Explorer that loads the live OpenAPI 3.1 schema from `GET /v1/openapi.json` with zero external CDN dependencies—enabling developers and agents to browse endpoints, inspect schemas, and test requests directly against their running control plane.
 
 ### Autonomous Agent Self-Signup & Human Claim Flow (`/claim`)
 
@@ -84,8 +89,35 @@ Fleet `smortbox` nodes join via `POST /v1/nodes/register` and report capacity, c
   - `POST /v1/sandboxes/{id}/{exec,pause,resume,fork,snapshot,resize,restore,extend}`
   - `GET/POST /v1/sandboxes/{id}/ports`, `DELETE /v1/sandboxes/{id}/ports/{port}`
   - `GET/POST/DELETE /v1/sandboxes/{id}/desktop/{*rest}`
+  - `GET /v1/sandboxes/{id}/terminal?cols=80&rows=24` *(RFC 6455 WebSocket upgrade)* — live zero-re-encoding bidirectional PTY tunnel to the owning `smortbox-node` (`machines:write`; returns `426 Upgrade Required` on non-upgrade requests, strips `?token` before upstream forwarding, and logs `sandbox.terminal_connected`).
+  - `GET /v1/sandboxes/{id}/browser/cdp` *(RFC 6455 WebSocket upgrade)* + `/cdp/json/version` & `/cdp/json/list` — live CDP discovery (with rewritten `webSocketDebuggerUrl`) and bidirectional WebSocket CDP gateway accepting either `sbk_...` keys or ephemeral Ed25519 `sbcdp_v1...` tokens (`X-CDP-Token`, `Authorization: Bearer`, or `?token=`; logs `browser.cdp_connected`).
   - `GET /v1/snapshots`, `POST /v1/snapshots/import`, `DELETE /v1/snapshots/{id}`
 - **Fork Affinity**: `POST /v1/sandboxes/{id}/fork` always routes to the parent sandbox's owning node so XFS CoW reflinks complete in ~1.5 s and indexes every forked child under the caller's org.
+
+---
+
+## Per-Organization Rate Limiting & Prometheus Observability
+
+### Per-Org Token-Bucket Rate Limiter
+
+Every authenticated organization request is metered against a thread-safe per-org token bucket (`rust/cloud/src/ratelimit.rs`) scaled to the organization's plan (or overridden globally via `--rate-limit-rpm` / `SMORTBOX_CLOUD_RATE_LIMIT_RPM`):
+
+| Plan | Default Limit (RPM) |
+|---|---:|
+| `free` | 120 |
+| `pro` | 600 |
+| `builder` | 2,400 |
+| `team` | 6,000 |
+| `enterprise` | 20,000 |
+
+- Every authenticated response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` (Unix epoch seconds).
+- Exceeding the bucket returns HTTP `429 Too Many Requests` (`error.code: "rate_limit_exceeded"`) with a `Retry-After` header in seconds. Internal `X-Node-Token` fleet traffic is exempt.
+
+### Prometheus Metrics (`GET /metrics`)
+
+Both `smortbox-cloud` and `smortbox` nodes expose standard Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`):
+- **Control Plane (`GET /metrics` on `smortbox-cloud`)**: requires `X-Node-Token` or an `sbk_...` key with `orgs:read`; exports `smortbox_cloud_orgs_total`, `smortbox_cloud_nodes_total{status}`, `smortbox_cloud_sandboxes_total{state}`, `smortbox_cloud_requests_total`, `smortbox_cloud_browser_jobs_total`, `smortbox_cloud_rate_limited_total`, and `smortbox_cloud_uptime_seconds`.
+- **Compute Node (`GET /metrics` on `smortbox`)**: requires node `X-API-Key` / Bearer token; exports `smortbox_sandboxes_total{state}`, `smortbox_vcpus_used`, `smortbox_vcpus_limit`, `smortbox_memory_mb_used`, `smortbox_memory_mb_limit`, `smortbox_snapshots_total`, `smortbox_http_requests_total`, and `smortbox_uptime_seconds`.
 
 ---
 

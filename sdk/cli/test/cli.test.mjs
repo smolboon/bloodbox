@@ -69,7 +69,10 @@ describe("smortbox CLI --help and --version", () => {
       assert.match(res.stdout, /sh \[options\]/);
       assert.match(res.stdout, /skills install/);
       assert.match(res.stdout, /mcp init/);
+      assert.match(res.stdout, /status \[options\]/);
+      assert.match(res.stdout, /cloud <subcmd>/);
       assert.match(res.stdout, /browser <op>/);
+      assert.match(res.stdout, /runner <subcmd>/);
       assert.match(res.stdout, /ssh <sandbox-id>/);
       assert.match(res.stdout, /claim <code>/);
       assert.match(res.stdout, /org <subcmd>/);
@@ -88,7 +91,10 @@ describe("smortbox CLI --help and --version", () => {
       ["mcp", "--help"],
       ["mcp", "init", "--help"],
       ["login", "--help"],
+      ["status", "--help"],
+      ["cloud", "--help"],
       ["browser", "--help"],
+      ["runner", "--help"],
       ["ssh", "--help"],
       ["claim", "--help"],
       ["org", "--help"],
@@ -1093,5 +1099,579 @@ describe("Wave 4 Blood Browser CLI (smortbox browser)", () => {
     });
     assert.notEqual(insecure.status, 0);
     assert.match(insecure.stderr, /https:\/\//);
+  });
+});
+
+describe("Wave 5 unified CLI commands (status, cloud, browser cdp-discovery/cdp-url, runner)", () => {
+  it("reports reachable and offline services cleanly via smortbox status [--json]", async () => {
+    const server = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url, "http://127.0.0.1");
+      const sendJson = (status, payload) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === "GET" && parsedUrl.pathname === "/healthz") {
+        return sendJson(200, { status: "ok", service: "mock-service", version: "0.2.0" });
+      }
+      if (req.method === "GET" && parsedUrl.pathname === "/metrics") {
+        if (req.headers["x-node-token"] !== "node_tok_status" && req.headers["x-api-key"] !== "sbk_cli_valid") {
+          return sendJson(401, { error: { code: "unauthorized", message: "missing auth" } });
+        }
+        res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+        res.end("# TYPE smortbox_cloud_orgs_total gauge\nsmortbox_cloud_orgs_total 4\nsmortbox_cloud_requests_total 12\n");
+        return;
+      }
+      if (req.method === "GET" && parsedUrl.pathname === "/v1/info") {
+        return sendJson(200, {
+          images: ["default", "agent-browser"],
+          limits: { max_sandboxes: 16, cpus: 8, memory_mb: 16384 },
+          used: { sandboxes: 2, cpus: 4, memory_mb: 4096 },
+        });
+      }
+      if (req.method === "GET" && parsedUrl.pathname === "/v1/harnesses") {
+        return sendJson(200, [
+          { kind: "claude_code", available: true },
+          { kind: "codex", available: false },
+          { kind: "mock", available: true },
+        ]);
+      }
+      return sendJson(404, { error: "not_found" });
+    });
+
+    // Reserve a closed ephemeral port to simulate an offline service deterministically.
+    const deadServer = http.createServer();
+    await new Promise((resolve) => deadServer.listen(0, "127.0.0.1", resolve));
+    const deadPort = deadServer.address().port;
+    await new Promise((resolve) => deadServer.close(resolve));
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const liveUrl = `http://127.0.0.1:${server.address().port}`;
+    const offlineUrl = `http://127.0.0.1:${deadPort}`;
+
+    try {
+      // All 3 services online
+      const allUp = await runCliAsync(
+        [
+          "status",
+          "--cloud-url",
+          liveUrl,
+          "--url",
+          liveUrl,
+          "--runner-url",
+          liveUrl,
+          "--node-token",
+          "node_tok_status",
+        ],
+        { env: { SMORTBOX_API_KEY: "sbk_cli_valid" } },
+      );
+      assert.equal(allUp.status, 0, allUp.stderr);
+      assert.match(allUp.stdout, /cloud\s+\[REACHABLE\]/);
+      assert.match(allUp.stdout, /metrics=2 samples/);
+      assert.match(allUp.stdout, /node\s+\[REACHABLE\]/);
+      assert.match(allUp.stdout, /sandboxes=2\/16/);
+      assert.match(allUp.stdout, /runner\s+\[REACHABLE\]/);
+      assert.match(allUp.stdout, /harnesses=2\/3 available/);
+      assert.match(allUp.stdout, /Summary: 3\/3 services reachable, 0 offline/);
+
+      // Partial offline (Node offline, Cloud & Runner online)
+      const partialJson = await runCliAsync(
+        [
+          "status",
+          "--json",
+          "--cloud-url",
+          liveUrl,
+          "--url",
+          offlineUrl,
+          "--runner-url",
+          liveUrl,
+        ],
+        { env: { SMORTBOX_API_KEY: "sbk_cli_valid" } },
+      );
+      assert.equal(partialJson.status, 0, partialJson.stderr);
+      const parsed = JSON.parse(partialJson.stdout);
+      assert.equal(parsed.services.cloud.reachable, true);
+      assert.equal(parsed.services.cloud.metrics.available, true);
+      assert.equal(parsed.services.node.reachable, false);
+      assert.equal(parsed.services.node.status, "offline");
+      assert.equal(parsed.services.runner.reachable, true);
+      assert.equal(parsed.services.runner.harnesses.length, 3);
+      assert.deepEqual(parsed.summary, { reachable: 2, offline: 1, total: 3 });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("supports smortbox cloud metrics and browser cdp-discovery / cdp-url", async () => {
+    const seen = [];
+    const server = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url, "http://127.0.0.1");
+      seen.push({ method: req.method, pathname: parsedUrl.pathname, headers: req.headers });
+      const sendJson = (status, payload) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (req.method === "GET" && parsedUrl.pathname === "/metrics") {
+        const ok = req.headers["x-node-token"] === "ntok_secret" || req.headers["x-api-key"] === "sbk_cli_valid";
+        if (!ok) return sendJson(401, { error: { code: "unauthorized", message: "denied" } });
+        res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+        res.end(
+          "# HELP smortbox_cloud_orgs_total Orgs\n"
+          + "smortbox_cloud_orgs_total 7\n"
+          + 'smortbox_cloud_nodes_total{status="online"} 3\n',
+        );
+        return;
+      }
+      if (req.method === "GET" && parsedUrl.pathname === "/v1/sandboxes/sbx_42/browser/cdp/json/version") {
+        const ok = req.headers["x-cdp-token"] === "sbcdp_v1.cli.sig" || req.headers["x-api-key"] === "sbk_cli_valid";
+        if (!ok) return sendJson(401, { error: { code: "unauthorized", message: "denied" } });
+        return sendJson(200, {
+          Browser: "BloodBrowser/0.2.0",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: "ws://127.0.0.1/v1/sandboxes/sbx_42/browser/cdp",
+        });
+      }
+      if (req.method === "GET" && parsedUrl.pathname === "/v1/sandboxes/sbx_42/browser/cdp/json/list") {
+        const ok = req.headers["x-cdp-token"] === "sbcdp_v1.cli.sig" || req.headers["x-api-key"] === "sbk_cli_valid";
+        if (!ok) return sendJson(401, { error: { code: "unauthorized", message: "denied" } });
+        return sendJson(200, [
+          {
+            id: "tgt_1",
+            type: "page",
+            title: "Docs",
+            url: "https://example.com/docs",
+            webSocketDebuggerUrl: "ws://127.0.0.1/v1/sandboxes/sbx_42/browser/cdp",
+          },
+        ]);
+      }
+      return sendJson(404, { error: "not_found" });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    try {
+      // cloud metrics with --node-token (no API key needed)
+      const metricsNode = await runCliAsync(
+        ["cloud", "metrics", "--node-token", "ntok_secret", "--cloud-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "" } },
+      );
+      assert.equal(metricsNode.status, 0, metricsNode.stderr);
+      assert.match(metricsNode.stdout, /smortbox_cloud_orgs_total 7/);
+      assert.equal(seen.at(-1).headers["x-node-token"], "ntok_secret");
+      assert.equal(seen.at(-1).headers["x-api-key"], undefined);
+
+      const metricsJson = await runCliAsync(
+        ["cloud", "metrics", "--json", "--cloud-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "sbk_cli_valid" } },
+      );
+      assert.equal(metricsJson.status, 0, metricsJson.stderr);
+      const parsedMetrics = JSON.parse(metricsJson.stdout);
+      assert.equal(parsedMetrics.samples.length, 2);
+      assert.equal(parsedMetrics.samples[0].value, 7);
+
+      // browser cdp-discovery (version with API key, list with --cdp-token and no API key)
+      const cdpVersion = await runCliAsync(
+        ["browser", "cdp-discovery", "sbx_42", "--cloud-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "sbk_cli_valid" } },
+      );
+      assert.equal(cdpVersion.status, 0, cdpVersion.stderr);
+      assert.match(cdpVersion.stdout, /BloodBrowser\/0\.2\.0/);
+      assert.match(cdpVersion.stdout, /\/v1\/sandboxes\/sbx_42\/browser\/cdp/);
+
+      const cdpList = await runCliAsync(
+        ["browser", "cdp-discovery", "sbx_42", "--list", "--cdp-token", "sbcdp_v1.cli.sig", "--cloud-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "" } },
+      );
+      assert.equal(cdpList.status, 0, cdpList.stderr);
+      assert.match(cdpList.stdout, /CDP Targets \(sbx_42\): 1/);
+      assert.match(cdpList.stdout, /tgt_1/);
+      assert.equal(seen.at(-1).headers["x-cdp-token"], "sbcdp_v1.cli.sig");
+      assert.equal(seen.at(-1).headers["x-api-key"], undefined);
+
+      // browser cdp-url (http -> ws, https -> wss, token URL-encoded)
+      const wsLocal = runCli([
+        "browser",
+        "cdp-url",
+        "sbx_42",
+        "--cdp-token",
+        "sbcdp_v1.a+b/c=1",
+        "--cloud-url",
+        "http://127.0.0.1:8090",
+      ]);
+      assert.equal(wsLocal.status, 0, wsLocal.stderr);
+      assert.equal(
+        wsLocal.stdout.trim(),
+        "ws://127.0.0.1:8090/v1/sandboxes/sbx_42/browser/cdp?token=sbcdp_v1.a%2Bb%2Fc%3D1",
+      );
+
+      const wssRemote = runCli([
+        "browser",
+        "cdp-url",
+        "sbx_42",
+        "--cloud-url",
+        "https://api.smortbox.dev",
+        "--json",
+      ]);
+      assert.equal(wssRemote.status, 0, wssRemote.stderr);
+      assert.deepEqual(JSON.parse(wssRemote.stdout), {
+        sandbox_id: "sbx_42",
+        ws_url: "wss://api.smortbox.dev/v1/sandboxes/sbx_42/browser/cdp",
+        has_token: false,
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("supports all Wave 5 smortbox runner subcommands against a mock runner server", async () => {
+    const seen = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsedUrl = new URL(req.url, "http://127.0.0.1");
+        const jsonBody = body ? JSON.parse(body) : null;
+        seen.push({
+          method: req.method,
+          pathname: parsedUrl.pathname,
+          query: Object.fromEntries(parsedUrl.searchParams.entries()),
+          body: jsonBody,
+        });
+        const sendJson = (status, payload) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads") {
+          const list = [{ id: "thr_1", title: "Main", harness: "claude_code", state: "idle", archived: false, is_side_chat: false }];
+          if (parsedUrl.searchParams.get("include_archived") === "true") {
+            list.push({ id: "thr_2", title: "Old", harness: "codex", state: "closed", archived: true, is_side_chat: false });
+          }
+          return sendJson(200, list);
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/exec") {
+          return sendJson(200, {
+            ok: true,
+            exit_code: 0,
+            stdout: `ran: ${jsonBody.command}\n`,
+            stderr: "",
+            guard_blocked: false,
+            approval_required: false,
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_1/approvals") {
+          return sendJson(200, [
+            { id: "apr_9", thread_id: "thr_1", command: "git push --force", status: "pending" },
+          ]);
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_2/approvals") {
+          return sendJson(200, []);
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/approvals/apr_9") {
+          return sendJson(200, {
+            approval: {
+              id: "apr_9",
+              thread_id: "thr_1",
+              status: jsonBody.decision === "approve" ? "approved" : "denied",
+            },
+            stdout: jsonBody.decision === "approve" ? "pushed\n" : "",
+            stderr: "",
+            exit_code: jsonBody.decision === "approve" ? 0 : null,
+            ok: jsonBody.decision === "approve",
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/credentials") {
+          return sendJson(200, [
+            { provider: "claude_code", label: "Work", updated_at: "2026-12-29T00:00:00Z" },
+          ]);
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/credentials") {
+          return sendJson(201, {
+            provider: jsonBody.provider,
+            label: jsonBody.label ?? "Default",
+            updated_at: "2026-12-29T00:00:00Z",
+          });
+        }
+        if (req.method === "DELETE" && parsedUrl.pathname === "/v1/credentials/claude_code") {
+          return sendJson(200, { deleted: true, provider: "claude_code" });
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/browse") {
+          return sendJson(200, {
+            ok: true,
+            op: jsonBody.op,
+            content_type: "text/markdown; charset=utf-8",
+            content: `# Browsed ${jsonBody.url ?? ""}`,
+            base64: null,
+            bytes_len: 28,
+          });
+        }
+        if (req.method === "PATCH" && parsedUrl.pathname === "/v1/threads/thr_1") {
+          return sendJson(200, {
+            id: "thr_1",
+            title: jsonBody.title ?? "Main",
+            model: jsonBody.model ?? "claude-sonnet-4-6",
+            effort: jsonBody.effort ?? "high",
+            computer_access: jsonBody.computer_access ?? "full",
+            archived: jsonBody.archived ?? false,
+            state: "idle",
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/search") {
+          return sendJson(200, [
+            {
+              thread: { id: "thr_1", title: "Auth bug", archived: false },
+              matched_fields: ["title", "events"],
+              matching_events_count: 2,
+              snippet: "Fixed auth bug in middleware",
+            },
+          ]);
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_1/export") {
+          const fmt = parsedUrl.searchParams.get("format") ?? "markdown";
+          if (fmt === "json") {
+            return sendJson(200, {
+              thread: { id: "thr_1", title: "Main" },
+              events: [{ seq: 1, kind: "user.prompt" }],
+              approvals: [],
+              exported_at: "2026-12-29T00:00:00Z",
+            });
+          }
+          res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" });
+          res.end("# Main (`thr_1`)\n\nExported transcript\n");
+          return;
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/automations/auto_1/runs") {
+          return sendJson(200, [
+            {
+              id: "arun_1",
+              automation_id: "auto_1",
+              thread_id: "thr_1",
+              trigger: "manual",
+              status: "ok",
+              error: null,
+              started_at: "2026-12-29T00:00:00Z",
+              finished_at: "2026-12-29T00:00:02Z",
+            },
+          ]);
+        }
+        return sendJson(404, { error: `unhandled ${req.method} ${parsedUrl.pathname}` });
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const env = { SMORTBOX_API_KEY: "sbk_cli_valid" };
+
+    try {
+      // 1. runner exec
+      const execRes = await runCliAsync(
+        ["runner", "exec", "thr_1", "cargo test", "--workdir", "/work", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(execRes.status, 0, execRes.stderr);
+      assert.match(execRes.stdout, /ran: cargo test/);
+      assert.deepEqual(seen.at(-1).body, { command: "cargo test", workdir: "/work" });
+
+      // 2. runner approvals list / approve / deny
+      const aprListAll = await runCliAsync(["runner", "approvals", "list", "--runner-url", baseUrl], { env });
+      assert.equal(aprListAll.status, 0, aprListAll.stderr);
+      assert.match(aprListAll.stdout, /Approvals: 1/);
+      assert.match(aprListAll.stdout, /apr_9/);
+
+      const aprListOne = await runCliAsync(["runner", "approvals", "list", "thr_1", "--runner-url", baseUrl], { env });
+      assert.equal(aprListOne.status, 0, aprListOne.stderr);
+      assert.match(aprListOne.stdout, /git push --force/);
+
+      const aprApprove = await runCliAsync(["runner", "approvals", "approve", "apr_9", "--runner-url", baseUrl], { env });
+      assert.equal(aprApprove.status, 0, aprApprove.stderr);
+      assert.match(aprApprove.stdout, /Approval apr_9 \(thr_1\): approved/);
+      assert.equal(seen.at(-1).pathname, "/v1/threads/thr_1/approvals/apr_9");
+      assert.equal(seen.at(-1).body.decision, "approve");
+
+      const aprDeny = await runCliAsync(
+        ["runner", "approvals", "deny", "apr_9", "--thread", "thr_1", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(aprDeny.status, 0, aprDeny.stderr);
+      assert.match(aprDeny.stdout, /Approval apr_9 \(thr_1\): denied/);
+      assert.equal(seen.at(-1).body.decision, "deny");
+
+      // 3. runner credentials list / set / delete
+      const credList = await runCliAsync(["runner", "credentials", "list", "--runner-url", baseUrl], { env });
+      assert.equal(credList.status, 0, credList.stderr);
+      assert.match(credList.stdout, /claude_code \(Work\)/);
+
+      const credSet = await runCliAsync(
+        ["runner", "credentials", "set", "claude_code", "sk-super-secret", "--label", "Work", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(credSet.status, 0, credSet.stderr);
+      assert.match(credSet.stdout, /Stored credentials for claude_code \(Work\)/);
+      assert.doesNotMatch(credSet.stdout, /sk-super-secret/);
+      assert.deepEqual(seen.at(-1).body, {
+        provider: "claude_code",
+        credentials: { api_key: "sk-super-secret" },
+        label: "Work",
+      });
+
+      const credDel = await runCliAsync(
+        ["runner", "credentials", "delete", "claude_code", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(credDel.status, 0, credDel.stderr);
+      assert.match(credDel.stdout, /Deleted credentials for claude_code/);
+
+      // 4. runner browse
+      const browseRes = await runCliAsync(
+        [
+          "runner",
+          "browse",
+          "thr_1",
+          "evaluate",
+          "--url",
+          "https://example.com",
+          "--selector",
+          "main",
+          "--text",
+          "hello",
+          "--expression",
+          "document.title",
+          "--full-page",
+          "--runner-url",
+          baseUrl,
+        ],
+        { env },
+      );
+      assert.equal(browseRes.status, 0, browseRes.stderr);
+      assert.match(browseRes.stdout, /# Browsed https:\/\/example\.com/);
+      assert.deepEqual(seen.at(-1).body, {
+        op: "evaluate",
+        url: "https://example.com",
+        selector: "main",
+        text: "hello",
+        script: "document.title",
+        expression: "document.title",
+        full_page: true,
+      });
+
+      // 5. runner update
+      const updateRes = await runCliAsync(
+        [
+          "runner",
+          "update",
+          "thr_1",
+          "--title",
+          "Renamed CLI",
+          "--model",
+          "claude-opus-4-6",
+          "--effort",
+          "high",
+          "--computer-access",
+          "full",
+          "--archived",
+          "true",
+          "--runner-url",
+          baseUrl,
+        ],
+        { env },
+      );
+      assert.equal(updateRes.status, 0, updateRes.stderr);
+      assert.match(updateRes.stdout, /Updated thread thr_1/);
+      assert.match(updateRes.stdout, /Archived: true/);
+      assert.equal(seen.at(-1).method, "PATCH");
+      assert.deepEqual(seen.at(-1).body, {
+        title: "Renamed CLI",
+        model: "claude-opus-4-6",
+        effort: "high",
+        computer_access: "full",
+        archived: true,
+      });
+
+      const unarchiveRes = await runCliAsync(
+        ["runner", "update", "thr_1", "--archived", "false", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(unarchiveRes.status, 0, unarchiveRes.stderr);
+      assert.deepEqual(seen.at(-1).body, { archived: false });
+
+      // 6. runner search
+      const searchRes = await runCliAsync(
+        ["runner", "search", "auth bug", "--include-archived", "--limit", "5", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(searchRes.status, 0, searchRes.stderr);
+      assert.match(searchRes.stdout, /Search "auth bug": 1 match/);
+      assert.match(searchRes.stdout, /Fixed auth bug in middleware/);
+      assert.deepEqual(seen.at(-1).query, { q: "auth bug", include_archived: "true", limit: "5" });
+
+      // 7. runner export (markdown & json)
+      const exportMd = await runCliAsync(
+        ["runner", "export", "thr_1", "--format", "markdown", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(exportMd.status, 0, exportMd.stderr);
+      assert.match(exportMd.stdout, /Exported transcript/);
+
+      const exportJson = await runCliAsync(
+        ["runner", "export", "thr_1", "--format", "json", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(exportJson.status, 0, exportJson.stderr);
+      assert.equal(JSON.parse(exportJson.stdout).thread.id, "thr_1");
+
+      // 8. runner runs
+      const runsRes = await runCliAsync(
+        ["runner", "runs", "auto_1", "--limit", "10", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(runsRes.status, 0, runsRes.stderr);
+      assert.match(runsRes.stdout, /Automation Runs \(auto_1\): 1/);
+      assert.match(runsRes.stdout, /arun_1\s+\[ok\]/);
+      assert.equal(seen.at(-1).query.limit, "10");
+
+      // 9. runner threads
+      const threadsRes = await runCliAsync(
+        ["runner", "threads", "--include-archived", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(threadsRes.status, 0, threadsRes.stderr);
+      assert.match(threadsRes.stdout, /Threads: 2/);
+      assert.match(threadsRes.stdout, /thr_2/);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("validates Wave 5 CLI flags and rejects invalid inputs", () => {
+    const emptyUpdate = runCli(["runner", "update", "thr_1"]);
+    assert.notEqual(emptyUpdate.status, 0);
+    assert.match(emptyUpdate.stderr, /requires at least one of/);
+
+    const badArchived = runCli(["runner", "update", "thr_1", "--archived", "maybe"]);
+    assert.notEqual(badArchived.status, 0);
+    assert.match(badArchived.stderr, /--archived must be true or false/);
+
+    const badEffort = runCli(["runner", "update", "thr_1", "--effort", "turbo"]);
+    assert.notEqual(badEffort.status, 0);
+    assert.match(badEffort.stderr, /invalid --effort/);
+
+    const badFormat = runCli(["runner", "export", "thr_1", "--format", "yaml"]);
+    assert.notEqual(badFormat.status, 0);
+    assert.match(badFormat.stderr, /invalid --format/);
+
+    const badCloudSub = runCli(["cloud", "nope"]);
+    assert.notEqual(badCloudSub.status, 0);
+    assert.match(badCloudSub.stderr, /unknown cloud subcommand/);
+
+    const badRunnerSub = runCli(["runner", "nope"]);
+    assert.notEqual(badRunnerSub.status, 0);
+    assert.match(badRunnerSub.stderr, /unknown runner subcommand/);
+
+    const insecureStatus = runCli(["status", "--cloud-url", "http://api.smortbox.dev"]);
+    assert.notEqual(insecureStatus.status, 0);
+    assert.match(insecureStatus.stderr, /https:\/\//);
   });
 });
