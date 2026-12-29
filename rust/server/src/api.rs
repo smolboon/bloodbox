@@ -111,6 +111,7 @@ pub fn router<O: Orchestrator>(
         .put(write_file_content::<O>)
         .layer(DefaultBodyLimit::max(MAX_STREAM_FILE_BYTES));
     let browser_ops = post(browser_op::<O>).layer(DefaultBodyLimit::max(MAX_FILE_BYTES));
+    let metrics = crate::metrics::Metrics::new();
     Router::new()
         .route("/v1/server", get(info::<O>))
         .route("/v1/sandboxes", get(list::<O>).post(create::<O>))
@@ -167,6 +168,15 @@ pub fn router<O: Orchestrator>(
             "/v1/sandboxes/{id}/browser/status",
             get(browser_status::<O>),
         )
+        .route("/v1/sandboxes/{id}/browser/cdp", get(browser_cdp::<O>))
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/version",
+            get(browser_cdp_version::<O>),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/list",
+            get(browser_cdp_list::<O>),
+        )
         .route("/v1/sandboxes/{id}/browser/{op}", browser_ops)
         .route(
             "/v1/secrets",
@@ -178,12 +188,18 @@ pub fn router<O: Orchestrator>(
             get(list_webhooks::<O>).post(create_webhook::<O>),
         )
         .route("/v1/webhooks/{id}", delete(delete_webhook::<O>))
+        .route("/metrics", get(prometheus_metrics::<O>))
         .route_layer(middleware::from_fn_with_state(key, require_key))
         .route("/healthz", get(|| async { "ok\n" }))
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .fallback(|| async { ApiError::from(Error::NotFound("route not found".into())) })
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
         .layer(Extension(previews))
+        .layer(Extension(metrics.clone()))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            crate::metrics::count_requests,
+        ))
         .with_state(sandboxes)
 }
 
@@ -887,6 +903,49 @@ async fn browser_status<O: Orchestrator>(
         .browser_action(&id, BrowserAction::Status, &[], wants_auto_wake(&headers))
         .await?;
     Ok(browser_lifecycle_response(reply))
+}
+
+async fn browser_cdp<O: Orchestrator>(
+    State(api): Service<O>,
+    headers: HeaderMap,
+    id: Id,
+    socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = id?;
+    let socket = socket.map_err(|_| bad_query("this route needs a WebSocket"))?;
+    Ok(crate::cdp::upgrade(socket, &api, &id, wants_auto_wake(&headers)).await?)
+}
+
+async fn browser_cdp_version<O: Orchestrator>(
+    State(api): Service<O>,
+    headers: HeaderMap,
+    id: Id,
+) -> Result<Response, ApiError> {
+    let Path(id) = id?;
+    Ok(crate::cdp::discovery(
+        &api,
+        &id,
+        "/json/version",
+        &headers,
+        wants_auto_wake(&headers),
+    )
+    .await?)
+}
+
+async fn browser_cdp_list<O: Orchestrator>(
+    State(api): Service<O>,
+    headers: HeaderMap,
+    id: Id,
+) -> Result<Response, ApiError> {
+    let Path(id) = id?;
+    Ok(crate::cdp::discovery(&api, &id, "/json/list", &headers, wants_auto_wake(&headers)).await?)
+}
+
+async fn prometheus_metrics<O: Orchestrator>(
+    State(api): Service<O>,
+    Extension(metrics): Extension<crate::metrics::Metrics>,
+) -> Result<Response, ApiError> {
+    Ok(crate::metrics::render(&api, &metrics).await?)
 }
 
 async fn browser_op<O: Orchestrator>(
