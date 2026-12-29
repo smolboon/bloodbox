@@ -4,12 +4,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use smortbox_agent::protocol::{
     BrowserAction, DesktopAction, ErrorKind, FileEntry, MAX_CHUNK_BYTES, Process, Request,
     Response, TerminalFrame, read_message, write_message,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::cdp::CDP_PORT;
 use crate::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
 
 /// The files in each fake sandbox.
@@ -193,6 +200,17 @@ impl FakeOrchestrator {
                 (Response::Files { entries }, Vec::new())
             }
             Request::Terminal { .. } => (Response::Started, Vec::new()),
+            Request::Connect { port } if port == CDP_PORT => {
+                let browsers = self.browsers.lock().unwrap_or_else(PoisonError::into_inner);
+                let running = browsers.get(id).is_none_or(|state| state.running);
+                if running {
+                    (Response::Started, Vec::new())
+                } else {
+                    let message = format!("nothing listens on port {port} of a fake sandbox");
+                    let kind = ErrorKind::Invalid;
+                    (Response::Error { kind, message }, Vec::new())
+                }
+            }
             Request::Connect { port } => {
                 let message = format!("nothing listens on port {port} of a fake sandbox");
                 let kind = ErrorKind::Invalid;
@@ -462,18 +480,274 @@ impl Orchestrator for FakeOrchestrator {
         tokio::spawn(async move {
             let (request, body) = read_message(&mut there).await?;
             let is_terminal = matches!(request, Request::Terminal { .. });
+            let is_cdp = matches!(request, Request::Connect { port } if port == CDP_PORT);
             let (response, body) = fake.answer(&id, request, body);
+            let started = matches!(response, Response::Started);
             write_message(&mut there, &response, &body).await?;
             // A fake terminal only repeats what is typed.
-            if is_terminal {
+            if is_terminal && started {
                 loop {
                     if let typed @ TerminalFrame::Data(_) = TerminalFrame::read(&mut there).await? {
                         typed.write(&mut there).await?;
                     }
                 }
             }
+            if is_cdp && started {
+                serve_fake_cdp(there).await?;
+            }
             io::Result::Ok(())
         });
         Ok(Box::new(here))
+    }
+}
+
+const FAKE_CDP_MAX_HEADER_BYTES: usize = 64 * 1024;
+const FAKE_CDP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// In-process mock Blood Browser CDP HTTP + RFC 6455 WebSocket responder for port `9224`.
+async fn serve_fake_cdp(mut stream: tokio::io::DuplexStream) -> io::Result<()> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= FAKE_CDP_MAX_HEADER_BYTES {
+            return write_fake_http(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &json!({
+                    "error": "headers_too_large"
+                }),
+            )
+            .await;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 headers"))?;
+    let leftover = raw[header_end + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    let route = target.split_once('?').map_or(target, |(head, _)| head);
+
+    let mut is_ws_upgrade = false;
+    let mut ws_key: Option<&str> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
+                is_ws_upgrade = true;
+            } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(value);
+            }
+        }
+    }
+
+    if method == "GET"
+        && is_ws_upgrade
+        && let Some(key) = ws_key
+    {
+        return serve_fake_cdp_ws(stream, key, leftover).await;
+    }
+
+    if method != "GET" {
+        return write_fake_http(
+            &mut stream,
+            "405 Method Not Allowed",
+            &json!({ "error": "method_not_allowed" }),
+        )
+        .await;
+    }
+
+    match route {
+        "/json/version" => {
+            let body = json!({
+                "Browser": "BloodBrowser/0.1.1-fake",
+                "Protocol-Version": "1.3",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) BloodBrowser/0.1.1",
+                "V8-Version": "quickjs-ng",
+                "WebKit-Version": "blood-browser/0.1.1",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{CDP_PORT}/devtools/browser"),
+            });
+            write_fake_http(&mut stream, "200 OK", &body).await
+        }
+        "/json/list" | "/json" => {
+            let body = json!([
+                {
+                    "description": "",
+                    "id": "blood-page-1",
+                    "title": "Blood Browser",
+                    "type": "page",
+                    "url": "about:blank",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{CDP_PORT}/devtools/page/blood-page-1"),
+                }
+            ]);
+            write_fake_http(&mut stream, "200 OK", &body).await
+        }
+        _ => {
+            write_fake_http(
+                &mut stream,
+                "404 Not Found",
+                &json!({ "error": "not_found" }),
+            )
+            .await
+        }
+    }
+}
+
+async fn write_fake_http(
+    stream: &mut tokio::io::DuplexStream,
+    status: &str,
+    payload: &Value,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+async fn serve_fake_cdp_ws(
+    mut stream: tokio::io::DuplexStream,
+    ws_key: &str,
+    leftover: Vec<u8>,
+) -> io::Result<()> {
+    let accept = derive_accept_key(ws_key.as_bytes());
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).await?;
+    stream.flush().await?;
+
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(FAKE_CDP_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(FAKE_CDP_MAX_MESSAGE_BYTES));
+    let mut ws =
+        WebSocketStream::from_partially_read(stream, leftover, Role::Server, Some(config)).await;
+
+    while let Some(Ok(message)) = ws.next().await {
+        match message {
+            WsMessage::Text(text) => {
+                let reply = fake_cdp_rpc(text.as_str());
+                if ws.send(WsMessage::text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+            WsMessage::Ping(payload) => {
+                if ws.send(WsMessage::Pong(payload)).await.is_err() {
+                    break;
+                }
+            }
+            WsMessage::Close(frame) => {
+                let _ = ws.send(WsMessage::Close(frame)).await;
+                let _ = ws.close(None).await;
+                break;
+            }
+            WsMessage::Binary(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn fake_cdp_rpc(raw: &str) -> Value {
+    let Ok(request) = serde_json::from_str::<Value>(raw) else {
+        return json!({
+            "error": { "code": -32700, "message": "Parse error" }
+        });
+    };
+    let id = request.get("id").cloned().unwrap_or_else(|| json!(0));
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    match method {
+        "Browser.getVersion" => json!({
+            "id": id,
+            "result": {
+                "protocolVersion": "1.3",
+                "product": "BloodBrowser/0.1.1-fake",
+                "revision": "fake",
+                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) BloodBrowser/0.1.1",
+                "jsVersion": "quickjs-ng",
+            }
+        }),
+        "Target.getTargets" => json!({
+            "id": id,
+            "result": {
+                "targetInfos": [
+                    {
+                        "targetId": "blood-page-1",
+                        "type": "page",
+                        "title": "Blood Browser",
+                        "url": "about:blank",
+                        "attached": false,
+                        "canAccessOpener": false,
+                    }
+                ]
+            }
+        }),
+        "Runtime.evaluate" => {
+            let expression = request
+                .get("params")
+                .and_then(|params| params.get("expression"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            json!({
+                "id": id,
+                "result": {
+                    "result": fake_eval_expression(expression)
+                }
+            })
+        }
+        _ => json!({
+            "id": id,
+            "result": {
+                "ok": true,
+                "engine": "blood-browser",
+            }
+        }),
+    }
+}
+
+fn fake_eval_expression(expression: &str) -> Value {
+    let trimmed = expression.trim();
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return json!({
+            "type": "number",
+            "value": number,
+            "description": number.to_string(),
+        });
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('+')
+        && let (Ok(a), Ok(b)) = (lhs.trim().parse::<i64>(), rhs.trim().parse::<i64>())
+    {
+        let sum = a.saturating_add(b);
+        return json!({
+            "type": "number",
+            "value": sum,
+            "description": sum.to_string(),
+        });
+    }
+    match trimmed {
+        "true" => json!({ "type": "boolean", "value": true }),
+        "false" => json!({ "type": "boolean", "value": false }),
+        _ => json!({
+            "type": "string",
+            "value": trimmed,
+            "description": trimmed,
+        }),
     }
 }

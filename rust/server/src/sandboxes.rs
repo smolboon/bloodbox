@@ -354,6 +354,24 @@ impl<O: Orchestrator> Sandboxes<O> {
         Ok(())
     }
 
+    /// Resumes a paused sandbox when `auto_wake` is requested or when it was auto-paused by idle
+    /// suspend, and refreshes its activity timestamp.
+    ///
+    /// # Errors
+    /// Fails if resuming the sandbox fails.
+    pub(crate) async fn ensure_awake(&self, id: &str, auto_wake: bool) -> Result<(), Error> {
+        if auto_wake
+            && let Ok(found) = self.get(id).await
+            && found.state == State::Paused
+        {
+            let _ = self.resume(id, None).await?;
+        } else {
+            self.wake_if_auto_paused(id).await?;
+        }
+        self.touch_activity(id);
+        Ok(())
+    }
+
     /// Imports an OCI/Docker image reference as a bootable Smortbox snapshot.
     ///
     /// # Errors
