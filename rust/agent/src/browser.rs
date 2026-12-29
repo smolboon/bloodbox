@@ -679,6 +679,22 @@ mod tests {
         assert_eq!(resp.body, br##"{"markdown":"# Hello"}"##);
     }
 
+    async fn read_test_request_until(sock: &mut TcpStream, suffix: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.ends_with(suffix) {
+                break;
+            }
+        }
+        buf
+    }
+
     #[tokio::test]
     async fn forwards_chunked_binary_response_and_non_200_status() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -687,8 +703,7 @@ mod tests {
         let png_payload = b"\x89PNG\r\n\x1a\nchunked-png-bytes";
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut discard = [0u8; 1024];
-            let _ = sock.read(&mut discard).await.unwrap();
+            let _ = read_test_request_until(&mut sock, b"{}").await;
 
             let part1 = &png_payload[..8];
             let part2 = &png_payload[8..];
@@ -703,6 +718,7 @@ mod tests {
             wire.extend_from_slice(part2);
             wire.extend_from_slice(b"\r\n0\r\n\r\n");
             sock.write_all(&wire).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let resp = forward_http(
@@ -726,8 +742,7 @@ mod tests {
         let addr2 = listener2.local_addr().unwrap();
         let server2 = tokio::spawn(async move {
             let (mut sock, _) = listener2.accept().await.unwrap();
-            let mut discard = [0u8; 1024];
-            let _ = sock.read(&mut discard).await.unwrap();
+            let _ = read_test_request_until(&mut sock, b"{}").await;
             let body = br#"{"error":"bad url"}"#;
             let resp = format!(
                 "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -735,6 +750,7 @@ mod tests {
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
             sock.write_all(body).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let resp2 = forward_http(addr2, None, "POST", "/v1/render", None, b"{}")
@@ -752,13 +768,13 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut discard = [0u8; 1024];
-            let _ = sock.read(&mut discard).await.unwrap();
+            let _ = read_test_request_until(&mut sock, b"{}").await;
             let too_big = MAX_FILE_BYTES + 1;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {too_big}\r\n\r\n"
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
         });
 
         let err = forward_http(addr, None, "POST", "/v1/pdf", None, b"{}")

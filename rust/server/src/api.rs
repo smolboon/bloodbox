@@ -1,7 +1,10 @@
 //! The HTTP API.
 
+use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::future::ready;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
@@ -13,6 +16,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
+use futures_util::stream::{once, unfold};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use smortbox_agent::protocol::{
@@ -20,19 +25,25 @@ use smortbox_agent::protocol::{
 };
 use subtle::ConstantTimeEq;
 
+use crate::archive::{
+    ArchiveDownloadJson, ArchiveFileJson, ArchiveUploadJson, ArchiveUploadResult,
+    DEFAULT_ARCHIVE_PATH, MAX_ARCHIVE_BYTES, base64_encode, normalize_base_path,
+    prepare_json_upload, prepare_tar_upload,
+};
 use crate::live::{NewProcess, Output};
 use crate::orchestrator::Orchestrator;
 use crate::preview;
 use crate::public_url::PublicUrl;
 use crate::sandboxes::{
     BrowserReply, CommandResult, Error, Fork, MAX_STREAM_FILE_BYTES, NewCommand, NewSandbox,
-    NewSnapshot, Sandboxes, ServerInfo,
+    NewSnapshot, SandboxStats, Sandboxes, ServerInfo,
 };
 use crate::store::{OrgSecret, Port, Sandbox, Snapshot};
 use crate::webhooks::Webhook;
 
 const MIN_KEY_LEN: usize = 32;
 const MAX_JSON_BYTES: usize = 256 * 1024;
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The admin key. It has no `Debug` or `Display`, so it can't end up in a log by accident.
 #[derive(Clone)]
@@ -110,12 +121,17 @@ pub fn router<O: Orchestrator>(
     let stream_files = get(read_file_content::<O>)
         .put(write_file_content::<O>)
         .layer(DefaultBodyLimit::max(MAX_STREAM_FILE_BYTES));
-    let browser_ops = post(browser_op::<O>).layer(DefaultBodyLimit::max(MAX_FILE_BYTES));
+    let archive = get(download_archive::<O>)
+        .post(upload_archive::<O>)
+        .layer(DefaultBodyLimit::max(MAX_ARCHIVE_BYTES));
     let metrics = crate::metrics::Metrics::new();
     Router::new()
         .route("/v1/server", get(info::<O>))
+        .route("/v1/events", get(events::<O>))
         .route("/v1/sandboxes", get(list::<O>).post(create::<O>))
         .route("/v1/sandboxes/{id}", get(show::<O>).delete(remove::<O>))
+        .route("/v1/sandboxes/{id}/stats", get(stats::<O>))
+        .route("/v1/sandboxes/{id}/archive", archive)
         .route("/v1/sandboxes/{id}/extend", post(extend::<O>))
         .route("/v1/sandboxes/{id}/pause", post(pause::<O>))
         .route("/v1/sandboxes/{id}/resume", post(resume::<O>))
@@ -162,22 +178,7 @@ pub fn router<O: Orchestrator>(
             "/v1/sandboxes/{id}/desktop/screenshot",
             get(desktop_screenshot::<O>),
         )
-        .route("/v1/sandboxes/{id}/browser/start", post(browser_start::<O>))
-        .route("/v1/sandboxes/{id}/browser/stop", post(browser_stop::<O>))
-        .route(
-            "/v1/sandboxes/{id}/browser/status",
-            get(browser_status::<O>),
-        )
-        .route("/v1/sandboxes/{id}/browser/cdp", get(browser_cdp::<O>))
-        .route(
-            "/v1/sandboxes/{id}/browser/cdp/json/version",
-            get(browser_cdp_version::<O>),
-        )
-        .route(
-            "/v1/sandboxes/{id}/browser/cdp/json/list",
-            get(browser_cdp_list::<O>),
-        )
-        .route("/v1/sandboxes/{id}/browser/{op}", browser_ops)
+        .merge(browser_routes::<O>())
         .route(
             "/v1/secrets",
             get(list_secrets::<O>).post(upsert_secret::<O>),
@@ -201,6 +202,27 @@ pub fn router<O: Orchestrator>(
             crate::metrics::count_requests,
         ))
         .with_state(sandboxes)
+}
+
+fn browser_routes<O: Orchestrator>() -> Router<Sandboxes<O>> {
+    let browser_ops = post(browser_op::<O>).layer(DefaultBodyLimit::max(MAX_FILE_BYTES));
+    Router::new()
+        .route("/v1/sandboxes/{id}/browser/start", post(browser_start::<O>))
+        .route("/v1/sandboxes/{id}/browser/stop", post(browser_stop::<O>))
+        .route(
+            "/v1/sandboxes/{id}/browser/status",
+            get(browser_status::<O>),
+        )
+        .route("/v1/sandboxes/{id}/browser/cdp", get(browser_cdp::<O>))
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/version",
+            get(browser_cdp_version::<O>),
+        )
+        .route(
+            "/v1/sandboxes/{id}/browser/cdp/json/list",
+            get(browser_cdp_list::<O>),
+        )
+        .route("/v1/sandboxes/{id}/browser/{op}", browser_ops)
 }
 
 async fn require_key(State(key): State<ApiKey>, request: Request, next: Next) -> Response {
@@ -765,6 +787,209 @@ async fn write_file_content<O: Orchestrator>(
     let (Path(id), Query(PathQuery { path })) = (id?, query?);
     api.write_file_stream(&id, &path, &body?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize)]
+struct ArchiveQuery {
+    path: Option<String>,
+    format: Option<String>,
+}
+
+async fn upload_archive<O: Orchestrator>(
+    State(api): Service<O>,
+    headers: HeaderMap,
+    id: Id,
+    query: Result<Query<ArchiveQuery>, QueryRejection>,
+    body: Body,
+) -> Result<Json<ArchiveUploadResult>, ApiError> {
+    let Path(id) = id?;
+    let Query(query) = query.map_err(|_| bad_query("invalid archive query parameters"))?;
+    let base_path = query.path.as_deref().unwrap_or(DEFAULT_ARCHIVE_PATH);
+    let base = normalize_base_path(base_path).map_err(Error::from)?;
+    let _ = api.get(&id).await?;
+    let raw_body = body?;
+
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
+
+    let batch = match media_type.as_deref() {
+        Some(ct) if ct == "application/json" || ct.ends_with("+json") => {
+            let payload: ArchiveUploadJson = parse(&raw_body)?;
+            prepare_json_upload(&base, payload).map_err(Error::from)?
+        }
+        Some("application/x-tar" | "application/tar" | "application/octet-stream") => {
+            prepare_tar_upload(&base, &raw_body).map_err(Error::from)?
+        }
+        None | Some("") => {
+            if raw_body.trim_ascii_start().first() == Some(&b'{') {
+                let payload: ArchiveUploadJson = parse(&raw_body)?;
+                prepare_json_upload(&base, payload).map_err(Error::from)?
+            } else {
+                prepare_tar_upload(&base, &raw_body).map_err(Error::from)?
+            }
+        }
+        Some(_) => {
+            return Err(ApiError::from(Error::Invalid {
+                code: "invalid_content_type",
+                message: "Content-Type must be application/x-tar, application/octet-stream, or application/json".into(),
+            }));
+        }
+    };
+
+    let result = api
+        .write_archive_batch(&id, batch, wants_auto_wake(&headers))
+        .await?;
+    Ok(Json(result))
+}
+
+async fn download_archive<O: Orchestrator>(
+    State(api): Service<O>,
+    headers: HeaderMap,
+    id: Id,
+    query: Result<Query<ArchiveQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = id?;
+    let Query(query) = query.map_err(|_| bad_query("invalid archive query parameters"))?;
+    let base_path = query.path.as_deref().unwrap_or(DEFAULT_ARCHIVE_PATH);
+    let wants_json = match query.format.as_deref() {
+        Some("json") => true,
+        Some("tar") => false,
+        Some(_) => return Err(bad_query("format must be 'tar' or 'json'")),
+        None => headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| {
+                accept.contains("application/json") && !accept.contains("application/x-tar")
+            }),
+    };
+
+    let (path, entries) = api
+        .collect_archive(&id, base_path, wants_auto_wake(&headers))
+        .await?;
+    if wants_json {
+        let files = entries
+            .into_iter()
+            .map(|entry| ArchiveFileJson {
+                path: entry.path,
+                size: entry.data.len() as u64,
+                content_base64: base64_encode(&entry.data),
+            })
+            .collect();
+        let headers = [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ];
+        return Ok((headers, Json(ArchiveDownloadJson { path, files })).into_response());
+    }
+
+    let tar_bytes = crate::archive::encode_tar(&entries).map_err(Error::from)?;
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-tar"),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"workspace.tar\""),
+        ),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((headers, tar_bytes).into_response())
+}
+
+async fn stats<O: Orchestrator>(
+    State(api): Service<O>,
+    id: Id,
+) -> Result<Json<SandboxStats>, ApiError> {
+    let Path(id) = id?;
+    Ok(Json(api.stats(&id).await?))
+}
+
+#[derive(Default, Deserialize)]
+struct EventsQuery {
+    sandbox_id: Option<String>,
+}
+
+async fn events<O: Orchestrator>(
+    State(api): Service<O>,
+    query: Result<Query<EventsQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(EventsQuery { sandbox_id }) =
+        query.map_err(|_| bad_query("invalid events query parameters"))?;
+    let filter = sandbox_id.filter(|s| !s.is_empty());
+    let rx = api.subscribe_events();
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut keepalive = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let initial = once(ready(Ok::<Bytes, Infallible>(Bytes::from_static(
+        b": connected\n\n",
+    ))));
+    let live = unfold(
+        (rx, keepalive, filter),
+        |(mut rx, mut keepalive, filter)| async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    received = rx.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if let Some(ref wanted) = filter
+                                    && event.sandbox_id.as_deref() != Some(wanted.as_str())
+                                {
+                                    continue;
+                                }
+                                if let Ok(payload) = serde_json::to_string(&event) {
+                                    let frame = format!("event: {}\ndata: {payload}\n\n", event.event);
+                                    return Some((Ok(Bytes::from(frame)), (rx, keepalive, filter)));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let frame = format!(": lagged {skipped}\n\n");
+                                return Some((Ok(Bytes::from(frame)), (rx, keepalive, filter)));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                return None;
+                            }
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        return Some((
+                            Ok(Bytes::from_static(b": keepalive\n\n")),
+                            (rx, keepalive, filter),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        ),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((headers, axum::body::Body::from_stream(initial.chain(live))).into_response())
 }
 
 #[derive(Default, Deserialize)]

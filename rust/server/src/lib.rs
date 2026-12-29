@@ -1,6 +1,7 @@
 //! The smortbox server: an HTTP API that records sandboxes and runs their microVMs.
 
 pub mod api;
+pub mod archive;
 pub(crate) mod cdp;
 mod clean_up;
 pub mod cli;

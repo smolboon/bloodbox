@@ -12,8 +12,9 @@ use smortbox_agent::protocol::{
     BrowserAction, Command, DesktopAction, ErrorKind, FileEntry, MAX_CHUNK_BYTES, PROXY_PORT,
     Request, Response, read_message, write_message,
 };
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{Date, Month, OffsetDateTime, Time};
+use tokio::sync::broadcast;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
@@ -43,6 +44,8 @@ const MIN_MEMORY_MB: u32 = 128;
 const MAX_MEMORY_MB: u32 = 16 * 1024;
 /// How long the agent may take on top of the command's own time limit.
 pub(crate) const AGENT_GRACE: Duration = Duration::from_secs(10);
+/// Broadcast buffer capacity for real-time node SSE lifecycle events.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// What the server may promise to all sandboxes together, after overselling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -139,6 +142,57 @@ pub struct ServerInfo {
     pub can_filter: bool,
 }
 
+/// Structured node lifecycle event emitted over `GET /v1/events`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeEvent {
+    pub event: String,
+    pub sandbox_id: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub timestamp: String,
+    pub data: serde_json::Value,
+}
+
+/// Live guest telemetry gathered for running sandboxes when available.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuestTelemetry {
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_5m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_15m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_available_mb: Option<u32>,
+}
+
+/// Per-sandbox live resource allocation, lifecycle timing, and guest telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxStats {
+    pub id: String,
+    pub name: String,
+    pub state: State,
+    pub image: String,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    pub disk_mb: u64,
+    pub internet: bool,
+    pub uptime_seconds: u64,
+    pub expires_in_seconds: Option<u64>,
+    pub auto_suspend_seconds: u64,
+    pub ports_count: usize,
+    pub allow_hosts_count: usize,
+    pub secrets_count: usize,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestTelemetry>,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Invalid {
@@ -231,6 +285,8 @@ pub(crate) struct Inner<O> {
     saves: Mutex<HashMap<String, u64>>,
     /// Per-sandbox idle auto-suspend settings & auto-pause state for transparent wake-on-request.
     idle: Mutex<HashMap<String, IdlePolicy>>,
+    /// Real-time lifecycle event broadcast channel (`GET /v1/events`).
+    events: broadcast::Sender<NodeEvent>,
 }
 
 impl<O> Clone for Sandboxes<O> {
@@ -268,6 +324,7 @@ impl<O> Sandboxes<O> {
 impl<O: Orchestrator> Sandboxes<O> {
     #[must_use]
     pub fn new(store: Store, orchestrator: O, limits: Limits) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self(Arc::new(Inner {
             store,
             orchestrator,
@@ -276,7 +333,137 @@ impl<O: Orchestrator> Sandboxes<O> {
             busy: Mutex::default(),
             saves: Mutex::default(),
             idle: Mutex::default(),
+            events,
         }))
+    }
+
+    /// Subscribes to the live node lifecycle event stream (`GET /v1/events`).
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.0.events.subscribe()
+    }
+
+    /// Emits a structured lifecycle event to any connected SSE subscribers.
+    pub(crate) fn emit_event(
+        &self,
+        event: &'static str,
+        sandbox_id: Option<String>,
+        snapshot_id: Option<String>,
+        data: serde_json::Value,
+    ) {
+        let timestamp = timestamp(OffsetDateTime::now_utc()).unwrap_or_default();
+        let _ = self.0.events.send(NodeEvent {
+            event: event.to_owned(),
+            sandbox_id,
+            snapshot_id,
+            timestamp,
+            data,
+        });
+    }
+
+    /// Returns the configured idle auto-suspend timeout in seconds (`0` if disabled).
+    #[must_use]
+    pub(crate) fn auto_suspend_seconds(&self, id: &str) -> u64 {
+        let map = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(id)
+            .map_or(0, |policy| u64::from(policy.idle_minutes) * 60)
+    }
+
+    /// Collects live resource allocation, lifecycle timers, port/secret counts, and optional guest
+    /// telemetry for sandbox `id`.
+    ///
+    /// # Errors
+    /// Fails if the sandbox does not exist or the database query fails.
+    pub async fn stats(&self, id: &str) -> Result<SandboxStats, Error> {
+        let sandbox = self.get(id).await?;
+        let ports_count = self.store().ports(id.to_owned()).await?.len();
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+
+        let uptime_seconds = if sandbox.state == State::Running {
+            parse_rfc3339_utc(&sandbox.created_at).map_or(0, |created| {
+                u64::try_from(now_unix.saturating_sub(created)).unwrap_or(0)
+            })
+        } else {
+            0
+        };
+        let expires_in_seconds = if sandbox.expires_at.is_empty() {
+            None
+        } else {
+            parse_rfc3339_utc(&sandbox.expires_at)
+                .map(|expires| u64::try_from(expires.saturating_sub(now_unix)).unwrap_or(0))
+        };
+
+        let (processes_count, guest) = if sandbox.state == State::Running {
+            match self.processes(id).await {
+                Ok(procs) => {
+                    let guest = self.probe_guest_telemetry(id).await;
+                    (Some(procs.len()), Some(guest))
+                }
+                Err(_) => (
+                    Some(0),
+                    Some(GuestTelemetry {
+                        reachable: false,
+                        load_1m: None,
+                        load_5m: None,
+                        load_15m: None,
+                        mem_total_mb: None,
+                        mem_available_mb: None,
+                    }),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(SandboxStats {
+            id: sandbox.id,
+            name: sandbox.name,
+            state: sandbox.state,
+            image: sandbox.image,
+            cpus: sandbox.cpus,
+            memory_mb: sandbox.memory_mb,
+            disk_mb: self.0.orchestrator.disk_mb(id).unwrap_or(0),
+            internet: sandbox.internet,
+            uptime_seconds,
+            expires_in_seconds,
+            auto_suspend_seconds: self.auto_suspend_seconds(id),
+            ports_count,
+            allow_hosts_count: sandbox.allow_hosts.len(),
+            secrets_count: sandbox.secrets.len(),
+            created_at: sandbox.created_at,
+            expires_at: sandbox.expires_at,
+            processes_count,
+            guest,
+        })
+    }
+
+    async fn probe_guest_telemetry(&self, id: &str) -> GuestTelemetry {
+        let (loadavg_res, meminfo_res) = tokio::join!(
+            self.read_file(id, "/proc/loadavg"),
+            self.read_file(id, "/proc/meminfo"),
+        );
+        let (one, five, fifteen) = loadavg_res
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| parse_loadavg(&text))
+            .map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
+        let (mem_total_mb, mem_available_mb) = meminfo_res
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map_or((None, None), |text| {
+                (
+                    parse_proc_meminfo_mb(&text, "MemTotal"),
+                    parse_proc_meminfo_mb(&text, "MemAvailable"),
+                )
+            });
+        GuestTelemetry {
+            reachable: true,
+            load_1m: one,
+            load_5m: five,
+            load_15m: fifteen,
+            mem_total_mb,
+            mem_available_mb,
+        }
     }
 
     /// Configures automatic idle pause (`0` disables it). Auto-paused sandboxes transparently wake
@@ -433,6 +620,12 @@ impl<O: Orchestrator> Sandboxes<O> {
             self.forget_saved(&id).await;
             return Err(Error::SaveLimitReached(max_saved));
         }
+        self.emit_event(
+            "snapshot.created",
+            None,
+            Some(snapshot.id.clone()),
+            serde_json::to_value(&snapshot).unwrap_or_default(),
+        );
         Ok(snapshot)
     }
 
@@ -561,7 +754,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             ..
         } = &*self.0;
         let id = sandbox.id.clone();
-        let started = orchestrator.start(&vm_spec(sandbox, snapshot)).await;
+        let started = orchestrator
+            .start(&vm_spec(sandbox, snapshot.clone()))
+            .await;
         let outcome = started.clone().map_err(|VmError(reason)| reason);
         let saved = store.finish_start(id.clone(), outcome).await;
         if let Err(VmError(reason)) = started {
@@ -569,7 +764,15 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(Error::StartFailed { id, reason });
         }
         let cause = match saved {
-            Ok(Some(made)) => return Ok(made),
+            Ok(Some(made)) => {
+                self.emit_event(
+                    "sandbox.created",
+                    Some(made.id.clone()),
+                    snapshot,
+                    serde_json::to_value(&made).unwrap_or_default(),
+                );
+                return Ok(made);
+            }
             Ok(None) => format!("sandbox {id} changed while starting"),
             Err(error) => error.to_string(),
         };
@@ -615,7 +818,18 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(Error::StopFailed { id, reason });
         }
         self.saves().remove(&id);
-        store.remove(id).await?;
+        self.0
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        store.remove(id.clone()).await?;
+        self.emit_event(
+            "sandbox.deleted",
+            Some(id.clone()),
+            None,
+            serde_json::json!({ "id": id }),
+        );
         Ok(())
     }
 
@@ -647,7 +861,14 @@ impl<O: Orchestrator> Sandboxes<O> {
         self.finish_even_if_disconnected(async move {
             // The record goes last, so a failed delete can be tried again.
             this.0.orchestrator.delete_saved(&id).await?;
-            Ok(this.0.store.remove_snapshot(id).await?)
+            this.0.store.remove_snapshot(id.clone()).await?;
+            this.emit_event(
+                "snapshot.deleted",
+                None,
+                Some(id.clone()),
+                serde_json::json!({ "id": id }),
+            );
+            Ok(())
         })
         .await
     }
@@ -1349,6 +1570,56 @@ pub(crate) fn random_hex() -> Result<String, Error> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
+/// Parses UTC RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix seconds without
+/// needing extra crate features.
+fn parse_rfc3339_utc(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))?;
+    let whole = body.split_once('.').map_or(body, |(head, _)| head);
+    let bytes = whole.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i32 = whole[0..4].parse().ok()?;
+    let month_num: u8 = whole[5..7].parse().ok()?;
+    let day: u8 = whole[8..10].parse().ok()?;
+    let hour: u8 = whole[11..13].parse().ok()?;
+    let minute: u8 = whole[14..16].parse().ok()?;
+    let second: u8 = whole[17..19].parse().ok()?;
+    let month = Month::try_from(month_num).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms(hour, minute, second).ok()?;
+    Some(date.with_time(time).assume_utc().unix_timestamp())
+}
+
+fn parse_loadavg(raw: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = raw.split_whitespace();
+    let one: f64 = parts.next()?.parse().ok()?;
+    let five: f64 = parts.next()?.parse().ok()?;
+    let fifteen: f64 = parts.next()?.parse().ok()?;
+    if one.is_finite() && five.is_finite() && fifteen.is_finite() {
+        Some((one, five, fifteen))
+    } else {
+        None
+    }
+}
+
+fn parse_proc_meminfo_mb(meminfo: &str, field: &str) -> Option<u32> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?;
+    let kilobytes: u64 = line.trim().strip_suffix(" kB")?.parse().ok()?;
+    u32::try_from(kilobytes / 1024).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1443,5 +1714,27 @@ mod tests {
         assert!(reply2.ok);
         assert_eq!(reply2.status, 200);
         assert_eq!(sandboxes.get(&sb.id).await.unwrap().state, State::Running);
+    }
+
+    #[test]
+    fn parses_rfc3339_and_guest_proc_telemetry() {
+        assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-29T23:06:32Z"),
+            parse_rfc3339_utc("2026-12-29T23:06:32.123456Z")
+        );
+        assert_eq!(parse_rfc3339_utc("not-a-timestamp"), None);
+
+        assert_eq!(
+            parse_loadavg("0.15 0.25 0.35 1/128 999\n"),
+            Some((0.15, 0.25, 0.35))
+        );
+        assert_eq!(parse_loadavg("bad"), None);
+
+        let mem =
+            "MemTotal:       524288 kB\nMemFree:        131072 kB\nMemAvailable:   393216 kB\n";
+        assert_eq!(parse_proc_meminfo_mb(mem, "MemTotal"), Some(512));
+        assert_eq!(parse_proc_meminfo_mb(mem, "MemAvailable"), Some(384));
+        assert_eq!(parse_proc_meminfo_mb(mem, "Missing"), None);
     }
 }
