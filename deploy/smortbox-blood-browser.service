@@ -1,0 +1,56 @@
+[Unit]
+Description=Smortbox Blood Browser loopback serverless worker pool
+Documentation=https://smortbox.dev/llms.txt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smortbox
+Group=smortbox
+
+# Bind strictly to loopback 127.0.0.1:9223; never expose directly to the public internet.
+# Token is stored mode 0600 (smortbox:smortbox) in /etc/smortbox/blood-browser.token
+# and mirrored as SMORTBOX_BLOOD_BROWSER_TOKEN in /etc/smortbox/smortbox.env.
+Environment="SMORTBOX_BLOOD_BROWSER_HOST=127.0.0.1"
+Environment="SMORTBOX_BLOOD_BROWSER_PORT=9223"
+Environment="SMORTBOX_BLOOD_BROWSER_WORKERS=2"
+EnvironmentFile=-/etc/smortbox/smortbox.env
+WorkingDirectory=/var/lib/smortbox
+ExecStart=/usr/local/bin/blood-browser serve \
+    --host ${SMORTBOX_BLOOD_BROWSER_HOST} \
+    --port ${SMORTBOX_BLOOD_BROWSER_PORT} \
+    --workers ${SMORTBOX_BLOOD_BROWSER_WORKERS} \
+    --token-file /etc/smortbox/blood-browser.token
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+KillMode=mixed
+LimitNOFILE=65536
+
+# Hardening — unprivileged loopback browser worker with zero Linux capabilities.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6
+DevicePolicy=closed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -22,7 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from . import SmortboxError
 
-__all__ = ["CloudClient", "CloudError"]
+__all__ = ["CloudClient", "CloudError", "SmortboxCloud"]
 
 AuthHeaderMode = Literal["both", "bearer", "x-api-key"]
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -308,6 +308,46 @@ class CloudClient:
     def healthz(self) -> dict[str, Any]:
         """Checks control plane liveness."""
         return self._json("GET", "/healthz", auth=False)
+
+    def metrics(self, node_token: str | None = None) -> str:
+        """Fetches raw Prometheus exposition text from `GET /metrics`.
+
+        Uses `X-Node-Token` when `node_token` is provided; otherwise uses the
+        client's configured API key (or default node token).
+        """
+        accept = "text/plain; version=0.0.4, text/plain, */*"
+        if node_token:
+            raw, _ = self._send(
+                "GET",
+                "/metrics",
+                headers={"X-Node-Token": node_token},
+                auth=False,
+                accept=accept,
+            )
+        else:
+            raw, _ = self._send("GET", "/metrics", auth=True, accept=accept)
+        return raw.decode("utf-8", errors="replace")
+
+    def _ws_base_url(self) -> str:
+        if self._url.startswith("https://"):
+            return "wss://" + self._url[len("https://") :]
+        if self._url.startswith("http://"):
+            return "ws://" + self._url[len("http://") :]
+        return self._url
+
+    def terminal_ws_url(self, sandbox_id: str, *, include_token: bool = False) -> str:
+        """Returns the WebSocket URL for live sandbox terminal tunneling."""
+        base = f"{self._ws_base_url()}/v1/sandboxes/{quote(sandbox_id, safe='')}/terminal"
+        if include_token and self._key:
+            return f"{base}?token={quote(self._key, safe='')}"
+        return base
+
+    def cdp_ws_url(self, sandbox_id: str, *, token: str | None = None) -> str:
+        """Returns the WebSocket URL for live sandbox Blood Browser CDP tunneling."""
+        base = f"{self._ws_base_url()}/v1/sandboxes/{quote(sandbox_id, safe='')}/browser/cdp"
+        if token:
+            return f"{base}?token={quote(token, safe='')}"
+        return base
 
     # ---------- Auth & Organizations ----------
 
@@ -1132,6 +1172,28 @@ class CloudClient:
             {"ttl_seconds": ttl_seconds},
         )
 
+    def cdp_discovery(
+        self,
+        sandbox_id: str,
+        *,
+        list_targets: bool = False,
+        cdp_token: str | None = None,
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        """Queries sandbox CDP discovery (`/json/version`, or `/json/list` when `list_targets=True`).
+
+        When `cdp_token` is provided, sends `X-CDP-Token` instead of requiring an API key.
+        """
+        endpoint = "list" if list_targets else "version"
+        path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}/browser/cdp/json/{endpoint}"
+        if cdp_token:
+            return self._json(
+                "GET",
+                path,
+                headers={"X-CDP-Token": cdp_token},
+                auth=False,
+            )
+        return self._json("GET", path)
+
     def verify_cdp_token(
         self,
         token: str,
@@ -1183,3 +1245,6 @@ class CloudClient:
             {"name": name, "arguments": dict(arguments or {})},
             request_id=request_id,
         )
+
+
+SmortboxCloud = CloudClient

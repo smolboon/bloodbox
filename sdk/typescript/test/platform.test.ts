@@ -5,7 +5,18 @@ import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { inspect } from "node:util";
 
-import { Smortbox, SmortboxError } from "../src/index.js";
+import {
+  Smortbox,
+  SmortboxCloud,
+  SmortboxError,
+  SmortboxRunner,
+  type AutomationRunRecord,
+  type CdpTargetInfo,
+  type CdpVersionInfo,
+  type ThreadBrowseResponse,
+  type ThreadExportJson,
+  type ThreadSearchHit,
+} from "../src/index.js";
 import { CloudClient, CloudError, RunnerClient, RunnerError } from "../src/platform.js";
 
 interface RecordedCall {
@@ -168,7 +179,25 @@ const server = createServer(async (req, res) => {
     });
   }
 
-  // Protected cloud routes
+  // Protected cloud routes & Prometheus /metrics
+  if (parsed.pathname === "/metrics") {
+    const validKey = req.headers["x-api-key"] === "sbk_valid" || req.headers["authorization"] === "Bearer sbk_valid";
+    const validNode = req.headers["x-node-token"] === "node_secret";
+    if (!validKey && !validNode) {
+      return sendJson(res, 401, {
+        error: { code: "unauthorized", message: "invalid credentials", retryable: false },
+      });
+    }
+    const text = [
+      "# HELP smortbox_cloud_orgs_total Total registered organizations.",
+      "# TYPE smortbox_cloud_orgs_total gauge",
+      "smortbox_cloud_orgs_total 5",
+      "smortbox_cloud_requests_total 99",
+      "",
+    ].join("\n");
+    return sendBytes(res, 200, "text/plain; version=0.0.4; charset=utf-8", Buffer.from(text, "utf8"));
+  }
+
   const cloudPrefixes = [
     "/v1/orgs",
     "/v1/keys",
@@ -186,7 +215,8 @@ const server = createServer(async (req, res) => {
   if (parsed.pathname !== "/v1/browser/cdp-token/verify" && cloudPrefixes.some((p) => parsed.pathname.startsWith(p))) {
     const validKey = req.headers["x-api-key"] === "sbk_valid" || req.headers["authorization"] === "Bearer sbk_valid";
     const validNode = req.headers["x-node-token"] === "node_secret";
-    if (!validKey && !validNode) {
+    const validCdp = req.headers["x-cdp-token"] === "sbcdp_v1.ts.sig" && parsed.pathname.includes("/browser/cdp/json/");
+    if (!validKey && !validNode && !validCdp) {
       return sendJson(res, 401, {
         error: {
           code: "unauthorized",
@@ -405,6 +435,24 @@ const server = createServer(async (req, res) => {
   if (method === "GET" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/browser/status") {
     return sendJson(res, 200, { running: true, healthy: true, modes: ["api", "cdp"], cdp_port: 9222 });
   }
+  if (method === "GET" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/browser/cdp/json/version") {
+    return sendJson(res, 200, {
+      Browser: "BloodBrowser/0.2.0",
+      "Protocol-Version": "1.3",
+      webSocketDebuggerUrl: "ws://127.0.0.1/v1/sandboxes/sbx_gw_ts/browser/cdp",
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/browser/cdp/json/list") {
+    return sendJson(res, 200, [
+      {
+        id: "page_ts_1",
+        type: "page",
+        title: "TS Example",
+        url: "https://example.com",
+        webSocketDebuggerUrl: "ws://127.0.0.1/v1/sandboxes/sbx_gw_ts/browser/cdp",
+      },
+    ]);
+  }
   if (method === "POST" && parsed.pathname.startsWith("/v1/sandboxes/sbx_gw_ts/browser/")) {
     return handleBrowserOp(res, parsed.pathname.slice("/v1/sandboxes/sbx_gw_ts/browser/".length), body, "sbx_gw_ts");
   }
@@ -506,12 +554,51 @@ const server = createServer(async (req, res) => {
       workspace_path: "/work",
       computer_access: "ask",
       is_side_chat: false,
+      archived: false,
       state: "idle",
     }];
     if (parsed.searchParams.get("include_side_chats") === "true") {
       items.push({ ...items[0]!, id: "side_ts_1", is_side_chat: true });
     }
+    if (parsed.searchParams.get("include_archived") === "true") {
+      items.push({ ...items[0]!, id: "thr_arch_ts", title: "Archived", archived: true });
+    }
     return sendJson(res, 200, items);
+  }
+  if (method === "GET" && parsed.pathname === "/v1/threads/search") {
+    const q = parsed.searchParams.get("q") ?? "";
+    const includeArch = parsed.searchParams.get("include_archived") === "true";
+    const limit = Number(parsed.searchParams.get("limit") ?? "25");
+    const baseThread = {
+      id: "thr_ts_1",
+      title: `Match ${q}`,
+      harness: "claude_code",
+      mode: "worktree",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      workspace_path: "/work",
+      computer_access: "ask",
+      is_side_chat: false,
+      archived: false,
+      state: "idle",
+    };
+    const hits = [
+      {
+        thread: baseThread,
+        matched_fields: ["title", "events"],
+        matching_events_count: 3,
+        snippet: `Found ${q} in journal`,
+      },
+    ];
+    if (includeArch) {
+      hits.push({
+        thread: { ...baseThread, id: "thr_arch_ts", title: `Archived ${q}`, archived: true },
+        matched_fields: ["title"],
+        matching_events_count: 0,
+        snippet: "",
+      });
+    }
+    return sendJson(res, 200, hits.slice(0, limit));
   }
   if (method === "GET" && parsed.pathname === "/v1/threads/thr_missing") {
     return sendJson(res, 404, { error: "not found: thread thr_missing", status: 404 });
@@ -527,7 +614,57 @@ const server = createServer(async (req, res) => {
       workspace_path: "/work",
       computer_access: "ask",
       is_side_chat: false,
+      archived: false,
       state: "idle",
+    });
+  }
+  if (method === "PATCH" && parsed.pathname === "/v1/threads/thr_ts_1") {
+    return sendJson(res, 200, {
+      id: "thr_ts_1",
+      title: body?.["title"] ?? "Mock",
+      harness: "claude_code",
+      mode: "worktree",
+      model: body?.["model"] ?? "claude-sonnet-4-6",
+      effort: body?.["effort"] ?? "high",
+      workspace_path: "/work",
+      computer_access: body?.["computer_access"] ?? "ask",
+      is_side_chat: false,
+      archived: body?.["archived"] ?? false,
+      state: "idle",
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/threads/thr_ts_1/export") {
+    const fmt = parsed.searchParams.get("format") ?? "markdown";
+    if (fmt === "json") {
+      return sendJson(res, 200, {
+        thread: {
+          id: "thr_ts_1",
+          title: "Mock",
+          harness: "claude_code",
+          mode: "worktree",
+          model: "claude-sonnet-4-6",
+          effort: "high",
+          workspace_path: "/work",
+          computer_access: "ask",
+          is_side_chat: false,
+          archived: false,
+          state: "idle",
+        },
+        events: [{ seq: 1, thread_id: "thr_ts_1", kind: "user.prompt", payload_json: "{}" }],
+        approvals: [],
+        exported_at: "2026-12-29T00:00:00Z",
+      });
+    }
+    return sendBytes(res, 200, "text/markdown; charset=utf-8", Buffer.from("# Mock (`thr_ts_1`)\n\n- Event 1\n", "utf8"));
+  }
+  if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/browse") {
+    return sendJson(res, 200, {
+      ok: true,
+      op: body?.["op"],
+      content_type: "text/markdown; charset=utf-8",
+      content: `# Thread browse ${String(body?.["url"] ?? "")}`,
+      base64: null,
+      bytes_len: 30,
     });
   }
   if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/prompts") {
@@ -658,6 +795,32 @@ const server = createServer(async (req, res) => {
       thread: { id: "thr_auto_ts", title: "Automation", harness: "mock", mode: "local", model: "mock", effort: "medium", workspace_path: "/work", computer_access: "read", is_side_chat: false, state: "idle" },
       events: [{ seq: 1, thread_id: "thr_auto_ts", kind: "turn.completed", payload_json: "{}" }],
     });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/automations/auto_ts_1/runs") {
+    const limit = Number(parsed.searchParams.get("limit") ?? "50");
+    const runs = [
+      {
+        id: "arun_ts_1",
+        automation_id: "auto_ts_1",
+        thread_id: "thr_auto_ts",
+        trigger: "manual",
+        status: "ok",
+        error: null,
+        started_at: "2026-12-29T00:00:00Z",
+        finished_at: "2026-12-29T00:00:04Z",
+      },
+      {
+        id: "arun_ts_2",
+        automation_id: "auto_ts_1",
+        thread_id: null,
+        trigger: "scheduled",
+        status: "failed",
+        error: "timeout",
+        started_at: "2026-12-29T01:00:00Z",
+        finished_at: "2026-12-29T01:00:05Z",
+      },
+    ];
+    return sendJson(res, 200, runs.slice(0, limit));
   }
   if (method === "POST" && parsed.pathname === "/v1/guard/check") {
     const blocked = String(body?.["command"] ?? "").includes("rm -rf /");
@@ -999,4 +1162,135 @@ test("Wave 4 Blood Browser methods on CloudClient and Sandbox", async () => {
   assert.ok(sbxPdf instanceof Uint8Array);
   assert.ok(new TextDecoder().decode(sbxPdf).startsWith("%PDF-1.4"));
   assert.equal((await sbx.browserStop()).running, false);
+});
+
+test("Wave 5 CloudClient & RunnerClient extensions and index.ts re-exports", async () => {
+  assert.equal(SmortboxCloud, CloudClient);
+  assert.equal(SmortboxRunner, RunnerClient);
+
+  // --- CloudClient.metrics ---
+  const cloud = new CloudClient({ url: baseUrl, apiKey: "sbk_valid" });
+  const prom = await cloud.metrics();
+  assert.match(prom, /smortbox_cloud_orgs_total 5/);
+  assert.equal(calls.at(-1)?.pathname, "/metrics");
+  assert.equal(calls.at(-1)?.headers["x-api-key"], "sbk_valid");
+
+  const anon = new CloudClient({ url: baseUrl, apiKey: "" });
+  const promNode = await anon.metrics("node_secret");
+  assert.match(promNode, /smortbox_cloud_requests_total 99/);
+  assert.equal(calls.at(-1)?.headers["x-node-token"], "node_secret");
+  assert.equal(calls.at(-1)?.headers["x-api-key"], undefined);
+  assert.equal(calls.at(-1)?.headers["authorization"], undefined);
+
+  await assert.rejects(
+    anon.metrics(),
+    (err: unknown) => err instanceof CloudError && err.status === 401,
+  );
+
+  // --- CloudClient.cdpDiscovery ---
+  const version: CdpVersionInfo = await cloud.cdpDiscovery("sbx_gw_ts");
+  assert.equal(version.Browser, "BloodBrowser/0.2.0");
+  assert.equal(calls.at(-1)?.pathname, "/v1/sandboxes/sbx_gw_ts/browser/cdp/json/version");
+
+  const targets: CdpTargetInfo[] = await anon.cdpDiscovery("sbx_gw_ts", {
+    listTargets: true,
+    cdpToken: "sbcdp_v1.ts.sig",
+  });
+  assert.equal(targets[0]?.id, "page_ts_1");
+  assert.equal(calls.at(-1)?.pathname, "/v1/sandboxes/sbx_gw_ts/browser/cdp/json/list");
+  assert.equal(calls.at(-1)?.headers["x-cdp-token"], "sbcdp_v1.ts.sig");
+  assert.equal(calls.at(-1)?.headers["x-api-key"], undefined);
+
+  // --- WebSocket URL helpers ---
+  const localCloud = new CloudClient({ url: "http://127.0.0.1:8090/", apiKey: "sbk_a+b/c=1" });
+  assert.equal(
+    localCloud.terminalWsUrl("sbx_1"),
+    "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/terminal",
+  );
+  assert.equal(
+    localCloud.terminalWsUrl("sbx_1", { includeToken: true }),
+    "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/terminal?token=sbk_a%2Bb%2Fc%3D1",
+  );
+  assert.equal(
+    localCloud.cdpWsUrl("sbx_1"),
+    "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/browser/cdp",
+  );
+  assert.equal(
+    localCloud.cdpWsUrl("sbx_1", "sbcdp_v1.x+y/z=2"),
+    "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/browser/cdp?token=sbcdp_v1.x%2By%2Fz%3D2",
+  );
+
+  const tlsCloud = new CloudClient({ url: "https://api.smortbox.dev/", apiKey: "sbk_tls" });
+  assert.equal(
+    tlsCloud.terminalWsUrl("sbx/2", { includeToken: true }),
+    "wss://api.smortbox.dev/v1/sandboxes/sbx%2F2/terminal?token=sbk_tls",
+  );
+  assert.equal(
+    tlsCloud.cdpWsUrl("sbx/2", { token: "tok 1" }),
+    "wss://api.smortbox.dev/v1/sandboxes/sbx%2F2/browser/cdp?token=tok%201",
+  );
+
+  // --- RunnerClient Wave 5 methods ---
+  const runner = new RunnerClient({ url: baseUrl, apiKey: "sbk_valid" });
+
+  const browsed: ThreadBrowseResponse = await runner.browse("thr_ts_1", {
+    op: "markdown",
+    url: "https://example.com",
+    selector: "article",
+    script: undefined,
+  });
+  assert.equal(browsed.ok, true);
+  assert.equal(browsed.op, "markdown");
+  assert.deepEqual(calls.at(-1)?.body, { op: "markdown", url: "https://example.com", selector: "article" });
+
+  assert.equal((await runner.listThreads()).length, 1);
+  assert.equal((await runner.listThreads({ includeArchived: true })).length, 2);
+  assert.equal((await runner.listThreads({ includeSideChats: true, includeArchived: true })).length, 3);
+  assert.equal(calls.at(-1)?.searchParams.get("include_side_chats"), "true");
+  assert.equal(calls.at(-1)?.searchParams.get("include_archived"), "true");
+
+  const updated = await runner.updateThread("thr_ts_1", {
+    title: "Updated TS",
+    effort: "max",
+    computer_access: "full",
+    archived: true,
+    model: undefined,
+  });
+  assert.equal(updated.title, "Updated TS");
+  assert.equal(updated.effort, "max");
+  assert.equal(updated.archived, true);
+  assert.equal(calls.at(-1)?.method, "PATCH");
+  assert.deepEqual(calls.at(-1)?.body, {
+    title: "Updated TS",
+    effort: "max",
+    computer_access: "full",
+    archived: true,
+  });
+
+  const unarchived = await runner.updateThread("thr_ts_1", { archived: false });
+  assert.equal(unarchived.archived, false);
+  assert.deepEqual(calls.at(-1)?.body, { archived: false });
+
+  const hits: ThreadSearchHit[] = await runner.searchThreads("race", { includeArchived: true, limit: 10 });
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0]?.thread.id, "thr_ts_1");
+  assert.equal(calls.at(-1)?.pathname, "/v1/threads/search");
+  assert.equal(calls.at(-1)?.searchParams.get("q"), "race");
+  assert.equal(calls.at(-1)?.searchParams.get("include_archived"), "true");
+  assert.equal(calls.at(-1)?.searchParams.get("limit"), "10");
+
+  const mdExport: string = await runner.exportThread("thr_ts_1");
+  assert.match(mdExport, /# Mock/);
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "markdown");
+
+  const jsonExport: ThreadExportJson = await runner.exportThread("thr_ts_1", "json");
+  assert.equal(jsonExport.thread.id, "thr_ts_1");
+  assert.equal(jsonExport.events.length, 1);
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "json");
+
+  const runs: AutomationRunRecord[] = await runner.automationRuns("auto_ts_1", 1);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]?.id, "arun_ts_1");
+  assert.equal(calls.at(-1)?.pathname, "/v1/automations/auto_ts_1/runs");
+  assert.equal(calls.at(-1)?.searchParams.get("limit"), "1");
 });

@@ -23,7 +23,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from . import SmortboxError
 
-__all__ = ["RunnerClient", "RunnerError"]
+__all__ = ["RunnerClient", "RunnerError", "SmortboxRunner"]
 
 AuthHeaderMode = Literal["both", "bearer", "x-api-key"]
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -112,10 +112,11 @@ class RunnerClient:
         body: bytes | None = None,
         *,
         headers: Mapping[str, str] | None = None,
+        accept: str = "application/json",
     ) -> bytes:
         """Sends one HTTP request to `smortbox-runner`. `path` must start with `/`."""
         req = urllib.request.Request(f"{self._url}{path}", data=body, method=method)
-        req.add_header("Accept", "application/json")
+        req.add_header("Accept", accept)
         if body is not None:
             req.add_header("Content-Type", "application/json")
         if self._key:
@@ -196,14 +197,103 @@ class RunnerClient:
             },
         )
 
-    def threads(self, *, include_side_chats: bool = False) -> list[dict[str, Any]]:
-        """Lists threads newest-first, optionally including forked side chats."""
-        suffix = "?include_side_chats=true" if include_side_chats else ""
+    def threads(
+        self,
+        *,
+        include_side_chats: bool = False,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Lists threads newest-first, optionally including forked side chats and archived threads."""
+        params: dict[str, str] = {}
+        if include_side_chats:
+            params["include_side_chats"] = "true"
+        if include_archived:
+            params["include_archived"] = "true"
+        suffix = f"?{urlencode(params)}" if params else ""
         return list(self._json("GET", f"/v1/threads{suffix}"))
+
+    def list_threads(
+        self,
+        *,
+        include_side_chats: bool = False,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Lists threads newest-first, optionally including forked side chats and archived threads."""
+        return self.threads(
+            include_side_chats=include_side_chats,
+            include_archived=include_archived,
+        )
 
     def get_thread(self, thread_id: str) -> dict[str, Any]:
         """Fetches a single thread by ID."""
         return self._json("GET", f"/v1/threads/{quote(thread_id, safe='')}")
+
+    def update_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        computer_access: str | None = None,
+        archived: bool | None = None,
+    ) -> dict[str, Any]:
+        """Updates mutable thread metadata via `PATCH /v1/threads/{thread_id}`."""
+        return self._json(
+            "PATCH",
+            f"/v1/threads/{quote(thread_id, safe='')}",
+            {
+                "title": title,
+                "model": model,
+                "effort": effort,
+                "computer_access": computer_access,
+                "archived": archived,
+            },
+        )
+
+    def search_threads(
+        self,
+        query: str,
+        *,
+        include_archived: bool = False,
+        limit: int = 25,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Searches threads and event journals (`GET /v1/threads/search`)."""
+        params = urlencode(
+            {
+                "q": query,
+                "include_archived": "true" if include_archived else "false",
+                "limit": limit,
+            }
+        )
+        return self._json("GET", f"/v1/threads/search?{params}")
+
+    def export_thread(
+        self,
+        thread_id: str,
+        *,
+        format: str = "markdown",
+    ) -> str | dict[str, Any]:
+        """Exports a thread transcript as Markdown (`str`) or JSON (`dict`)."""
+        fmt = format.strip().lower()
+        params = urlencode({"format": format})
+        accept = "application/json" if fmt == "json" else "text/markdown, text/plain, */*"
+        raw = self.request(
+            "GET",
+            f"/v1/threads/{quote(thread_id, safe='')}/export?{params}",
+            accept=accept,
+        )
+        if fmt == "json":
+            return json.loads(raw) if raw else {}
+        return raw.decode("utf-8", errors="replace")
+
+    def browse(self, thread_id: str, op: str, **payload: Any) -> dict[str, Any]:
+        """Runs a Blood Browser operation scoped to a thread (`POST /v1/threads/{thread_id}/browse`)."""
+        body: dict[str, Any] = {"op": op}
+        for key, value in payload.items():
+            if value is not None:
+                body[key] = value
+        return self._json("POST", f"/v1/threads/{quote(thread_id, safe='')}/browse", body)
 
     def delete_thread(self, thread_id: str) -> dict[str, Any]:
         """Deletes a thread and cleans up any isolated worktree."""
@@ -566,6 +656,15 @@ class RunnerClient:
         """Triggers one immediate execution of a scheduled automation."""
         return self._json("POST", f"/v1/automations/{quote(automation_id, safe='')}/run")
 
+    def automation_runs(self, automation_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Lists persisted execution runs for an automation (`GET /v1/automations/{id}/runs`)."""
+        params = urlencode({"limit": limit})
+        data = self._json(
+            "GET",
+            f"/v1/automations/{quote(automation_id, safe='')}/runs?{params}",
+        )
+        return list(data["runs"]) if isinstance(data, dict) and "runs" in data else list(data)
+
     # ---------- Command Guard & Server-Side Ed25519 Git Signing ----------
 
     def guard_check(self, command: str, *, computer_access: str = "ask") -> dict[str, Any]:
@@ -603,3 +702,6 @@ class RunnerClient:
                 "public_key": public_key,
             },
         )
+
+
+SmortboxRunner = RunnerClient

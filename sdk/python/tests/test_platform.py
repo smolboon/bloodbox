@@ -16,9 +16,9 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from smortbox import Smortbox, SmortboxError
-from smortbox.cloud import CloudClient, CloudError
+from smortbox.cloud import CloudClient, CloudError, SmortboxCloud
 from smortbox.mcp import TOOLS as MCP_TOOLS, answer as mcp_answer
-from smortbox.runner import RunnerClient, RunnerError
+from smortbox.runner import RunnerClient, RunnerError, SmortboxRunner
 
 
 class _RecordedRequest:
@@ -218,7 +218,34 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                 )
                 return
 
-            # Cloud auth check for protected /v1 cloud routes and /mcp
+            # Cloud auth check for protected /v1 cloud routes, /metrics, and /mcp
+            if path == "/metrics":
+                api_key = headers.get("x-api-key")
+                bearer = headers.get("authorization")
+                node_tok = headers.get("x-node-token")
+                valid_key = api_key == "sbk_valid" or bearer == "Bearer sbk_valid"
+                valid_node = node_tok == "node_tok_valid"
+                if not (valid_key or valid_node):
+                    self._send_json(
+                        401,
+                        {
+                            "error": {
+                                "code": "unauthorized",
+                                "message": "invalid or missing credentials",
+                                "retryable": False,
+                            }
+                        },
+                    )
+                    return
+                metrics_text = (
+                    "# HELP smortbox_cloud_orgs_total Total registered organizations.\n"
+                    "# TYPE smortbox_cloud_orgs_total gauge\n"
+                    "smortbox_cloud_orgs_total 3\n"
+                    "smortbox_cloud_requests_total 42\n"
+                ).encode("utf-8")
+                self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", metrics_text)
+                return
+
             if path != "/v1/browser/cdp-token/verify" and path.startswith(
                 (
                     "/v1/orgs",
@@ -238,9 +265,11 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                 api_key = headers.get("x-api-key")
                 bearer = headers.get("authorization")
                 node_tok = headers.get("x-node-token")
+                cdp_tok = headers.get("x-cdp-token")
                 valid_key = api_key == "sbk_valid" or bearer == "Bearer sbk_valid"
                 valid_node = node_tok == "node_tok_valid"
-                if not (valid_key or valid_node):
+                valid_cdp = cdp_tok == "sbcdp_v1.payload.sig" and "/browser/cdp/json/" in path
+                if not (valid_key or valid_node or valid_cdp):
                     self._send_json(
                         401,
                         {
@@ -497,6 +526,30 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
             if method == "GET" and path == "/v1/sandboxes/sbx_gw_1/browser/status":
                 self._send_json(200, {"running": True, "healthy": True, "modes": ["api", "cdp"], "cdp_port": 9222})
                 return
+            if method == "GET" and path == "/v1/sandboxes/sbx_gw_1/browser/cdp/json/version":
+                self._send_json(
+                    200,
+                    {
+                        "Browser": "BloodBrowser/0.2.0",
+                        "Protocol-Version": "1.3",
+                        "webSocketDebuggerUrl": "ws://127.0.0.1/v1/sandboxes/sbx_gw_1/browser/cdp",
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/sandboxes/sbx_gw_1/browser/cdp/json/list":
+                self._send_json(
+                    200,
+                    [
+                        {
+                            "id": "page_1",
+                            "type": "page",
+                            "title": "Example",
+                            "url": "https://example.com",
+                            "webSocketDebuggerUrl": "ws://127.0.0.1/v1/sandboxes/sbx_gw_1/browser/cdp",
+                        }
+                    ],
+                )
+                return
             if method == "POST" and path.startswith("/v1/sandboxes/sbx_gw_1/browser/"):
                 op = path[len("/v1/sandboxes/sbx_gw_1/browser/"):]
                 self._handle_browser_op(op, body, sandbox_id="sbx_gw_1")
@@ -613,16 +666,87 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                 )
                 return
             if method == "GET" and path == "/v1/threads":
-                items = [{"id": "thr_1", "title": "Mock thread", "is_side_chat": False}]
+                items = [{"id": "thr_1", "title": "Mock thread", "is_side_chat": False, "archived": False}]
                 if query.get("include_side_chats") == ["true"]:
-                    items.append({"id": "side_1", "title": "Side tangent", "is_side_chat": True})
+                    items.append({"id": "side_1", "title": "Side tangent", "is_side_chat": True, "archived": False})
+                if query.get("include_archived") == ["true"]:
+                    items.append({"id": "thr_arch_1", "title": "Archived thread", "is_side_chat": False, "archived": True})
                 self._send_json(200, items)
+                return
+            if method == "GET" and path == "/v1/threads/search":
+                q = query.get("q", [""])[0]
+                include_arch = query.get("include_archived", ["false"])[0] == "true"
+                limit = int(query.get("limit", ["25"])[0])
+                hits = [
+                    {
+                        "thread": {"id": "thr_1", "title": f"Match {q}", "archived": False},
+                        "matched_fields": ["title", "events"],
+                        "matching_events_count": 2,
+                        "snippet": f"Found {q} in logs",
+                    }
+                ]
+                if include_arch:
+                    hits.append(
+                        {
+                            "thread": {"id": "thr_arch_1", "title": f"Archived {q}", "archived": True},
+                            "matched_fields": ["title"],
+                            "matching_events_count": 0,
+                            "snippet": None,
+                        }
+                    )
+                self._send_json(200, hits[:limit])
                 return
             if method == "GET" and path == "/v1/threads/thr_missing":
                 self._send_json(404, {"error": "not found: thread thr_missing", "status": 404})
                 return
             if method == "GET" and path == "/v1/threads/thr_1":
-                self._send_json(200, {"id": "thr_1", "title": "Mock thread", "state": "idle"})
+                self._send_json(200, {"id": "thr_1", "title": "Mock thread", "state": "idle", "archived": False})
+                return
+            if method == "PATCH" and path == "/v1/threads/thr_1":
+                self._send_json(
+                    200,
+                    {
+                        "id": "thr_1",
+                        "title": body.get("title", "Mock thread"),
+                        "model": body.get("model", "claude-sonnet-4-6"),
+                        "effort": body.get("effort", "medium"),
+                        "computer_access": body.get("computer_access", "ask"),
+                        "archived": body.get("archived", False),
+                        "state": "idle",
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/threads/thr_1/export":
+                fmt = query.get("format", ["markdown"])[0]
+                if fmt == "json":
+                    self._send_json(
+                        200,
+                        {
+                            "thread": {"id": "thr_1", "title": "Mock thread"},
+                            "events": [{"seq": 1, "kind": "user.prompt"}],
+                            "approvals": [],
+                            "exported_at": "2026-12-29T00:00:00Z",
+                        },
+                    )
+                else:
+                    self._send_bytes(
+                        200,
+                        "text/markdown; charset=utf-8",
+                        b"# Mock thread (`thr_1`)\n\n- Event 1\n",
+                    )
+                return
+            if method == "POST" and path == "/v1/threads/thr_1/browse":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "op": body["op"],
+                        "content_type": "text/markdown; charset=utf-8",
+                        "content": f"# Browsed {body.get('url', '')}",
+                        "base64": None,
+                        "bytes_len": 24,
+                    },
+                )
                 return
             if method == "POST" and path == "/v1/threads/thr_1/prompts":
                 self._send_json(
@@ -802,6 +926,32 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                     },
                 )
                 return
+            if method == "GET" and path == "/v1/automations/auto_1/runs":
+                limit = int(query.get("limit", ["50"])[0])
+                runs = [
+                    {
+                        "id": "arun_1",
+                        "automation_id": "auto_1",
+                        "thread_id": "thr_auto_1",
+                        "trigger": "manual",
+                        "status": "ok",
+                        "error": None,
+                        "started_at": "2026-12-29T00:00:00Z",
+                        "finished_at": "2026-12-29T00:00:05Z",
+                    },
+                    {
+                        "id": "arun_2",
+                        "automation_id": "auto_1",
+                        "thread_id": None,
+                        "trigger": "scheduled",
+                        "status": "failed",
+                        "error": "sandbox offline",
+                        "started_at": "2026-12-29T01:00:00Z",
+                        "finished_at": "2026-12-29T01:00:01Z",
+                    },
+                ]
+                self._send_json(200, runs[:limit])
+                return
             if method == "POST" and path == "/v1/guard/check":
                 blocked = "rm -rf /" in body["command"]
                 self._send_json(
@@ -847,6 +997,9 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
 
         def do_POST(self) -> None:  # noqa: N802
             self._dispatch("POST")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._dispatch("PATCH")
 
         def do_DELETE(self) -> None:  # noqa: N802
             self._dispatch("DELETE")
@@ -1367,6 +1520,153 @@ class TestPlatformSDKs(unittest.TestCase):
 
             cdp_res = call_tool("smortbox_browser_cdp_token", {"sandbox_id": "sbx_sched_1", "ttl_seconds": 300})
             self.assertEqual(cdp_res["token"], "sbcdp_v1.payload.sig")
+
+    def test_wave5_cloud_and_runner_extensions(self) -> None:
+        self.assertIs(SmortboxCloud, CloudClient)
+        self.assertIs(SmortboxRunner, RunnerClient)
+
+        # --- CloudClient.metrics (API key + X-Node-Token) ---
+        cloud = CloudClient(self.base_url, "sbk_valid")
+        prom = cloud.metrics()
+        self.assertIn("smortbox_cloud_orgs_total 3", prom)
+        self.assertIn("smortbox_cloud_requests_total 42", prom)
+        last = self.recorded[-1]
+        self.assertEqual((last.method, last.path), ("GET", "/metrics"))
+        self.assertEqual(last.headers.get("x-api-key"), "sbk_valid")
+
+        anon = CloudClient(self.base_url, "")
+        prom_node = anon.metrics(node_token="node_tok_valid")
+        self.assertIn("smortbox_cloud_orgs_total 3", prom_node)
+        last_node = self.recorded[-1]
+        self.assertEqual(last_node.headers.get("x-node-token"), "node_tok_valid")
+        self.assertIsNone(last_node.headers.get("x-api-key"))
+        self.assertIsNone(last_node.headers.get("authorization"))
+
+        with self.assertRaises(CloudError) as unauth_metrics:
+            anon.metrics()
+        self.assertEqual(unauth_metrics.exception.status, 401)
+
+        # --- CloudClient.cdp_discovery (version + list, API key + X-CDP-Token) ---
+        version = cloud.cdp_discovery("sbx_gw_1")
+        self.assertIsInstance(version, dict)
+        assert isinstance(version, dict)
+        self.assertEqual(version["Browser"], "BloodBrowser/0.2.0")
+        self.assertEqual(self.recorded[-1].path, "/v1/sandboxes/sbx_gw_1/browser/cdp/json/version")
+
+        targets = anon.cdp_discovery("sbx_gw_1", list_targets=True, cdp_token="sbcdp_v1.payload.sig")
+        self.assertIsInstance(targets, list)
+        assert isinstance(targets, list)
+        self.assertEqual(targets[0]["id"], "page_1")
+        last_cdp = self.recorded[-1]
+        self.assertEqual(last_cdp.path, "/v1/sandboxes/sbx_gw_1/browser/cdp/json/list")
+        self.assertEqual(last_cdp.headers.get("x-cdp-token"), "sbcdp_v1.payload.sig")
+        self.assertIsNone(last_cdp.headers.get("x-api-key"))
+        self.assertIsNone(last_cdp.headers.get("authorization"))
+
+        # --- WebSocket URL helpers (http -> ws, https -> wss, URL-encoded token) ---
+        local_cloud = CloudClient("http://127.0.0.1:8090/", "sbk_key+with/chars=1")
+        self.assertEqual(
+            local_cloud.terminal_ws_url("sbx_1"),
+            "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/terminal",
+        )
+        self.assertEqual(
+            local_cloud.terminal_ws_url("sbx_1", include_token=True),
+            "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/terminal?token=sbk_key%2Bwith%2Fchars%3D1",
+        )
+        self.assertEqual(
+            local_cloud.cdp_ws_url("sbx_1"),
+            "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/browser/cdp",
+        )
+        self.assertEqual(
+            local_cloud.cdp_ws_url("sbx_1", token="sbcdp_v1.a+b/c=d"),
+            "ws://127.0.0.1:8090/v1/sandboxes/sbx_1/browser/cdp?token=sbcdp_v1.a%2Bb%2Fc%3Dd",
+        )
+
+        tls_cloud = CloudClient("https://api.smortbox.dev/", "sbk_live")
+        self.assertEqual(
+            tls_cloud.terminal_ws_url("sbx/2", include_token=True),
+            "wss://api.smortbox.dev/v1/sandboxes/sbx%2F2/terminal?token=sbk_live",
+        )
+        self.assertEqual(
+            tls_cloud.cdp_ws_url("sbx/2", token="tok 1"),
+            "wss://api.smortbox.dev/v1/sandboxes/sbx%2F2/browser/cdp?token=tok%201",
+        )
+
+        # --- RunnerClient Wave 5 methods ---
+        runner = RunnerClient(self.base_url, "sbk_valid")
+
+        # browse (omits None values)
+        browsed = runner.browse(
+            "thr_1",
+            "markdown",
+            url="https://example.com",
+            selector="main",
+            script=None,
+        )
+        self.assertTrue(browsed["ok"])
+        self.assertEqual(browsed["op"], "markdown")
+        last_browse = self.recorded[-1]
+        self.assertEqual((last_browse.method, last_browse.path), ("POST", "/v1/threads/thr_1/browse"))
+        self.assertEqual(last_browse.body, {"op": "markdown", "url": "https://example.com", "selector": "main"})
+
+        # list_threads & threads with include_side_chats + include_archived
+        self.assertEqual(len(runner.list_threads()), 1)
+        self.assertEqual(len(runner.list_threads(include_archived=True)), 2)
+        self.assertEqual(len(runner.list_threads(include_side_chats=True, include_archived=True)), 3)
+        self.assertEqual(self.recorded[-1].query["include_side_chats"], ["true"])
+        self.assertEqual(self.recorded[-1].query["include_archived"], ["true"])
+
+        # update_thread (PATCH, omits None, preserves archived=False)
+        updated = runner.update_thread(
+            "thr_1",
+            title="Renamed",
+            effort="high",
+            computer_access="full",
+            archived=True,
+        )
+        self.assertEqual(updated["title"], "Renamed")
+        self.assertEqual(updated["effort"], "high")
+        self.assertTrue(updated["archived"])
+        last_patch = self.recorded[-1]
+        self.assertEqual((last_patch.method, last_patch.path), ("PATCH", "/v1/threads/thr_1"))
+        self.assertEqual(
+            last_patch.body,
+            {"title": "Renamed", "effort": "high", "computer_access": "full", "archived": True},
+        )
+        self.assertNotIn("model", last_patch.body)
+
+        unarchived = runner.update_thread("thr_1", archived=False)
+        self.assertFalse(unarchived["archived"])
+        self.assertEqual(self.recorded[-1].body, {"archived": False})
+
+        # search_threads
+        hits = runner.search_threads("auth", include_archived=True, limit=10)
+        assert isinstance(hits, list)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["thread"]["id"], "thr_1")
+        last_search = self.recorded[-1]
+        self.assertEqual(last_search.path, "/v1/threads/search")
+        self.assertEqual(last_search.query, {"q": ["auth"], "include_archived": ["true"], "limit": ["10"]})
+
+        # export_thread (markdown -> str, json -> dict)
+        md_export = runner.export_thread("thr_1")
+        self.assertIsInstance(md_export, str)
+        assert isinstance(md_export, str)
+        self.assertIn("# Mock thread", md_export)
+        self.assertEqual(self.recorded[-1].query["format"], ["markdown"])
+
+        json_export = runner.export_thread("thr_1", format="json")
+        self.assertIsInstance(json_export, dict)
+        assert isinstance(json_export, dict)
+        self.assertEqual(json_export["thread"]["id"], "thr_1")
+        self.assertEqual(self.recorded[-1].query["format"], ["json"])
+
+        # automation_runs
+        runs = runner.automation_runs("auto_1", limit=1)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["id"], "arun_1")
+        self.assertEqual(self.recorded[-1].path, "/v1/automations/auto_1/runs")
+        self.assertEqual(self.recorded[-1].query["limit"], ["1"])
 
 
 if __name__ == "__main__":

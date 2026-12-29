@@ -18,6 +18,8 @@ smortbox-runner serve \
 Flags & environment fallbacks:
 - `--smortbox-url` / `SMORTBOX_URL` — `smortbox` node or `smortbox-cloud` gateway URL used for `cloud` threads and VM-forked swarms.
 - `--smortbox-api-key` / `SMORTBOX_API_KEY` — API key for sandbox operations.
+- `--blood-browser-url` / `SMORTBOX_BLOOD_BROWSER_URL` — optional direct Blood Browser pool URL for local/worktree `/browse` requests.
+- `--blood-browser-token` / `SMORTBOX_BLOOD_BROWSER_TOKEN` — optional bearer token for the Blood Browser pool.
 - `--worktrees-dir` — directory for isolated `git worktree` checkouts.
 - `--signing-key` — path to host-only PKCS#8 Ed25519 Git commit signing key.
 - `--sandbox-auth-dir` — directory containing transient sandbox BYOS auth files wiped by `prepare-sleep`.
@@ -138,10 +140,24 @@ Private signing keys live exclusively on the runner host and never enter executi
 
 ---
 
-## Real-Time SSE Streaming (`?follow=1`) & Automations
+## Native Blood Browser Tool (`/browse` & `BROWSE:` Directive)
 
+Threads can invoke Blood Browser directly without spawning Chromium or external browser plugins:
+
+- **`POST /v1/threads/{id}/browse`**: runs any supported Blood Browser operation (`markdown`, `html`, `text`, `links`, `metadata`, `tables`, `extract`, `evaluate`, `screenshot`, `pdf`, `render`) with `{op, url?, html?, spec?, script?, selector?, smortbox_url?, smortbox_api_key?}`.
+  - Cloud-mode threads route automatically through the thread's bound `smortbox` / `smortbox-cloud` sandbox (`POST /v1/sandboxes/{sandbox_id}/browser/{op}`); local/worktree threads fall back to `--blood-browser-url`.
+  - Non-`http(s)://` URLs (such as `file://`) are rejected with HTTP `400`, `evaluate` is blocked (`403`) when `computer_access` is `off`, and every call records durable `tool.call` / `tool.result` journal events (binary screenshots/PDFs return base64 + `bytes_len`).
+- **Inline Prompt Directive (`BROWSE:`)**: prompts containing `BROWSE: <op> <url>` (e.g. `BROWSE: markdown https://example.com`) execute the native Blood Browser tool inline during the turn and stream the tool result into the thread transcript.
+
+---
+
+## Thread Organization, Search, Export & Automation History
+
+- **Rename, Reconfigure & Archive (`PATCH /v1/threads/{id}`)**: update `title`, `model`, `effort`, `computer_access`, or `archived` (`true`/`false`). Archived threads are hidden from `GET /v1/threads` by default and shown when `?include_archived=true` is passed.
+- **Full-Text Search (`GET /v1/threads/search?q=<query>&include_archived=false&limit=25`)**: searches thread titles, git branches, models, and durable event payloads, returning `{thread, matched_fields, matching_events_count, snippet}` hits.
+- **Session Export (`GET /v1/threads/{id}/export?format=markdown|json`)**: exports a clean `text/markdown` transcript (`?format=markdown`, default) or a structured JSON bundle (`?format=json` containing `thread`, `events`, `approvals`, and `exported_at`).
 - **Event Stream**: `GET /v1/threads/{id}/events?after_seq=0&follow=1` streams live durable journal events over Server-Sent Events (SSE) in real time until the thread closes; omit `follow` (or pass `follow=false`) to fetch a JSON array snapshot.
 - **Lifecycle Controls**: `POST /v1/threads/{id}/interrupt` cancels an in-flight turn (`state: "paused"`); `POST /v1/threads/{id}/close` closes a thread; `DELETE /v1/threads/{id}` removes it and cleans up any worktree.
-- **Scheduled Automations**: `GET/POST /v1/automations`, `DELETE /v1/automations/{id}`, and `POST /v1/automations/{id}/run` run recurring agent loops on a configurable `interval_seconds` schedule inside the runner's background scheduler.
+- **Scheduled Automations & Persisted Run History**: `GET/POST /v1/automations`, `DELETE /v1/automations/{id}`, `POST /v1/automations/{id}/run`, and `GET /v1/automations/{id}/runs?limit=50` run recurring or manual agent loops on a configurable `interval_seconds` schedule and persist every execution record (`id`, `automation_id`, `thread_id`, `trigger: "manual"|"scheduled"`, `status: "ok"|"failed"`, `error`, `started_at`, `finished_at`).
 
 See also `RunnerClient` in [sdk/python/smortbox/runner.py](../sdk/python/smortbox/runner.py), [sdk/typescript/src/platform.ts](../sdk/typescript/src/platform.ts), and the 5 Runner MCP tools in [sdk/python/smortbox/mcp.py](../sdk/python/smortbox/mcp.py).

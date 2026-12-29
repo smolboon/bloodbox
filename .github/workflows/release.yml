@@ -32,9 +32,15 @@ jobs:
           rustup target add "$TARGET"
           cargo build --locked --release -p smortbox
           cargo build --locked --release -p smortbox-agent --target "$TARGET"
+          cargo build --locked --release --manifest-path cloud/Cargo.toml
+          cargo build --locked --release --manifest-path runner/Cargo.toml
           cd ..
           mkdir -p "$NAME/bin"
-          cp rust/target/release/smortbox "rust/target/$TARGET/release/smortbox-agent" "$NAME/bin/"
+          cp rust/target/release/smortbox \
+            "rust/target/$TARGET/release/smortbox-agent" \
+            rust/cloud/target/release/smortbox-cloud \
+            rust/runner/target/release/smortbox-runner \
+            "$NAME/bin/"
           strip "$NAME"/bin/*
           cp -r deploy images docs README.md LICENSE "$NAME/"
           tar czf "$NAME.tar.gz" "$NAME"
@@ -61,6 +67,8 @@ jobs:
           sha256sum -c smortbox-linux-x86_64.tar.gz.sha256
           tar xzf smortbox-linux-x86_64.tar.gz
           cd smortbox-linux-x86_64
+          ./bin/smortbox-cloud --version
+          ./bin/smortbox-runner --version
           sudo ./deploy/install.sh
           export SMORTBOX_API_KEY=$(sudo sed -n 's/^SMORTBOX_API_KEY=//p' /etc/smortbox/smortbox.env)
           id=$(smortbox create --name hello)

@@ -54,8 +54,9 @@ CLI (`smortbox browser`) / Python & TS SDKs / 38-Tool MCP (`smortbox-mcp`)
    - Works on both self-hosted single-node `smortbox` servers and multi-node `smortbox-cloud`.
 
 2. **Optional Serverless Blood Browser Pool (`SMORTBOX_BLOOD_BROWSER_URL`)**
-   - When `SMORTBOX_BLOOD_BROWSER_URL` (e.g. `http://blood-browser:9222`) and `SMORTBOX_BLOOD_BROWSER_TOKEN` are configured on `smortbox-cloud`, requests to `POST /v1/browser/{op}` without a `sandbox_id` execute directly on a hardened internal Blood Browser API container for ~20 ms latency.
+   - When `SMORTBOX_BLOOD_BROWSER_URL` (e.g. `http://blood-browser:9222` in Compose or `http://127.0.0.1:9223` on bare metal) and `SMORTBOX_BLOOD_BROWSER_TOKEN` are configured on `smortbox-cloud`, requests to `POST /v1/browser/{op}` without a `sandbox_id` execute directly on a hardened internal Blood Browser API worker for ~20 ms latency.
    - Deployed out of the box in [`deploy/compose.yml`](../deploy/compose.yml) with `user: "65534:65534"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs: [/tmp]`, and `mem_limit: 2g` on the internal Docker network only.
+   - On bare-metal Debian/Ubuntu KVM hosts, pass `--with-blood-browser` (or `SMORTBOX_INSTALL_BLOOD_BROWSER=1`) to [`deploy/install.sh`](../deploy/install.sh) to install the SHA-256-verified official `blood-browser` `v0.1.12` binary (overridable via `SMORTBOX_BLOOD_BROWSER_BINARY`), generate `SMORTBOX_BLOOD_BROWSER_TOKEN` in `/etc/smortbox/smortbox.env`, and enable the hardened systemd unit `smortbox-blood-browser.service` bound exclusively to `127.0.0.1:9223`.
 
 ---
 
@@ -81,16 +82,29 @@ CLI (`smortbox browser`) / Python & TS SDKs / 38-Tool MCP (`smortbox-mcp`)
 Common POST JSON fields:
 `url`, `html`, `sandbox_id`, `session`, `width`, `height`, `full_page`, `selector`, `script`, `spec`, `actions`, `outputs`, `wait_until` (`settled`, `load`, `domcontentloaded`, `networkidle`), `wait_for`, `timeout_ms`, `format`, `dark`, `paper`, `landscape`, `main_only`, `json` (boolean envelope toggle).
 
-### Per-Sandbox Isolated Browser & CDP Token Endpoints
+### Per-Sandbox Isolated Browser, Live CDP Discovery & WebSocket Tunnel Endpoints
 
 | Method & Path | Purpose |
 |---|---|
-| `POST /v1/sandboxes/{id}/browser/start` | Start isolated Blood Browser daemon inside sandbox (`{"modes": ["api", "cdp"]}`) |
+| `POST /v1/sandboxes/{id}/browser/start` | Start isolated Blood Browser daemon inside sandbox (`{"modes": ["http", "cdp"]}`) |
 | `POST /v1/sandboxes/{id}/browser/stop` | Stop sandbox Blood Browser daemon |
 | `GET /v1/sandboxes/{id}/browser/status` | Inspect sandbox Blood Browser status & active protocol modes |
 | `POST /v1/sandboxes/{id}/browser/{op}` | Run any browser op (`render`, `markdown`, `screenshot`, `extract`, `evaluate`, `pdf`, ...) strictly inside sandbox `{id}` |
 | `POST /v1/sandboxes/{id}/browser/cdp-token` | Mint short-lived Ed25519-signed `sbcdp_v1` CDP compatibility token (`{"ttl_seconds": 300}`) |
 | `POST /v1/browser/cdp-token/verify` | Verify `sbcdp_v1` token signature, expiry, and optional `(expected_org_id, expected_sandbox_id, expected_node_id)` claims |
+| `GET /v1/sandboxes/{id}/browser/cdp/json/version` | Live CDP version discovery bridged to guest port `9224` with rewritten `webSocketDebuggerUrl` (accepts `sbk_...` or `sbcdp_v1...`) |
+| `GET /v1/sandboxes/{id}/browser/cdp/json/list` | Live CDP target list bridged to guest port `9224` with rewritten `webSocketDebuggerUrl` (accepts `sbk_...` or `sbcdp_v1...`) |
+| `GET /v1/sandboxes/{id}/browser/cdp` *(WS Upgrade)* | Live RFC 6455 WebSocket CDP tunnel (`smortbox-cloud` → `smortbox-node` → guest vsock port `9224`); authenticates via `X-API-Key` / `Authorization: Bearer sbk_...` (`browser:write` or `machines:write`) or ephemeral `sbcdp_v1...` (`X-CDP-Token`, `Authorization: Bearer`, or `?token=`) |
+
+### Native Coding Agent Tool in `smortbox-runner`
+
+Coding agent threads in `smortbox-runner` can drive Blood Browser directly via `POST /v1/threads/{id}/browse` (routing through the thread's Cloud sandbox or a configured `--blood-browser-url` pool) or inline during prompt turns using the `BROWSE:` directive:
+
+```text
+BROWSE: markdown https://example.com
+```
+
+Non-`http(s)://` URLs (such as `file://`) are rejected with HTTP `400`, `evaluate` is blocked when `computer_access` is `off`, and every call records durable `tool.call` / `tool.result` journal events. See [docs/RUNNER.md](RUNNER.md) for full parameters.
 
 ---
 

@@ -29,12 +29,12 @@ Smortbox fuses an **InstaBox-grade Firecracker microVM cloud computer platform**
 
 | Crate / Surface | Path | What it does |
 |---|---|---|
-| **Node Engine (`smortbox`)** | [`rust/server`](rust/server) | Firecracker v1.19 microVM orchestrator with per-slot `jailer` chroot/UID/cgroupv2/seccomp isolation, 80–180ms RAM resume, idle auto-suspend & transparent auto-wake, 1.5s XFS CoW fork, OCI image→snapshot import, auto-registering fleet heartbeats, SSE/argv exec, 64 MiB chunked file streaming, in-place snapshot restore, resize, **Blood Browser** (`/v1/sandboxes/{id}/browser/*`) & Desktop APIs, AES-256-GCM Org Secrets (`sbsec_...`), HMAC-SHA256 webhooks, `smortbox top` TUI, CLI & web panel |
+| **Node Engine (`smortbox`)** | [`rust/server`](rust/server) | Firecracker v1.19 microVM orchestrator with per-slot `jailer` chroot/UID/cgroupv2/seccomp isolation, 80–180ms RAM resume, idle auto-suspend & transparent auto-wake, 1.5s XFS CoW fork, OCI image→snapshot import, auto-registering fleet heartbeats, SSE/argv exec, 64 MiB chunked file streaming, in-place snapshot restore, resize, **Blood Browser** (`/v1/sandboxes/{id}/browser/*`, live CDP discovery & WS tunnel over vsock `9224`) & Desktop APIs, AES-256-GCM Org Secrets (`sbsec_...`), HMAC-SHA256 webhooks, Prometheus `GET /metrics`, `smortbox top` TUI, CLI & web panel |
 | **Guest Agent (`smortbox-agent`)** | [`rust/agent`](rust/agent) | Static musl virtio-vsock guest agent (shell & shell-less `argv` exec, chunked files, rolling background processes, PTY terminal, port tunneling, **Blood Browser** & desktop helper RPC, host-CID-verified root clock/IP restore helper) |
-| **Cloud Control Plane (`smortbox-cloud`)** | [`rust/cloud`](rust/cloud) · [`docs/CLOUD.md`](docs/CLOUD.md) · [`docs/BROWSER.md`](docs/BROWSER.md) | Multi-tenant Users/Orgs/RBAC & team memberships, scoped `sbk_...` API keys, Agent Self-Signup Claim Flow + embedded `/claim` Approval UI & `/app` Cloud Console (with **Blood Browser Playground**), full live multi-node Sandbox Gateway proxy, **Hybrid Blood Browser Control Plane** (26 MB zero-Chromium engine: `/v1/browser/*` + `/v1/sandboxes/{id}/browser/*`, org-namespaced sessions, SSRF guard, ephemeral Ed25519 `sbcdp_v1` CDP tokens, microdollar metering), Ed25519 SSH CA (`sbssh_v1...`), verified idempotent Stripe billing webhook, immutable SQLite audit logs, async retrying HMAC-SHA256 webhooks, AES-256-GCM Org Secrets vault, Hosted Streamable HTTP MCP (`/mcp`), `/llms.txt` & OpenAPI 3.1 |
-| **Multi-Harness Runner (`smortbox-runner`)** | [`rust/runner`](rust/runner) · [`docs/RUNNER.md`](docs/RUNNER.md) | Durable session journal & real-time `?follow=1` broadcast SSE running **Claude Code, Codex, OpenCode, Pi, Gemini, Cursor & Hermes** with encrypted BYOS Credential Vault ($0 AI markup), Local / Git Worktree / live Cloud Sandbox modes, **Live Local ↔ Cloud Teleport** (chat transcript + uncommitted Git diff + `/work` file sync), Side Chats, VM-forked Zerg multi-agent swarms, Scheduled Loops, persisted Command Guard approvals + `/exec`, and Local + Cloud Sandbox Git `/diff` & Host-Only Ed25519 SSH Commit Signing (`git verify-commit`) |
-| **Native Cockpit (`smortbox-desktop`)** | [`rust/desktop`](rust/desktop) · [`docs/DESKTOP.md`](docs/DESKTOP.md) | Native macOS/Linux desktop cockpit built on **[Mail-0/BloodUI](https://github.com/Mail-0/BloodUI)** (`third_party/BloodUI`). 7 tabs (**Chat, Terminal, Diffs, Computer + Blood Browser, Fleet, Loops, Cloud**), keyboard-editable inputs across all 6 surfaces (Chat, Terminal, Side Chat, Commit Message, Claim Code, Browser URL), live HTTP sync (`LIVE` / `LOCAL DEMO`) across Node + Runner + Cloud, one-click Teleport, Zerg 3x swarm, live Command Guard approval/block resolution, syntax-colored Git Diffs + Sign & Commit, Blood Browser live render & CDP token minter, Streamer Mode redaction & `--headless` / `--headless-live` verification |
-| **Templates, SDKs, CLI, Deploy & Pricing** | [`images/`](images), [`sdk/`](sdk), [`deploy/`](deploy), [`website/`](website) | First-party `default`, ultra-light **`blood-browser`** (~30 MB, zero X11/Chromium/Playwright), `agent-browser` (Blood Browser + optional X11/noVNC), `android`, and `ci` templates; zero-dep Python (`Smortbox`, `CloudClient`, `RunnerClient`, **38-tool unified MCP**) & TypeScript SDKs; `npx smortbox` unified CLI (`sh`, `login`, `skills`, `mcp`, `browser`, `ssh`, `claim`, `org`, `teleport`, `swarm`, `doctor`); `deploy/compose.yml` (with hardened `blood-browser` service), `systemd` units & `Caddyfile.example`; landing & [`website/pricing.html`](website/pricing.html) |
+| **Cloud Control Plane (`smortbox-cloud`)** | [`rust/cloud`](rust/cloud) · [`docs/CLOUD.md`](docs/CLOUD.md) · [`docs/BROWSER.md`](docs/BROWSER.md) | Multi-tenant Users/Orgs/RBAC & team memberships, scoped `sbk_...` API keys, Agent Self-Signup Claim Flow + embedded `/claim` Approval UI, `/app` Cloud Console & **zero-CDN interactive OpenAPI Explorer (`GET /docs`)**, full live multi-node Sandbox Gateway proxy (**RFC 6455 WebSocket Terminal & CDP tunnels**), **Hybrid Blood Browser Control Plane** (26 MB zero-Chromium engine: `/v1/browser/*` + `/v1/sandboxes/{id}/browser/*`, org-namespaced sessions, SSRF guard, ephemeral Ed25519 `sbcdp_v1` CDP tokens, microdollar metering), **per-org token-bucket rate limiter** (`X-RateLimit-*`, `429`), Prometheus `GET /metrics`, Ed25519 SSH CA (`sbssh_v1...`), verified idempotent Stripe billing webhook, immutable SQLite audit logs, async retrying HMAC-SHA256 webhooks, AES-256-GCM Org Secrets vault, Hosted Streamable HTTP MCP (`/mcp`) & `/llms.txt` |
+| **Multi-Harness Runner (`smortbox-runner`)** | [`rust/runner`](rust/runner) · [`docs/RUNNER.md`](docs/RUNNER.md) | Durable session journal & real-time `?follow=1` broadcast SSE running **Claude Code, Codex, OpenCode, Pi, Gemini, Cursor & Hermes** with encrypted BYOS Credential Vault ($0 AI markup), Local / Git Worktree / live Cloud Sandbox modes, **native Blood Browser tool** (`/browse` & `BROWSE:` directive), thread rename/archive (`PATCH /v1/threads/{id}`), full-text search (`/v1/threads/search`), Markdown/JSON export (`/export`), **Live Local ↔ Cloud Teleport** (chat transcript + uncommitted Git diff + `/work` file sync), Side Chats, VM-forked Zerg multi-agent swarms, Scheduled Loops + persisted run history (`/automations/{id}/runs`), persisted Command Guard approvals + `/exec`, and Local + Cloud Sandbox Git `/diff` & Host-Only Ed25519 SSH Commit Signing (`git verify-commit`) |
+| **Native Cockpit (`smortbox-desktop`)** | [`rust/desktop`](rust/desktop) · [`docs/DESKTOP.md`](docs/DESKTOP.md) | Native macOS/Linux desktop cockpit built on **[Mail-0/BloodUI](https://github.com/Mail-0/BloodUI)** (`third_party/BloodUI`). 7 tabs (**Chat, Terminal, Diffs, Computer + Blood Browser, Fleet, Loops, Cloud**), fuzzy **Command Palette (`Cmd/Ctrl+K`)**, keyboard-editable inputs across all 6 surfaces, live HTTP sync (`LIVE` / `LOCAL DEMO`) across Node + Runner + Cloud, one-click Teleport, Zerg 3x swarm, live Command Guard approval/block resolution, **selective per-file Git Diff staging** + Sign & Commit, **Markdown export**, **BYOS Credential Vault UI**, Blood Browser daemon Start/Stop toggle + live render & CDP token minter, Streamer Mode redaction & `--headless` / `--headless-live` verification |
+| **Templates, SDKs, CLI, Deploy & Pricing** | [`images/`](images), [`sdk/`](sdk), [`deploy/`](deploy), [`website/`](website) | First-party `default`, ultra-light **`blood-browser`** (~30 MB, zero X11/Chromium/Playwright), `agent-browser` (Blood Browser + optional X11/noVNC), `android`, and `ci` templates; zero-dep Python (`Smortbox`, `CloudClient`, `RunnerClient`, **38-tool unified MCP**) & TypeScript SDKs; `npx smortbox` unified CLI (`sh`, `login`, `status`, `skills`, `mcp`, `browser`, `ssh`, `claim`, `org`, `teleport`, `swarm`, `doctor`); `deploy/install.sh [--with-blood-browser]`, `deploy/compose.yml` (with hardened `blood-browser` service), `systemd` units & `Caddyfile.example`; landing & [`website/pricing.html`](website/pricing.html) |
 
 ## Architecture
 
@@ -83,25 +83,28 @@ export SMORTBOX_API_KEY="$(openssl rand -hex 32)" && echo "$SMORTBOX_API_KEY"
 cargo run -p smortbox
 ```
 
-Open <http://127.0.0.1:8080/app> and sign in with the key, or run the interactive TUI with `cargo run -p smortbox -- top`.
+Open <http://127.0.0.1:8080/app> and sign in with the key, scrape Prometheus telemetry at `GET /metrics`, or run the interactive TUI with `cargo run -p smortbox -- top`.
 
 ### Run the Multi-Tenant Control Plane, Multi-Harness Runner & BloodUI Cockpit
 
 ```sh
-# 1. Multi-tenant control plane (orgs, scoped keys, agent claim, scheduler, billing, hosted MCP)
+# 1. Multi-tenant control plane (Console /app, Interactive API Explorer /docs, /metrics, WS Terminal & CDP)
 cargo run --manifest-path rust/cloud/Cargo.toml -- serve --port 8090
 
-# 2. Multi-harness coding agent runner (Local / Worktree / Cloud + Live Teleport + Ed25519 signing)
+# 2. Multi-harness coding agent runner (Local / Worktree / Cloud + /browse + Search/Export + Live Teleport)
 cargo run --manifest-path rust/runner/Cargo.toml -- serve --port 8095
 
-# 3. Native desktop cockpit on Mail-0/BloodUI (requires Blood 0.0.25 + submodule)
+# 3. Quick full-stack status check via unified CLI
+npx smortbox@latest status
+
+# 4. Native desktop cockpit on Mail-0/BloodUI (requires Blood 0.0.25 + submodule)
 git submodule update --init --recursive
 (cd third_party/BloodUI && blood pkg fetch)
 cargo run --manifest-path rust/desktop/Cargo.toml           # native macOS/Linux window
 cargo run --manifest-path rust/desktop/Cargo.toml -- --headless  # headless verification
 ```
 
-**For real Firecracker microVMs on Linux with KVM, follow [`docs/DEPLOY.md`](docs/DEPLOY.md).**
+**For real Firecracker microVMs on Linux with KVM, follow [`docs/DEPLOY.md`](docs/DEPLOY.md)** (add `--with-blood-browser` to `sudo deploy/install.sh` to also enable the loopback Blood Browser pool on `127.0.0.1:9223`).
 
 ## Test it
 

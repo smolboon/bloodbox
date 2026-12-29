@@ -13,9 +13,12 @@ import {
   DEFAULT_RUNNER_URL,
   runBrowserCommand,
   runClaimCommand,
+  runCloudCommand,
   runDoctorCommand,
   runOrgCommand,
+  runRunnerCommand,
   runSshCommand,
+  runStatusCommand,
   runSwarmCommand,
   runTeleportCommand,
 } from "../src/platform-cli.mjs";
@@ -41,7 +44,10 @@ Onboarding & Agent Setup (built-in, zero dependencies):
                                codex, opencode, or antigravity
 
 Cloud Control Plane & Multi-Harness Runner (built-in, zero dependencies):
-  browser <op> [url] [opts]    Drive Blood Browser (render, markdown, screenshot, pdf, extract, eval, cdp)
+  status [options]             Show live reachability & telemetry for Cloud, Node, & Runner
+  cloud <subcmd> [options]     Cloud control plane ops (metrics, health)
+  browser <op> [url] [opts]    Drive Blood Browser (render, markdown, screenshot, pdf, extract, eval, cdp, cdp-discovery, cdp-url)
+  runner <subcmd> [options]    Drive runner (exec, approvals, credentials, browse, update, search, export, runs, threads)
   ssh <sandbox-id> [options]   Mint ephemeral Ed25519 SSH token & ssh command
   claim <code> [options]       Approve or deny an agent self-signup claim code
   org <subcmd> [options]       Manage org usage, credits, audit, keys, & members
@@ -550,7 +556,7 @@ function forwardToNative(args, io) {
       `smortbox: native \`smortbox\` binary not found on PATH for \`smortbox ${cmd}\`.\n`
       + "Install the native binary from https://github.com/smolboon/smortbox/releases\n"
       + "or set SMORTBOX_BIN=/path/to/smortbox.\n"
-      + "Built-in wrapper commands available now: sh, login, skills install, mcp init, browser, ssh, claim, org, teleport, swarm, doctor.\n",
+      + "Built-in wrapper commands available now: sh, login, skills install, mcp init, status, cloud, browser, runner, ssh, claim, org, teleport, swarm, doctor.\n",
     );
     return 127;
   }
@@ -600,8 +606,14 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         return await runSkillsCommand(rest, resolvedIo);
       case "mcp":
         return runMcpCommand(rest, resolvedIo);
+      case "status":
+        return await runStatusCommand(rest, resolvedIo);
+      case "cloud":
+        return await runCloudCommand(rest, resolvedIo);
       case "browser":
         return await runBrowserCommand(rest, resolvedIo);
+      case "runner":
+        return await runRunnerCommand(rest, resolvedIo);
       case "ssh":
         return await runSshCommand(rest, resolvedIo);
       case "claim":

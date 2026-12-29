@@ -9,15 +9,15 @@
 import http, { type IncomingMessage } from "node:http";
 import https from "node:https";
 
-import {
-  SmortboxError,
-  type BrowserAction,
-  type BrowserFormat,
-  type BrowserJobOptions,
-  type BrowserOutputKind,
-  type BrowserStartOptions,
-  type BrowserStatus,
-  type BrowserWaitUntil,
+import { SmortboxError } from "./errors.js";
+import type {
+  BrowserAction,
+  BrowserFormat,
+  BrowserJobOptions,
+  BrowserOutputKind,
+  BrowserStartOptions,
+  BrowserStatus,
+  BrowserWaitUntil,
 } from "./index.js";
 
 export type {
@@ -609,6 +609,42 @@ export interface CdpTokenVerifyResult {
   [key: string]: unknown;
 }
 
+export interface CdpDiscoveryOptions {
+  listTargets?: boolean | undefined;
+  list_targets?: boolean | undefined;
+  cdpToken?: string | undefined;
+  cdp_token?: string | undefined;
+}
+
+export interface CdpVersionInfo {
+  Browser?: string | undefined;
+  "Protocol-Version"?: string | undefined;
+  "User-Agent"?: string | undefined;
+  "V8-Version"?: string | undefined;
+  "WebKit-Version"?: string | undefined;
+  webSocketDebuggerUrl?: string | undefined;
+  [key: string]: unknown;
+}
+
+export interface CdpTargetInfo {
+  id?: string | undefined;
+  title?: string | undefined;
+  type?: string | undefined;
+  url?: string | undefined;
+  webSocketDebuggerUrl?: string | undefined;
+  devtoolsFrontendUrl?: string | undefined;
+  [key: string]: unknown;
+}
+
+export interface TerminalWsUrlOptions {
+  includeToken?: boolean | undefined;
+  include_token?: boolean | undefined;
+}
+
+export interface CdpWsUrlOptions {
+  token?: string | undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Runner Types
 // ---------------------------------------------------------------------------
@@ -646,10 +682,85 @@ export interface ThreadRecord {
   computer_access: ComputerAccess;
   parent_thread_id?: string | null;
   is_side_chat: boolean;
+  archived?: boolean;
   state: ThreadState;
   native_session_id?: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface ListThreadsOptions {
+  includeSideChats?: boolean | undefined;
+  include_side_chats?: boolean | undefined;
+  includeArchived?: boolean | undefined;
+  include_archived?: boolean | undefined;
+}
+
+export interface UpdateThreadOptions {
+  title?: string | undefined;
+  model?: string | undefined;
+  effort?: EffortLevel | undefined;
+  computer_access?: ComputerAccess | undefined;
+  archived?: boolean | undefined;
+}
+
+export interface SearchThreadsOptions {
+  includeArchived?: boolean | undefined;
+  include_archived?: boolean | undefined;
+  limit?: number | undefined;
+}
+
+export interface ThreadSearchHit {
+  thread: ThreadRecord;
+  matched_fields: string[];
+  matching_events_count: number;
+  snippet?: string | null;
+}
+
+export type ThreadExportFormat = "markdown" | "json";
+
+export interface ThreadExportJson {
+  thread: ThreadRecord;
+  events: EventRecord[];
+  approvals: ApprovalRecord[];
+  exported_at: string;
+}
+
+export type ThreadBrowseOp =
+  | "markdown"
+  | "html"
+  | "text"
+  | "links"
+  | "metadata"
+  | "tables"
+  | "extract"
+  | "evaluate"
+  | "screenshot"
+  | "pdf"
+  | "render";
+
+export interface ThreadBrowseRequest {
+  op: ThreadBrowseOp | string;
+  url?: string | undefined;
+  html?: string | undefined;
+  spec?: unknown;
+  script?: string | undefined;
+  selector?: string | undefined;
+  text?: string | undefined;
+  expression?: string | undefined;
+  full_page?: boolean | undefined;
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+  [key: string]: unknown;
+}
+
+export interface ThreadBrowseResponse {
+  ok: boolean;
+  op: string;
+  content_type: string;
+  content: unknown;
+  base64: string | null;
+  bytes_len: number;
 }
 
 export interface CreateThreadOptions {
@@ -940,6 +1051,20 @@ export interface AutomationRunResponse {
   automation: AutomationRecord;
   thread: ThreadRecord;
   events: EventRecord[];
+}
+
+export type AutomationTrigger = "manual" | "scheduled";
+export type AutomationRunStatus = "ok" | "failed";
+
+export interface AutomationRunRecord {
+  id: string;
+  automation_id: string;
+  thread_id?: string | null;
+  trigger: AutomationTrigger;
+  status: AutomationRunStatus;
+  error?: string | null;
+  started_at: string;
+  finished_at: string;
 }
 
 export interface PublicKeyInfo {
@@ -1272,6 +1397,44 @@ export class CloudClient {
 
   healthz(): Promise<{ status: string; service: string; version?: string }> {
     return this.json("GET", "/healthz", undefined, { auth: false });
+  }
+
+  async metrics(nodeToken?: string): Promise<string> {
+    const accept = "text/plain; version=0.0.4, text/plain, */*";
+    const { content } = nodeToken
+      ? await this.#requestWithMeta("GET", "/metrics", undefined, {
+          auth: false,
+          headers: { "X-Node-Token": nodeToken, Accept: accept },
+        })
+      : await this.#requestWithMeta("GET", "/metrics", undefined, {
+          auth: true,
+          headers: { Accept: accept },
+        });
+    return new TextDecoder().decode(content);
+  }
+
+  #wsBaseUrl(): string {
+    if (this.#url.startsWith("https://")) return `wss://${this.#url.slice("https://".length)}`;
+    if (this.#url.startsWith("http://")) return `ws://${this.#url.slice("http://".length)}`;
+    return this.#url;
+  }
+
+  terminalWsUrl(sandboxId: string, options: TerminalWsUrlOptions = {}): string {
+    const includeToken = Boolean(options.includeToken ?? options.include_token);
+    const base = `${this.#wsBaseUrl()}/v1/sandboxes/${encodeURIComponent(sandboxId)}/terminal`;
+    if (includeToken && this.#key) {
+      return `${base}?token=${encodeURIComponent(this.#key)}`;
+    }
+    return base;
+  }
+
+  cdpWsUrl(sandboxId: string, tokenOrOptions?: string | CdpWsUrlOptions): string {
+    const token = typeof tokenOrOptions === "string" ? tokenOrOptions : tokenOrOptions?.token;
+    const base = `${this.#wsBaseUrl()}/v1/sandboxes/${encodeURIComponent(sandboxId)}/browser/cdp`;
+    if (token) {
+      return `${base}?token=${encodeURIComponent(token)}`;
+    }
+    return base;
   }
 
   signup(options: SignupOptions): Promise<SignupResult> {
@@ -1711,6 +1874,35 @@ export class CloudClient {
     return this.json("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/browser/cdp-token`, { ...options });
   }
 
+  cdpDiscovery(
+    sandboxId: string,
+    options: CdpDiscoveryOptions & ({ listTargets: true } | { list_targets: true }),
+  ): Promise<CdpTargetInfo[]>;
+  cdpDiscovery(
+    sandboxId: string,
+    options?: CdpDiscoveryOptions & { listTargets?: false | undefined; list_targets?: false | undefined },
+  ): Promise<CdpVersionInfo>;
+  cdpDiscovery(
+    sandboxId: string,
+    options?: CdpDiscoveryOptions,
+  ): Promise<CdpVersionInfo | CdpTargetInfo[]>;
+  cdpDiscovery(
+    sandboxId: string,
+    options: CdpDiscoveryOptions = {},
+  ): Promise<CdpVersionInfo | CdpTargetInfo[]> {
+    const listTargets = Boolean(options.listTargets ?? options.list_targets);
+    const cdpToken = options.cdpToken ?? options.cdp_token;
+    const endpoint = listTargets ? "list" : "version";
+    const path = `/v1/sandboxes/${encodeURIComponent(sandboxId)}/browser/cdp/json/${endpoint}`;
+    if (cdpToken) {
+      return this.json("GET", path, undefined, {
+        auth: false,
+        headers: { "X-CDP-Token": cdpToken },
+      });
+    }
+    return this.json("GET", path);
+  }
+
   verifyCdpToken(
     tokenOrOptions: string | VerifyCdpTokenOptions,
     options?: Omit<VerifyCdpTokenOptions, "token">,
@@ -1803,13 +1995,66 @@ export class RunnerClient {
     return this.json("POST", "/v1/threads", { harness: "mock", ...options });
   }
 
-  threads(options: { includeSideChats?: boolean | undefined } = {}): Promise<ThreadRecord[]> {
-    const suffix = options.includeSideChats ? "?include_side_chats=true" : "";
+  threads(options: ListThreadsOptions = {}): Promise<ThreadRecord[]> {
+    const params = new URLSearchParams();
+    if (options.includeSideChats ?? options.include_side_chats) {
+      params.set("include_side_chats", "true");
+    }
+    if (options.includeArchived ?? options.include_archived) {
+      params.set("include_archived", "true");
+    }
+    const suffix = params.size > 0 ? `?${params.toString()}` : "";
     return this.json("GET", `/v1/threads${suffix}`);
+  }
+
+  listThreads(options: ListThreadsOptions = {}): Promise<ThreadRecord[]> {
+    return this.threads(options);
   }
 
   getThread(threadId: string): Promise<ThreadRecord> {
     return this.json("GET", `/v1/threads/${encodeURIComponent(threadId)}`);
+  }
+
+  updateThread(threadId: string, patch: UpdateThreadOptions): Promise<ThreadRecord> {
+    return this.json("PATCH", `/v1/threads/${encodeURIComponent(threadId)}`, { ...patch });
+  }
+
+  async searchThreads(query: string, options: SearchThreadsOptions = {}): Promise<ThreadSearchHit[]> {
+    const params = new URLSearchParams({
+      q: query,
+      include_archived: options.includeArchived ?? options.include_archived ? "true" : "false",
+      limit: String(options.limit ?? 25),
+    });
+    const res = await this.json<
+      ThreadSearchHit[] | { hits?: ThreadSearchHit[]; results?: ThreadSearchHit[] }
+    >("GET", `/v1/threads/search?${params.toString()}`);
+    return Array.isArray(res) ? res : (res.hits ?? res.results ?? []);
+  }
+
+  exportThread(threadId: string, format: "json"): Promise<ThreadExportJson>;
+  exportThread(threadId: string, format?: "markdown"): Promise<string>;
+  exportThread(threadId: string, format?: ThreadExportFormat): Promise<string | ThreadExportJson>;
+  async exportThread(
+    threadId: string,
+    format: ThreadExportFormat = "markdown",
+  ): Promise<string | ThreadExportJson> {
+    const params = new URLSearchParams({ format });
+    const accept = format === "json" ? "application/json" : "text/markdown, text/plain, */*";
+    const raw = await this.request(
+      "GET",
+      `/v1/threads/${encodeURIComponent(threadId)}/export?${params.toString()}`,
+      undefined,
+      { Accept: accept },
+    );
+    const text = new TextDecoder().decode(raw);
+    if (format === "json") {
+      return JSON.parse(text) as ThreadExportJson;
+    }
+    return text;
+  }
+
+  browse(threadId: string, req: ThreadBrowseRequest): Promise<ThreadBrowseResponse> {
+    return this.json("POST", `/v1/threads/${encodeURIComponent(threadId)}/browse`, { ...req });
   }
 
   deleteThread(threadId: string): Promise<{ deleted: boolean; id: string }> {
@@ -1971,6 +2216,15 @@ export class RunnerClient {
     return this.json("POST", `/v1/automations/${encodeURIComponent(automationId)}/run`);
   }
 
+  async automationRuns(automationId: string, limit = 50): Promise<AutomationRunRecord[]> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    const res = await this.json<AutomationRunRecord[] | { runs?: AutomationRunRecord[] }>(
+      "GET",
+      `/v1/automations/${encodeURIComponent(automationId)}/runs?${params.toString()}`,
+    );
+    return Array.isArray(res) ? res : (res.runs ?? []);
+  }
+
   guardCheck(command: string, computerAccess: ComputerAccess = "ask"): Promise<GuardDecision> {
     return this.json("POST", "/v1/guard/check", { command, computer_access: computerAccess });
   }
@@ -1996,3 +2250,5 @@ export class RunnerClient {
     });
   }
 }
+
+export { CloudClient as SmortboxCloud, RunnerClient as SmortboxRunner };

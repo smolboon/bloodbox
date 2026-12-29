@@ -9,15 +9,20 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -58,6 +63,197 @@ def wait_health(
         except Exception:
             time.sleep(0.1)
     raise RuntimeError(f"{name} failed to become healthy at {url}{path}")
+
+
+def http_request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], bytes]:
+    """Performs an HTTP request without raising on 4xx/5xx, returning (status, lower_headers, body)."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as err:
+        with err:
+            hdrs = {k.lower(): v for k, v in err.headers.items()}
+            return err.code, hdrs, err.read()
+
+
+class RawWebSocket:
+    """Zero-dependency pure-stdlib RFC 6455 WebSocket client over TCP."""
+
+    WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, sock: socket.socket, leftover: bytes, status: int, headers: dict[str, str]) -> None:
+        self._sock = sock
+        self._buf = bytearray(leftover)
+        self.status = status
+        self.headers = headers
+        self._closed = False
+
+    @classmethod
+    def connect(
+        cls,
+        host: str,
+        port: int,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> RawWebSocket:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + cls.WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+
+            req_lines = [
+                f"GET {path} HTTP/1.1",
+                f"Host: {host}:{port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for name, val in (headers or {}).items():
+                req_lines.append(f"{name}: {val}")
+            req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8")
+            sock.sendall(req_bytes)
+
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("EOF before WebSocket HTTP upgrade headers completed")
+                raw.extend(chunk)
+                if len(raw) > 65536:
+                    raise RuntimeError("WebSocket upgrade response headers exceeded 64 KiB")
+
+            sep = raw.index(b"\r\n\r\n")
+            head = bytes(raw[:sep]).decode("latin-1")
+            leftover = bytes(raw[sep + 4 :])
+            lines = head.split("\r\n")
+            status_parts = lines[0].split(" ", 2)
+            status = int(status_parts[1])
+            resp_headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            if status != 101:
+                raise RuntimeError(f"expected HTTP 101 Switching Protocols, got {status} ({lines[0]})")
+            actual_accept = resp_headers.get("sec-websocket-accept", "")
+            if actual_accept != expected_accept:
+                raise RuntimeError(
+                    f"Sec-WebSocket-Accept mismatch: expected {expected_accept!r}, got {actual_accept!r}"
+                )
+            return cls(sock, leftover, status, resp_headers)
+        except Exception:
+            sock.close()
+            raise
+
+    def __enter__(self) -> RawWebSocket:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("unexpected EOF reading WebSocket frame")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_frame(self, opcode: int, payload: bytes = b"") -> None:
+        first_byte = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", first_byte, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack("!BBH", first_byte, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", first_byte, 0x80 | 127, length)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(header + mask + masked)
+
+    def send_text(self, text: str) -> None:
+        self.send_frame(0x1, text.encode("utf-8"))
+
+    def send_binary(self, data: bytes) -> None:
+        self.send_frame(0x2, data)
+
+    def send_close(self, code: int = 1000, reason: str = "") -> None:
+        payload = struct.pack("!H", code) + reason.encode("utf-8")
+        self.send_frame(0x8, payload)
+
+    def recv_message(self) -> tuple[int, bytes]:
+        msg_opcode: int | None = None
+        fragments = bytearray()
+        while True:
+            b0, b1 = struct.unpack("!BB", self._recv_exact(2))
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask = self._recv_exact(4) if masked else None
+            payload = self._recv_exact(length)
+            if mask is not None:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x9:  # Ping -> auto Pong
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong -> ignore
+                continue
+            if opcode == 0x8:  # Close
+                return 0x8, payload
+
+            if opcode != 0x0:
+                msg_opcode = opcode
+                fragments = bytearray(payload)
+            else:
+                fragments.extend(payload)
+
+            if fin:
+                return msg_opcode if msg_opcode is not None else 0x2, bytes(fragments)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.send_close(1000)
+            self._sock.settimeout(1.0)
+            try:
+                self.recv_message()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        finally:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
 
 
 def main() -> None:
@@ -141,7 +337,7 @@ def main() -> None:
             "SMORTBOX_DB": str(work / "node.db"),
             "SMORTBOX_BACKEND": "fake",
             "SMORTBOX_MIN_FREE_MEMORY_MB": "0",
-            "SMORTBOX_MAX_SANDBOXES": "10",
+            "SMORTBOX_MAX_SANDBOXES": "20",
             "SMORTBOX_CLOUD_URL": f"http://127.0.0.1:{CLOUD_PORT}",
             "SMORTBOX_NODE_TOKEN": NODE_TOKEN,
             "SMORTBOX_NODE_ID": "node-local-e2e",
@@ -267,6 +463,131 @@ def main() -> None:
         else:
             print("ok  Blood Browser per-sandbox + hybrid gateway + sbcdp_v1 CDP token verified")
 
+        # Wave 5A: Live WebSocket Terminal Proxy (smortbox-cloud -> smortbox-node)
+        term_url = f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/terminal"
+        term_status, _, _ = http_request(
+            opener,
+            term_url,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert term_status == 426, f"expected 426 Upgrade Required for non-WS terminal GET, got {term_status}"
+
+        other_signup = anon_cloud.signup(
+            email="other-tenant@smortbox.dev",
+            name="Other Tenant",
+            org_name="OtherCorp",
+            plan="free",
+        )
+        other_api_key = other_signup["api_key"]
+        xtenant_status, _, _ = http_request(
+            opener,
+            term_url,
+            headers={"Authorization": f"Bearer {other_api_key}"},
+        )
+        assert xtenant_status in (403, 404), f"expected 403/404 for cross-tenant terminal access, got {xtenant_status}"
+
+        with RawWebSocket.connect(
+            "127.0.0.1",
+            CLOUD_PORT,
+            f"/v1/sandboxes/{sb_id}/terminal?cols=80&rows=24",
+            headers={"Authorization": f"Bearer {api_key}"},
+        ) as term_ws:
+            assert term_ws.status == 101
+            # Resize frame (text JSON Size) followed by live binary PTY input frame (fake backend echoes verbatim)
+            term_ws.send_text(json.dumps({"cols": 120, "rows": 40}))
+            term_payload = b"echo live-ws-terminal-ok\n"
+            term_ws.send_binary(term_payload)
+            rx_opcode, rx_payload = term_ws.recv_message()
+            assert rx_opcode == 0x2 and rx_payload == term_payload, (rx_opcode, rx_payload)
+        print("ok  live WebSocket terminal proxy (426 guard + tenant isolation + RFC 6455 101 + PTY echo) verified")
+
+        # Wave 5B: Live WebSocket Blood Browser CDP Tunnel & Discovery (smortbox-cloud -> smortbox-node -> vsock 9224)
+        cdp_token_str = cdp_tok["token"]
+        for auth_label, auth_hdrs in [
+            ("sbk", {"Authorization": f"Bearer {api_key}"}),
+            ("sbcdp_v1", {"X-CDP-Token": cdp_token_str}),
+        ]:
+            v_status, _, v_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/browser/cdp/json/version",
+                headers=auth_hdrs,
+            )
+            assert v_status == 200, (auth_label, v_status, v_body)
+            v_json = json.loads(v_body.decode("utf-8"))
+            assert f"/v1/sandboxes/{sb_id}/browser/cdp" in v_json.get("webSocketDebuggerUrl", ""), (auth_label, v_json)
+
+            l_status, _, l_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/browser/cdp/json/list",
+                headers=auth_hdrs,
+            )
+            assert l_status == 200, (auth_label, l_status, l_body)
+            l_json = json.loads(l_body.decode("utf-8"))
+            assert isinstance(l_json, list) and len(l_json) >= 1, (auth_label, l_json)
+            assert f"/v1/sandboxes/{sb_id}/browser/cdp" in l_json[0].get("webSocketDebuggerUrl", ""), (auth_label, l_json)
+
+        cdp_ws_path = f"/v1/sandboxes/{sb_id}/browser/cdp?token={urllib.parse.quote(cdp_token_str, safe='')}"
+        with RawWebSocket.connect("127.0.0.1", CLOUD_PORT, cdp_ws_path) as cdp_ws:
+            assert cdp_ws.status == 101
+            cdp_ws.send_text(json.dumps({"id": 1, "method": "Browser.getVersion"}))
+            op1, raw1 = cdp_ws.recv_message()
+            assert op1 == 0x1, (op1, raw1)
+            msg1 = json.loads(raw1.decode("utf-8"))
+            assert msg1.get("id") == 1, msg1
+            product = str(msg1.get("result", {}).get("product", "")).lower()
+            assert "blood" in product, msg1
+
+            cdp_ws.send_text(
+                json.dumps({"id": 2, "method": "Runtime.evaluate", "params": {"expression": "1+1"}})
+            )
+            op2, raw2 = cdp_ws.recv_message()
+            assert op2 == 0x1, (op2, raw2)
+            msg2 = json.loads(raw2.decode("utf-8"))
+            assert msg2.get("id") == 2 and msg2.get("result", {}).get("result", {}).get("value") == 2, msg2
+        print("ok  live WebSocket Blood Browser CDP discovery (/json/version, /json/list) & JSON-RPC tunnel verified")
+
+        # Wave 5C: Prometheus /metrics (node + cloud), interactive /docs Explorer, and per-org rate-limit headers
+        node_m_status, node_m_hdrs, node_m_body = http_request(
+            opener,
+            f"http://127.0.0.1:{NODE_PORT}/metrics",
+            headers={"X-API-Key": NODE_API_KEY},
+        )
+        node_m_text = node_m_body.decode("utf-8")
+        assert node_m_status == 200, (node_m_status, node_m_text)
+        assert "text/plain; version=0.0.4" in node_m_hdrs.get("content-type", ""), node_m_hdrs
+        assert "smortbox_sandboxes_total" in node_m_text and "smortbox_http_requests_total" in node_m_text, node_m_text
+
+        for m_label, m_hdrs in [
+            ("node_token", {"X-Node-Token": NODE_TOKEN}),
+            ("sbk_orgs_read", {"Authorization": f"Bearer {api_key}"}),
+        ]:
+            cm_status, cm_hdrs, cm_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/metrics",
+                headers=m_hdrs,
+            )
+            cm_text = cm_body.decode("utf-8")
+            assert cm_status == 200, (m_label, cm_status, cm_text)
+            assert "text/plain; version=0.0.4" in cm_hdrs.get("content-type", ""), (m_label, cm_hdrs)
+            assert "smortbox_cloud_orgs_total" in cm_text and "smortbox_cloud_requests_total" in cm_text, (m_label, cm_text)
+
+        docs_status, docs_hdrs, docs_body = http_request(opener, f"http://127.0.0.1:{CLOUD_PORT}/docs")
+        docs_html = docs_body.decode("utf-8")
+        assert docs_status == 200, docs_status
+        assert "text/html" in docs_hdrs.get("content-type", ""), docs_hdrs
+        assert docs_hdrs.get("content-security-policy"), docs_hdrs
+        assert "Smortbox Cloud" in docs_html and "OpenAPI" in docs_html, docs_html[:300]
+
+        rl_status, rl_hdrs, _ = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/usage",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert rl_status == 200, rl_status
+        assert int(rl_hdrs.get("x-ratelimit-limit", "0")) > 0, rl_hdrs
+        assert "x-ratelimit-remaining" in rl_hdrs and int(rl_hdrs["x-ratelimit-remaining"]) >= 0, rl_hdrs
+        print("ok  Prometheus /metrics (node + cloud), interactive /docs Explorer & X-RateLimit-* headers verified")
+
         # Verified Stripe Checkout webhook top-up + idempotent duplicate handling
         stripe_payload = json.dumps({
             "id": "evt_e2e_checkout_001",
@@ -311,8 +632,10 @@ def main() -> None:
         assert {
             "sandbox.created",
             "sandbox.forked",
+            "sandbox.terminal_connected",
             "ssh_token.issued",
             "browser.cdp_token_issued",
+            "browser.cdp_connected",
             "billing.stripe_credited",
         }.issubset(actions), actions
         print("ok  live multi-node cloud gateway create/files/exec/fork/ssh-token/stripe/audit passed")
@@ -377,6 +700,145 @@ def main() -> None:
         target_thr = teleported["target_thread"]
         assert target_thr["mode"] == "cloud" and target_thr["sandbox_id"], teleported
         print("ok  smortbox-runner live Local -> Cloud Sandbox Teleport verified")
+
+        # Wave 5D: Runner live browse (runner -> cloud -> node), patch/archive, search, export & automation runs
+        w5_create_status, _, w5_create_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({
+                "title": "Wave5 Cloud Browse Thread",
+                "harness": "mock",
+                "mode": "cloud",
+                "smortbox_url": f"http://127.0.0.1:{CLOUD_PORT}",
+                "smortbox_api_key": api_key,
+            }).encode("utf-8"),
+        )
+        assert w5_create_status == 201, (w5_create_status, w5_create_body)
+        w5_thread = json.loads(w5_create_body.decode("utf-8"))
+        w5_tid = w5_thread["id"]
+        assert w5_thread.get("sandbox_id"), w5_thread
+        runner.send_prompt(w5_tid, "RUN_CMD: echo wave5-search-needle-7742")
+
+        # 1. Native Blood Browser /browse routed live through smortbox-runner -> smortbox-cloud -> smortbox-node
+        browse_status, _, browse_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/browse",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"op": "markdown", "url": "https://example.com"}).encode("utf-8"),
+        )
+        assert browse_status == 200, (browse_status, browse_body)
+        browse_res = json.loads(browse_body.decode("utf-8"))
+        assert browse_res.get("ok") is True and browse_res.get("op") == "markdown", browse_res
+        assert browse_res.get("bytes_len", 0) > 0, browse_res
+        assert "example domain" in json.dumps(browse_res).lower() or "blood-browser" in json.dumps(browse_res).lower(), browse_res
+
+        bad_scheme_status, _, _ = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/browse",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"op": "markdown", "url": "file:///etc/passwd"}).encode("utf-8"),
+        )
+        assert bad_scheme_status == 400, f"expected 400 for file:// scheme, got {bad_scheme_status}"
+
+        # 2. PATCH /v1/threads/{id} rename + archive filtering + unarchive
+        renamed_title = "Wave5 Renamed Thread 9911"
+        patch_status, _, patch_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}",
+            method="PATCH",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"title": renamed_title, "archived": True}).encode("utf-8"),
+        )
+        assert patch_status == 200, (patch_status, patch_body)
+        patched = json.loads(patch_body.decode("utf-8"))
+        assert patched.get("title") == renamed_title and patched.get("archived") is True, patched
+
+        active_ids = {t["id"] for t in runner.threads()}
+        assert w5_tid not in active_ids, f"archived thread {w5_tid} must be hidden from default GET /v1/threads"
+        inc_status, _, inc_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads?include_archived=true",
+        )
+        assert inc_status == 200, inc_status
+        inc_ids = {t["id"] for t in json.loads(inc_body.decode("utf-8"))}
+        assert w5_tid in inc_ids, f"archived thread {w5_tid} must appear with ?include_archived=true"
+
+        unarch_status, _, unarch_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}",
+            method="PATCH",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"archived": False}).encode("utf-8"),
+        )
+        assert unarch_status == 200, (unarch_status, unarch_body)
+        assert json.loads(unarch_body.decode("utf-8")).get("archived") is False
+        assert w5_tid in {t["id"] for t in runner.threads()}
+
+        # 3. GET /v1/threads/search?q=... matching renamed title AND message content
+        st_status, _, st_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/search?q={urllib.parse.quote('Renamed Thread 9911')}",
+        )
+        assert st_status == 200, (st_status, st_body)
+        st_hits = json.loads(st_body.decode("utf-8"))
+        assert any(h.get("thread", {}).get("id") == w5_tid for h in st_hits), st_hits
+
+        sm_status, _, sm_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/search?q={urllib.parse.quote('wave5-search-needle-7742')}",
+        )
+        assert sm_status == 200, (sm_status, sm_body)
+        sm_hits = json.loads(sm_body.decode("utf-8"))
+        assert any(
+            h.get("thread", {}).get("id") == w5_tid and h.get("matching_events_count", 0) >= 1
+            for h in sm_hits
+        ), sm_hits
+
+        # 4. GET /v1/threads/{id}/export?format=markdown and ?format=json
+        md_exp_status, md_exp_hdrs, md_exp_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/export?format=markdown",
+        )
+        md_exp_text = md_exp_body.decode("utf-8")
+        assert md_exp_status == 200, (md_exp_status, md_exp_text)
+        assert "text/markdown" in md_exp_hdrs.get("content-type", ""), md_exp_hdrs
+        assert renamed_title in md_exp_text and "wave5-search-needle-7742" in md_exp_text, md_exp_text
+
+        js_exp_status, _, js_exp_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/export?format=json",
+        )
+        assert js_exp_status == 200, (js_exp_status, js_exp_body)
+        js_exp = json.loads(js_exp_body.decode("utf-8"))
+        assert js_exp.get("thread", {}).get("id") == w5_tid, js_exp
+        assert isinstance(js_exp.get("events"), list) and len(js_exp["events"]) >= 2, js_exp
+        assert js_exp.get("exported_at"), js_exp
+
+        # 5. Trigger automation and verify persisted GET /v1/automations/{id}/runs record
+        auto = runner.create_automation(
+            name="Wave5 E2E Auto",
+            prompt="RUN_CMD: echo auto-run-ok",
+            harness="mock",
+            mode="local",
+            interval_seconds=3600,
+        )
+        runner.run_automation(auto["id"])
+        runs_status, _, runs_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/automations/{auto['id']}/runs",
+        )
+        assert runs_status == 200, (runs_status, runs_body)
+        runs_list = json.loads(runs_body.decode("utf-8"))
+        assert len(runs_list) >= 1, runs_list
+        latest_run = runs_list[0]
+        assert latest_run.get("automation_id") == auto["id"], latest_run
+        assert latest_run.get("status") in ("ok", "succeeded"), latest_run
+        assert latest_run.get("error") is None and latest_run.get("thread_id"), latest_run
+        print("ok  smortbox-runner Wave 5 live browse (runner->cloud->node), patch/archive, search, export & automation runs verified")
 
         # Direct Smortbox SDK check against live node
         node_client = Smortbox(url=f"http://127.0.0.1:{NODE_PORT}", api_key=NODE_API_KEY)
