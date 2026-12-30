@@ -10,12 +10,23 @@ import {
   SmortboxCloud,
   SmortboxError,
   SmortboxRunner,
+  type ArchiveDownloadJson,
+  type ArchiveUploadResult,
   type AutomationRunRecord,
   type CdpTargetInfo,
   type CdpVersionInfo,
+  type CheckpointRecord,
+  type ForkThreadResponse,
+  type RestoreCheckpointResponse,
+  type RotatedApiKey,
+  type SandboxStats,
+  type SandboxTemplate,
   type ThreadBrowseResponse,
   type ThreadExportJson,
+  type ThreadFileContentResponse,
+  type ThreadFilesResponse,
   type ThreadSearchHit,
+  type UsageExportJson,
 } from "../src/index.js";
 import { CloudClient, CloudError, RunnerClient, RunnerError } from "../src/platform.js";
 
@@ -25,20 +36,31 @@ interface RecordedCall {
   searchParams: URLSearchParams;
   headers: IncomingMessage["headers"];
   body: Record<string, unknown> | undefined;
+  rawBody: Buffer;
 }
 
 const calls: RecordedCall[] = [];
 
-function readBody(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+function readBody(req: IncomingMessage): Promise<{ body: Record<string, unknown> | undefined; rawBody: Buffer }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("error", reject);
     req.on("end", () => {
-      if (chunks.length === 0) return resolve(undefined);
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) return resolve(undefined);
-      resolve(JSON.parse(raw) as Record<string, unknown>);
+      const rawBody = Buffer.concat(chunks);
+      if (rawBody.byteLength === 0) return resolve({ body: undefined, rawBody });
+      const rawCt = req.headers["content-type"];
+      const ct = (Array.isArray(rawCt) ? (rawCt[0] ?? "") : (rawCt ?? "")).split(";", 1)[0]?.trim().toLowerCase();
+      if (ct === "application/x-tar" || ct === "application/tar") {
+        return resolve({ body: undefined, rawBody });
+      }
+      const raw = rawBody.toString("utf8").trim();
+      if (!raw) return resolve({ body: undefined, rawBody });
+      try {
+        resolve({ body: JSON.parse(raw) as Record<string, unknown>, rawBody });
+      } catch {
+        resolve({ body: undefined, rawBody });
+      }
     });
   });
 }
@@ -129,8 +151,8 @@ function handleBrowserOp(
 const server = createServer(async (req, res) => {
   const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
   const method = req.method ?? "GET";
-  const body = await readBody(req);
-  calls.push({ method, pathname: parsed.pathname, searchParams: parsed.searchParams, headers: req.headers, body });
+  const { body, rawBody } = await readBody(req);
+  calls.push({ method, pathname: parsed.pathname, searchParams: parsed.searchParams, headers: req.headers, body, rawBody });
 
   if (parsed.pathname === "/v1/redirect") {
     res.writeHead(307, { Location: "http://127.0.0.1:9999/hijack" }).end();
@@ -183,24 +205,34 @@ const server = createServer(async (req, res) => {
   if (parsed.pathname === "/metrics") {
     const validKey = req.headers["x-api-key"] === "sbk_valid" || req.headers["authorization"] === "Bearer sbk_valid";
     const validNode = req.headers["x-node-token"] === "node_secret";
-    if (!validKey && !validNode) {
+    const validRunner = req.headers["x-runner-token"] === "runner_secret" || req.headers["authorization"] === "Bearer runner_secret";
+    if (!validKey && !validNode && !validRunner) {
       return sendJson(res, 401, {
         error: { code: "unauthorized", message: "invalid credentials", retryable: false },
       });
     }
-    const text = [
-      "# HELP smortbox_cloud_orgs_total Total registered organizations.",
-      "# TYPE smortbox_cloud_orgs_total gauge",
-      "smortbox_cloud_orgs_total 5",
-      "smortbox_cloud_requests_total 99",
-      "",
-    ].join("\n");
+    const text = validRunner
+      ? [
+          "# HELP smortbox_runner_threads_total Total persisted threads.",
+          "# TYPE smortbox_runner_threads_total gauge",
+          'smortbox_runner_threads_total{mode="worktree"} 4',
+          "smortbox_runner_checkpoints_total 9",
+          "",
+        ].join("\n")
+      : [
+          "# HELP smortbox_cloud_orgs_total Total registered organizations.",
+          "# TYPE smortbox_cloud_orgs_total gauge",
+          "smortbox_cloud_orgs_total 5",
+          "smortbox_cloud_requests_total 99",
+          "",
+        ].join("\n");
     return sendBytes(res, 200, "text/plain; version=0.0.4; charset=utf-8", Buffer.from(text, "utf8"));
   }
 
   const cloudPrefixes = [
     "/v1/orgs",
     "/v1/keys",
+    "/v1/templates",
     "/v1/agent-auth/claim",
     "/v1/nodes",
     "/v1/schedule",
@@ -258,6 +290,103 @@ const server = createServer(async (req, res) => {
   }
   if (method === "DELETE" && parsed.pathname === "/v1/keys/key_2") {
     return sendJson(res, 200, { revoked: true, key: { id: "key_2", org_id: "org_1", name: "narrow", scopes: ["billing:read"] } });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/keys/key_1/rotate") {
+    return sendJson(res, 200, {
+      rotated_from: "key_1",
+      key: { id: "key_3", org_id: "org_1", name: "default-admin", scopes: ["*"] },
+      plaintext: "sbk_ts_rotated_999",
+      api_key: "sbk_ts_rotated_999",
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/templates") {
+    return sendJson(res, 200, {
+      templates: [{
+        id: "tpl_ts_1",
+        org_id: "org_1",
+        name: "node-ci",
+        description: "Node CI",
+        image: "ci",
+        cpus: 2,
+        memory_mb: 2048,
+        disk_mb: 8192,
+        timeout_minutes: 30,
+        auto_suspend_seconds: 300,
+        internet: true,
+        allow_hosts: [],
+        blood_browser: true,
+        env: {},
+        default_ports: [3000],
+        created_at: "2026-12-29T00:00:00Z",
+        updated_at: "2026-12-29T00:00:00Z",
+      }],
+    });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/templates") {
+    return sendJson(res, 201, {
+      id: "tpl_ts_2",
+      org_id: "org_1",
+      name: body?.["name"],
+      description: body?.["description"] ?? "",
+      image: body?.["image"] ?? null,
+      cpus: body?.["cpus"] ?? 1,
+      memory_mb: body?.["memory_mb"] ?? 512,
+      disk_mb: body?.["disk_mb"] ?? 4096,
+      timeout_minutes: body?.["timeout_minutes"] ?? null,
+      auto_suspend_seconds: body?.["auto_suspend_seconds"] ?? null,
+      internet: body?.["internet"] ?? true,
+      allow_hosts: body?.["allow_hosts"] ?? [],
+      blood_browser: body?.["blood_browser"] ?? false,
+      env: body?.["env"] ?? {},
+      default_ports: body?.["default_ports"] ?? [],
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/templates/tpl_ts_1") {
+    return sendJson(res, 200, {
+      id: "tpl_ts_1",
+      org_id: "org_1",
+      name: "node-ci",
+      description: "Node CI",
+      image: "ci",
+      cpus: 2,
+      memory_mb: 2048,
+      disk_mb: 8192,
+      timeout_minutes: 30,
+      auto_suspend_seconds: 300,
+      internet: true,
+      allow_hosts: [],
+      blood_browser: true,
+      env: {},
+      default_ports: [3000],
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+    });
+  }
+  if (method === "PATCH" && parsed.pathname === "/v1/templates/tpl_ts_1") {
+    return sendJson(res, 200, {
+      id: "tpl_ts_1",
+      org_id: "org_1",
+      name: body?.["name"] ?? "node-ci",
+      description: body?.["description"] ?? "Node CI",
+      image: body && "image" in body ? body["image"] : "ci",
+      cpus: body?.["cpus"] ?? 2,
+      memory_mb: body?.["memory_mb"] ?? 2048,
+      disk_mb: body?.["disk_mb"] ?? 8192,
+      timeout_minutes: 30,
+      auto_suspend_seconds: 300,
+      internet: true,
+      allow_hosts: [],
+      blood_browser: body?.["blood_browser"] ?? true,
+      env: {},
+      default_ports: [3000],
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:10:00Z",
+    });
+  }
+  if (method === "DELETE" && parsed.pathname === "/v1/templates/tpl_ts_1") {
+    return sendJson(res, 200, { id: "tpl_ts_1", deleted: true });
   }
   if (method === "POST" && parsed.pathname === "/v1/agent-auth/claim") {
     return sendJson(res, 200, {
@@ -319,6 +448,24 @@ const server = createServer(async (req, res) => {
       }],
     });
   }
+  if (method === "PATCH" && parsed.pathname === "/v1/nodes/node-eu-1") {
+    return sendJson(res, 200, {
+      id: "node-eu-1",
+      region: body?.["region"] ?? "eu-central-1",
+      url: "https://node-eu-1.internal:8080",
+      total_cpus: 32,
+      used_cpus: 2,
+      total_memory_mb: 65536,
+      used_memory_mb: 2048,
+      total_disk_gb: 500,
+      used_disk_gb: 10,
+      gpu_available: body?.["gpu_available"] ?? false,
+      tags: body?.["tags"] ?? [],
+      status: body?.["status"] ?? "draining",
+      effective_status: body?.["status"] ?? "draining",
+      stale: false,
+    });
+  }
   if (method === "POST" && parsed.pathname === "/v1/schedule") {
     if (typeof body?.["cpus"] === "number" && body["cpus"] > 64) {
       return sendJson(res, 503, {
@@ -352,6 +499,27 @@ const server = createServer(async (req, res) => {
       total_machines: 1,
       running_machines: 1,
     });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/usage/export") {
+    const fmt = parsed.searchParams.get("format") ?? "csv";
+    if (fmt === "json") {
+      return sendJson(res, 200, {
+        org_id: "org_1",
+        count: 1,
+        total_cost_microdollars: 2160,
+        entries: [{
+          id: "use_ts_1",
+          sandbox_id: "sbx_gw_ts",
+          metric: "compute_seconds",
+          quantity: 60,
+          unit_microdollars: 36,
+          cost_microdollars: 2160,
+          created_at: "2026-12-29T00:00:00Z",
+        }],
+      });
+    }
+    const csv = "id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at\r\nuse_ts_1,sbx_gw_ts,compute_seconds,60,36,2160,2026-12-29T00:00:00Z\r\n";
+    return sendBytes(res, 200, "text/csv; charset=utf-8", Buffer.from(csv, "utf8"));
   }
   if (method === "POST" && parsed.pathname === "/v1/billing/credits") {
     return sendJson(res, 201, {
@@ -419,6 +587,60 @@ const server = createServer(async (req, res) => {
       pause_on_timeout: false,
       node_id: "node-eu-1",
     });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/stats") {
+    return sendJson(res, 200, {
+      id: "sbx_gw_ts",
+      name: "gw-ts",
+      state: "running",
+      image: "agent-browser",
+      cpus: 2,
+      memory_mb: 2048,
+      disk_mb: 4096,
+      internet: true,
+      uptime_seconds: 95,
+      expires_in_seconds: 1705,
+      auto_suspend_seconds: 300,
+      ports_count: 2,
+      allow_hosts_count: 1,
+      secrets_count: 0,
+      created_at: "2026-12-29T00:00:00Z",
+      expires_at: "2026-12-29T00:30:00Z",
+      processes_count: 3,
+      guest: { reachable: true, load_1m: 0.25, mem_total_mb: 2048, mem_available_mb: 1600 },
+    });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/archive") {
+    const targetPath = parsed.searchParams.get("path") ?? "/workspace";
+    const ct = String(req.headers["content-type"] ?? "").split(";", 1)[0]?.trim().toLowerCase();
+    if (ct === "application/x-tar") {
+      return sendJson(res, 200, {
+        path: targetPath,
+        files_written: 1,
+        bytes_written: rawBody.byteLength,
+        paths: [`${targetPath.replace(/\/+$/, "")}/from-tar.txt`],
+      });
+    }
+    const files = Array.isArray(body?.["files"]) ? (body["files"] as { path: string; content_base64: string }[]) : [];
+    return sendJson(res, 200, {
+      path: targetPath,
+      files_written: files.length,
+      bytes_written: files.reduce((acc, f) => acc + Buffer.from(f.content_base64, "base64").byteLength, 0),
+      paths: files.map((f) => `${targetPath.replace(/\/+$/, "")}/${f.path.replace(/^\/+/, "")}`),
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/sandboxes/sbx_gw_ts/archive") {
+    const targetPath = parsed.searchParams.get("path") ?? "/workspace";
+    const fmt = parsed.searchParams.get("format") ?? "tar";
+    if (fmt === "json") {
+      return sendJson(res, 200, {
+        path: targetPath,
+        files: [{ path: "hello.txt", size: 5, content_base64: "aGVsbG8=" }],
+      });
+    }
+    const tar = Buffer.alloc(512);
+    tar.write("USTAR_TS_MOCK", 0, "utf8");
+    return sendBytes(res, 200, "application/x-tar", tar);
   }
   if (method === "GET" && parsed.pathname === "/v1/browser/health") {
     return sendJson(res, 200, { status: "ok", pool_configured: true, pool_healthy: true, version: "0.1.1" });
@@ -665,6 +887,77 @@ const server = createServer(async (req, res) => {
       content: `# Thread browse ${String(body?.["url"] ?? "")}`,
       base64: null,
       bytes_len: 30,
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/threads/thr_ts_1/checkpoints") {
+    const limit = Number(parsed.searchParams.get("limit") ?? "50");
+    const cps = [
+      { id: "chk_ts_1", thread_id: "thr_ts_1", label: "cp-one", kind: "workspace_bundle", ref_value: "{}", files_count: 5, created_at: "2026-12-29T00:00:00Z" },
+      { id: "chk_ts_2", thread_id: "thr_ts_1", label: "cp-vm", kind: "vm_snapshot", ref_value: "snap_vm_ts", files_count: 0, created_at: "2026-12-29T00:01:00Z" },
+    ];
+    return sendJson(res, 200, { checkpoints: cps.slice(0, limit) });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/checkpoints") {
+    return sendJson(res, 201, {
+      id: "chk_ts_new",
+      thread_id: "thr_ts_1",
+      label: body?.["label"] ?? "Checkpoint auto",
+      kind: "workspace_bundle",
+      ref_value: "{}",
+      files_count: 3,
+      created_at: "2026-12-29T00:02:00Z",
+    });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/checkpoints/chk_ts_1/restore") {
+    return sendJson(res, 200, {
+      restored: true,
+      checkpoint: {
+        id: "chk_ts_1",
+        thread_id: "thr_ts_1",
+        label: "cp-one",
+        kind: "workspace_bundle",
+        ref_value: "{}",
+        files_count: 5,
+        created_at: "2026-12-29T00:00:00Z",
+      },
+      files_restored: 5,
+    });
+  }
+  if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/fork") {
+    return sendJson(res, 201, {
+      thread: {
+        id: "thr_ts_fork_1",
+        title: body?.["title"] ?? "Fork: Mock",
+        harness: body?.["harness"] ?? "claude_code",
+        mode: "worktree",
+        model: "claude-sonnet-4-6",
+        effort: "high",
+        workspace_path: "/work/fork",
+        computer_access: "ask",
+        parent_thread_id: "thr_ts_1",
+        is_side_chat: false,
+        state: "idle",
+      },
+      copied_events: 4,
+      forked_from: "thr_ts_1",
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/threads/thr_ts_1/files") {
+    return sendJson(res, 200, {
+      path: parsed.searchParams.get("path") ?? ".",
+      entries: [
+        { name: "src", path: "src", is_dir: true, size: 0 },
+        { name: "index.ts", path: "index.ts", is_dir: false, size: 128 },
+      ],
+    });
+  }
+  if (method === "GET" && parsed.pathname === "/v1/threads/thr_ts_1/files/content") {
+    return sendJson(res, 200, {
+      path: parsed.searchParams.get("path") ?? "",
+      content: "export const ok = true;\n",
+      base64: null,
+      is_binary: false,
+      bytes_len: 24,
     });
   }
   if (method === "POST" && parsed.pathname === "/v1/threads/thr_ts_1/prompts") {
@@ -1293,4 +1586,159 @@ test("Wave 5 CloudClient & RunnerClient extensions and index.ts re-exports", asy
   assert.equal(runs[0]?.id, "arun_ts_1");
   assert.equal(calls.at(-1)?.pathname, "/v1/automations/auto_ts_1/runs");
   assert.equal(calls.at(-1)?.searchParams.get("limit"), "1");
+});
+
+test("Wave 6 Sandbox, CloudClient, and RunnerClient extensions", async () => {
+  // --- Sandbox Wave 6: stats, archiveUpload (tar & JSON), archiveDownload (tar & JSON) ---
+  const sbx = await new Smortbox({ url: baseUrl, apiKey: "sbk_valid" }).get("sbx_gw_ts");
+
+  const stats: SandboxStats = await sbx.stats();
+  assert.equal(stats.id, "sbx_gw_ts");
+  assert.equal(stats.processes_count, 3);
+  assert.equal(stats.guest?.reachable, true);
+  assert.equal(calls.at(-1)?.pathname, "/v1/sandboxes/sbx_gw_ts/stats");
+
+  const tarBytes = new Uint8Array(512);
+  tarBytes.set(Buffer.from("USTAR_TS_UPLOAD"), 0);
+  const upTar: ArchiveUploadResult = await sbx.archiveUpload(tarBytes, { path: "/work/app" });
+  assert.equal(upTar.path, "/work/app");
+  assert.equal(upTar.bytes_written, 512);
+  assert.equal(calls.at(-1)?.headers["content-type"], "application/x-tar");
+  assert.equal(calls.at(-1)?.searchParams.get("path"), "/work/app");
+
+  const upList = await sbx.archiveUpload([{ path: "hello.txt", content: "hello" }], { path: "/workspace" });
+  assert.equal(upList.files_written, 1);
+  assert.equal(upList.bytes_written, 5);
+  assert.equal(calls.at(-1)?.headers["content-type"], "application/json");
+  assert.deepEqual(calls.at(-1)?.body, { files: [{ path: "hello.txt", content_base64: "aGVsbG8=" }] });
+
+  const upRec = await sbx.archiveUpload({ "notes.txt": "hi" });
+  assert.equal(upRec.files_written, 1);
+  assert.deepEqual(calls.at(-1)?.body, { files: [{ path: "notes.txt", content_base64: "aGk=" }] });
+
+  const dlTar: Uint8Array = await sbx.archiveDownload({ path: "/workspace", format: "tar" });
+  assert.ok(dlTar instanceof Uint8Array);
+  assert.ok(new TextDecoder().decode(dlTar).startsWith("USTAR_TS_MOCK"));
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "tar");
+
+  const dlJson: ArchiveDownloadJson = await sbx.archiveDownload({ path: "/workspace", format: "json" });
+  assert.equal(dlJson.files[0]?.path, "hello.txt");
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "json");
+
+  // --- CloudClient Wave 6: templates CRUD, updateNode, rotateKey, usageExport, sandbox stats/archive ---
+  const cloud = new CloudClient({ url: baseUrl, apiKey: "sbk_valid", nodeToken: "node_secret" });
+
+  const templates: SandboxTemplate[] = await cloud.templates();
+  assert.equal(templates[0]?.id, "tpl_ts_1");
+
+  const createdTpl = await cloud.createTemplate({
+    name: "ts-web",
+    image: "agent-browser",
+    cpus: 4,
+    memory_mb: 4096,
+    blood_browser: true,
+    default_ports: [8080],
+  });
+  assert.equal(createdTpl.id, "tpl_ts_2");
+  assert.equal(createdTpl.blood_browser, true);
+
+  assert.equal((await cloud.getTemplate("tpl_ts_1")).name, "node-ci");
+  const patchedTpl = await cloud.updateTemplate("tpl_ts_1", { cpus: 8, image: null });
+  assert.equal(patchedTpl.cpus, 8);
+  assert.equal(patchedTpl.image, null);
+  assert.equal(calls.at(-1)?.method, "PATCH");
+  assert.equal(calls.at(-1)?.body?.["image"], null);
+
+  assert.equal((await cloud.deleteTemplate("tpl_ts_1")).deleted, true);
+
+  const drained = await cloud.updateNode("node-eu-1", {
+    status: "draining",
+    region: "eu-west-1",
+    gpu_available: true,
+    tags: ["canary"],
+  });
+  assert.equal(drained.status, "draining");
+  assert.equal(drained.region, "eu-west-1");
+  assert.equal(drained.gpu_available, true);
+  assert.equal(calls.at(-1)?.method, "PATCH");
+
+  const anon = new CloudClient({ url: baseUrl, apiKey: "" });
+  const healthyNode = await anon.updateNode("node-eu-1", { status: "healthy", nodeToken: "node_secret" });
+  assert.equal(healthyNode.status, "healthy");
+  assert.equal(calls.at(-1)?.headers["x-node-token"], "node_secret");
+  assert.equal(calls.at(-1)?.headers["x-api-key"], undefined);
+
+  const rotated: RotatedApiKey = await cloud.rotateKey("key_1");
+  assert.equal(rotated.rotated_from, "key_1");
+  assert.equal(rotated.api_key, "sbk_ts_rotated_999");
+  assert.equal(calls.at(-1)?.pathname, "/v1/keys/key_1/rotate");
+
+  const csvExport: string = await cloud.usageExport("csv");
+  assert.match(csvExport, /id,sandbox_id,metric/);
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "csv");
+
+  const jsonExport: UsageExportJson = await cloud.usageExport("json");
+  assert.equal(jsonExport.count, 1);
+  assert.equal(jsonExport.total_cost_microdollars, 2160);
+  assert.equal(calls.at(-1)?.searchParams.get("format"), "json");
+
+  assert.equal((await cloud.sandboxStats("sbx_gw_ts")).ports_count, 2);
+  const gwUpTar = await cloud.sandboxArchiveUpload("sbx_gw_ts", tarBytes, { path: "/workspace" });
+  assert.equal(gwUpTar.bytes_written, 512);
+  assert.equal(calls.at(-1)?.headers["content-type"], "application/x-tar");
+  const gwUpJson = await cloud.sandboxArchiveUpload(
+    "sbx_gw_ts",
+    { files: [{ path: "a.txt", content: "abc" }] },
+    { path: "/workspace" },
+  );
+  assert.equal(gwUpJson.files_written, 1);
+  const gwDlTar = await cloud.sandboxArchiveDownload("sbx_gw_ts", { path: "/workspace", format: "tar" });
+  assert.ok(gwDlTar instanceof Uint8Array);
+  const gwDlJson = await cloud.sandboxArchiveDownload("sbx_gw_ts", { path: "/workspace", format: "json" });
+  assert.equal(gwDlJson.files[0]?.path, "hello.txt");
+
+  // --- RunnerClient Wave 6: checkpoints, restore, forkThread, files, fileContent, metrics ---
+  const runner = new RunnerClient({ url: baseUrl, apiKey: "sbk_valid" });
+
+  const cps: CheckpointRecord[] = await runner.checkpoints("thr_ts_1", 1);
+  assert.equal(cps.length, 1);
+  assert.equal(cps[0]?.id, "chk_ts_1");
+  assert.equal(calls.at(-1)?.searchParams.get("limit"), "1");
+
+  const createdCp = await runner.createCheckpoint("thr_ts_1", { label: "pre-edit" });
+  assert.equal(createdCp.id, "chk_ts_new");
+  assert.equal(createdCp.label, "pre-edit");
+
+  const restored: RestoreCheckpointResponse = await runner.restoreCheckpoint("thr_ts_1", "chk_ts_1");
+  assert.equal(restored.restored, true);
+  assert.equal(restored.files_restored, 5);
+  assert.equal(calls.at(-1)?.pathname, "/v1/threads/thr_ts_1/checkpoints/chk_ts_1/restore");
+
+  const forked: ForkThreadResponse = await runner.forkThread("thr_ts_1", {
+    title: "Branch TS",
+    harness: "codex",
+    up_to_event_id: 2,
+  });
+  assert.equal(forked.thread.id, "thr_ts_fork_1");
+  assert.equal(forked.forked_from, "thr_ts_1");
+  assert.deepEqual(calls.at(-1)?.body, { title: "Branch TS", harness: "codex", up_to_event_id: 2 });
+
+  const files: ThreadFilesResponse = await runner.files("thr_ts_1", { path: "src" });
+  assert.equal(files.path, "src");
+  assert.equal(files.entries.length, 2);
+  assert.equal(calls.at(-1)?.searchParams.get("path"), "src");
+
+  const fileRes: ThreadFileContentResponse = await runner.fileContent("thr_ts_1", "index.ts");
+  assert.equal(fileRes.path, "index.ts");
+  assert.equal(fileRes.is_binary, false);
+  assert.match(fileRes.content ?? "", /export const ok = true/);
+
+  const runnerMetrics = await runner.metrics("runner_secret");
+  assert.match(runnerMetrics, /smortbox_runner_checkpoints_total 9/);
+  assert.equal(calls.at(-1)?.headers["x-runner-token"], "runner_secret");
+  assert.equal(calls.at(-1)?.headers["authorization"], "Bearer runner_secret");
+  assert.equal(calls.at(-1)?.headers["x-api-key"], undefined);
+
+  const defaultMetrics = await runner.metrics();
+  assert.match(defaultMetrics, /smortbox_cloud_orgs_total 5/);
 });

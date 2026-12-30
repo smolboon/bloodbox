@@ -36,7 +36,7 @@ jobs:
           node --test ../sdk/typescript/dist/test/platform.test.js
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' \
             | SMORTBOX_API_KEY=ci-check PYTHONPATH=../sdk/python python3 -m smortbox.mcp \
-            | node -e 'const r = JSON.parse(require("node:fs").readFileSync(0, "utf8")); const n = r.result.tools.length; if (n < 38) throw new Error("expected >=38 MCP tools, got " + n); console.log("ok  smortbox-mcp tools:", n);'
+            | node -e 'const r = JSON.parse(require("node:fs").readFileSync(0, "utf8")); const n = r.result.tools.length; if (n < 44) throw new Error("expected >=44 MCP tools, got " + n); console.log("ok  smortbox-mcp tools:", n);'
           services=$(docker compose -f ../deploy/compose.yml config --services)
           for svc in smortbox-cloud smortbox-node smortbox-runner blood-browser; do
             grep -qx "$svc" <<<"$services"

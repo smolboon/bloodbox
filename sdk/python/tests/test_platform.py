@@ -44,12 +44,18 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-        def _read_json(self) -> Any:
+        def _read_body(self) -> tuple[Any, bytes]:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
-                return None
+                return None, b""
             raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8")) if raw else None
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct in ("application/x-tar", "application/tar"):
+                return raw, raw
+            try:
+                return (json.loads(raw.decode("utf-8")) if raw else None), raw
+            except (UnicodeDecodeError, ValueError):
+                return raw, raw
 
         def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
             encoded = json.dumps(payload).encode("utf-8")
@@ -149,7 +155,7 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
             path = parsed.path
             query = parse_qs(parsed.query)
             headers = {k.lower(): v for k, v in self.headers.items()}
-            body = self._read_json()
+            body, raw_body = self._read_body()
             recorded.append(_RecordedRequest(method, path, query, headers, body))
 
             # --- Redirect trap test ---
@@ -223,9 +229,11 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                 api_key = headers.get("x-api-key")
                 bearer = headers.get("authorization")
                 node_tok = headers.get("x-node-token")
+                runner_tok = headers.get("x-runner-token")
                 valid_key = api_key == "sbk_valid" or bearer == "Bearer sbk_valid"
                 valid_node = node_tok == "node_tok_valid"
-                if not (valid_key or valid_node):
+                valid_runner = runner_tok == "run_tok_valid" or bearer == "Bearer run_tok_valid"
+                if not (valid_key or valid_node or valid_runner):
                     self._send_json(
                         401,
                         {
@@ -237,12 +245,20 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                         },
                     )
                     return
-                metrics_text = (
-                    "# HELP smortbox_cloud_orgs_total Total registered organizations.\n"
-                    "# TYPE smortbox_cloud_orgs_total gauge\n"
-                    "smortbox_cloud_orgs_total 3\n"
-                    "smortbox_cloud_requests_total 42\n"
-                ).encode("utf-8")
+                if valid_runner:
+                    metrics_text = (
+                        "# HELP smortbox_runner_threads_total Total persisted threads.\n"
+                        "# TYPE smortbox_runner_threads_total gauge\n"
+                        'smortbox_runner_threads_total{mode="local"} 2\n'
+                        "smortbox_runner_checkpoints_total 5\n"
+                    ).encode("utf-8")
+                else:
+                    metrics_text = (
+                        "# HELP smortbox_cloud_orgs_total Total registered organizations.\n"
+                        "# TYPE smortbox_cloud_orgs_total gauge\n"
+                        "smortbox_cloud_orgs_total 3\n"
+                        "smortbox_cloud_requests_total 42\n"
+                    ).encode("utf-8")
                 self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", metrics_text)
                 return
 
@@ -250,6 +266,7 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                 (
                     "/v1/orgs",
                     "/v1/keys",
+                    "/v1/templates",
                     "/v1/agent-auth/claim",
                     "/v1/nodes",
                     "/v1/schedule",
@@ -324,6 +341,112 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
             if method == "DELETE" and path == "/v1/keys/key_2":
                 self._send_json(200, {"revoked": True, "key": {"id": "key_2", "revoked_at": "2026-12-28T21:00:00Z"}})
                 return
+            if method == "POST" and path == "/v1/keys/key_1/rotate":
+                self._send_json(
+                    200,
+                    {
+                        "rotated_from": "key_1",
+                        "key": {"id": "key_3", "name": "default-admin", "scopes": ["*"]},
+                        "plaintext": "sbk_rotated_fresh_999",
+                        "api_key": "sbk_rotated_fresh_999",
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/templates":
+                self._send_json(
+                    200,
+                    {
+                        "templates": [
+                            {
+                                "id": "tpl_1",
+                                "org_id": "org_1",
+                                "name": "python-ci",
+                                "description": "Python CI image",
+                                "image": "ci",
+                                "cpus": 2,
+                                "memory_mb": 2048,
+                                "disk_mb": 8192,
+                                "internet": True,
+                                "allow_hosts": [],
+                                "blood_browser": True,
+                                "env": {},
+                                "default_ports": [8000],
+                                "created_at": "2026-12-29T00:00:00Z",
+                                "updated_at": "2026-12-29T00:00:00Z",
+                            }
+                        ]
+                    },
+                )
+                return
+            if method == "POST" and path == "/v1/templates":
+                self._send_json(
+                    201,
+                    {
+                        "id": "tpl_2",
+                        "org_id": "org_1",
+                        "name": body["name"],
+                        "description": body.get("description", ""),
+                        "image": body.get("image"),
+                        "cpus": body.get("cpus", 1),
+                        "memory_mb": body.get("memory_mb", 512),
+                        "disk_mb": body.get("disk_mb", 4096),
+                        "internet": body.get("internet", True),
+                        "allow_hosts": body.get("allow_hosts", []),
+                        "blood_browser": body.get("blood_browser", False),
+                        "env": body.get("env", {}),
+                        "default_ports": body.get("default_ports", []),
+                        "created_at": "2026-12-29T00:00:00Z",
+                        "updated_at": "2026-12-29T00:00:00Z",
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/templates/tpl_1":
+                self._send_json(
+                    200,
+                    {
+                        "id": "tpl_1",
+                        "org_id": "org_1",
+                        "name": "python-ci",
+                        "description": "Python CI image",
+                        "image": "ci",
+                        "cpus": 2,
+                        "memory_mb": 2048,
+                        "disk_mb": 8192,
+                        "internet": True,
+                        "allow_hosts": [],
+                        "blood_browser": True,
+                        "env": {},
+                        "default_ports": [8000],
+                        "created_at": "2026-12-29T00:00:00Z",
+                        "updated_at": "2026-12-29T00:00:00Z",
+                    },
+                )
+                return
+            if method == "PATCH" and path == "/v1/templates/tpl_1":
+                self._send_json(
+                    200,
+                    {
+                        "id": "tpl_1",
+                        "org_id": "org_1",
+                        "name": body.get("name", "python-ci"),
+                        "description": body.get("description", "Python CI image"),
+                        "image": body.get("image") if "image" in body else "ci",
+                        "cpus": body.get("cpus", 2),
+                        "memory_mb": body.get("memory_mb", 2048),
+                        "disk_mb": body.get("disk_mb", 8192),
+                        "internet": body.get("internet", True),
+                        "allow_hosts": body.get("allow_hosts", []),
+                        "blood_browser": body.get("blood_browser", True),
+                        "env": body.get("env", {}),
+                        "default_ports": body.get("default_ports", [8000]),
+                        "created_at": "2026-12-29T00:00:00Z",
+                        "updated_at": "2026-12-29T00:05:00Z",
+                    },
+                )
+                return
+            if method == "DELETE" and path == "/v1/templates/tpl_1":
+                self._send_json(200, {"id": "tpl_1", "deleted": True})
+                return
             if method == "POST" and path == "/v1/agent-auth/claim":
                 self._send_json(
                     200,
@@ -369,6 +492,20 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
             if method == "GET" and path == "/v1/nodes":
                 self._send_json(200, {"nodes": [{"id": "node-us-1", "region": query.get("region", ["us-east-1"])[0], "status": "online"}]})
                 return
+            if method == "PATCH" and path == "/v1/nodes/node-us-1":
+                self._send_json(
+                    200,
+                    {
+                        "id": "node-us-1",
+                        "region": body.get("region", "us-east-1"),
+                        "status": body.get("status", "draining"),
+                        "effective_status": body.get("status", "draining"),
+                        "gpu_available": body.get("gpu_available", False),
+                        "tags": body.get("tags", []),
+                        "stale": False,
+                    },
+                )
+                return
             if method == "POST" and path == "/v1/schedule":
                 if body and body.get("cpus", 1) > 64:
                     self._send_json(
@@ -411,6 +548,35 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                         "running_machines": 1,
                     },
                 )
+                return
+            if method == "GET" and path == "/v1/usage/export":
+                fmt = query.get("format", ["csv"])[0]
+                if fmt == "json":
+                    self._send_json(
+                        200,
+                        {
+                            "org_id": "org_1",
+                            "count": 1,
+                            "total_cost_microdollars": 1800,
+                            "entries": [
+                                {
+                                    "id": "use_1",
+                                    "sandbox_id": "sbx_gw_1",
+                                    "metric": "compute_seconds",
+                                    "quantity": 60,
+                                    "unit_microdollars": 30,
+                                    "cost_microdollars": 1800,
+                                    "created_at": "2026-12-29T00:00:00Z",
+                                }
+                            ],
+                        },
+                    )
+                else:
+                    csv_bytes = (
+                        "id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at\r\n"
+                        "use_1,sbx_gw_1,compute_seconds,60,30,1800,2026-12-29T00:00:00Z\r\n"
+                    ).encode("utf-8")
+                    self._send_bytes(200, "text/csv; charset=utf-8", csv_bytes)
                 return
             if method == "POST" and path == "/v1/billing/credits":
                 self._send_json(
@@ -509,6 +675,70 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                         "node_id": "node-us-1",
                     },
                 )
+                return
+            if method == "GET" and path == "/v1/sandboxes/sbx_gw_1/stats":
+                self._send_json(
+                    200,
+                    {
+                        "id": "sbx_gw_1",
+                        "name": "gw-box",
+                        "state": "running",
+                        "image": "default",
+                        "cpus": 2,
+                        "memory_mb": 2048,
+                        "disk_mb": 4096,
+                        "internet": True,
+                        "uptime_seconds": 120,
+                        "expires_in_seconds": 1680,
+                        "auto_suspend_seconds": 300,
+                        "ports_count": 1,
+                        "allow_hosts_count": 0,
+                        "secrets_count": 0,
+                        "created_at": "2026-12-29T00:00:00Z",
+                        "expires_at": "2026-12-29T00:30:00Z",
+                        "processes_count": 2,
+                        "guest": {"reachable": True, "load_1m": 0.15, "mem_total_mb": 2048, "mem_available_mb": 1800},
+                    },
+                )
+                return
+            if method == "POST" and path == "/v1/sandboxes/sbx_gw_1/archive":
+                target_path = query.get("path", ["/workspace"])[0]
+                ct = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if ct == "application/x-tar":
+                    self._send_json(
+                        200,
+                        {
+                            "path": target_path,
+                            "files_written": 1,
+                            "bytes_written": len(raw_body),
+                            "paths": [f"{target_path.rstrip('/')}/from_tar.txt"],
+                        },
+                    )
+                else:
+                    files = (body or {}).get("files", [])
+                    self._send_json(
+                        200,
+                        {
+                            "path": target_path,
+                            "files_written": len(files),
+                            "bytes_written": sum(len(f.get("content_base64", "")) for f in files),
+                            "paths": [f"{target_path.rstrip('/')}/{f['path'].lstrip('/')}" for f in files],
+                        },
+                    )
+                return
+            if method == "GET" and path == "/v1/sandboxes/sbx_gw_1/archive":
+                target_path = query.get("path", ["/workspace"])[0]
+                fmt = query.get("format", ["tar"])[0]
+                if fmt == "json":
+                    self._send_json(
+                        200,
+                        {
+                            "path": target_path,
+                            "files": [{"path": "hello.txt", "size": 5, "content_base64": "aGVsbG8="}],
+                        },
+                    )
+                else:
+                    self._send_bytes(200, "application/x-tar", b"USTAR_MOCK_ARCHIVE_BYTES" + b"\x00" * 488)
                 return
             if method == "GET" and path == "/v1/browser/health":
                 self._send_json(200, {"status": "ok", "pool_configured": True, "pool_healthy": True, "version": "0.1.1"})
@@ -745,6 +975,105 @@ def _make_server() -> tuple[ThreadingHTTPServer, threading.Thread, str, list[_Re
                         "content": f"# Browsed {body.get('url', '')}",
                         "base64": None,
                         "bytes_len": 24,
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/threads/thr_1/checkpoints":
+                limit = int(query.get("limit", ["50"])[0])
+                cps = [
+                    {
+                        "id": "chk_1",
+                        "thread_id": "thr_1",
+                        "label": "before-refactor",
+                        "kind": "workspace_bundle",
+                        "ref_value": "{}",
+                        "files_count": 4,
+                        "created_at": "2026-12-29T00:00:00Z",
+                    },
+                    {
+                        "id": "chk_2",
+                        "thread_id": "thr_1",
+                        "label": "vm-snap",
+                        "kind": "vm_snapshot",
+                        "ref_value": "snap_vm_1",
+                        "files_count": 0,
+                        "created_at": "2026-12-29T00:01:00Z",
+                    },
+                ]
+                self._send_json(200, {"checkpoints": cps[:limit]})
+                return
+            if method == "POST" and path == "/v1/threads/thr_1/checkpoints":
+                self._send_json(
+                    201,
+                    {
+                        "id": "chk_new",
+                        "thread_id": "thr_1",
+                        "label": (body or {}).get("label") or "Checkpoint auto",
+                        "kind": "workspace_bundle",
+                        "ref_value": "{}",
+                        "files_count": 3,
+                        "created_at": "2026-12-29T00:02:00Z",
+                    },
+                )
+                return
+            if method == "POST" and path == "/v1/threads/thr_1/checkpoints/chk_1/restore":
+                self._send_json(
+                    200,
+                    {
+                        "restored": True,
+                        "checkpoint": {
+                            "id": "chk_1",
+                            "thread_id": "thr_1",
+                            "label": "before-refactor",
+                            "kind": "workspace_bundle",
+                            "ref_value": "{}",
+                            "files_count": 4,
+                            "created_at": "2026-12-29T00:00:00Z",
+                        },
+                        "files_restored": 4,
+                    },
+                )
+                return
+            if method == "POST" and path == "/v1/threads/thr_1/fork":
+                self._send_json(
+                    201,
+                    {
+                        "thread": {
+                            "id": "thr_fork_1",
+                            "title": (body or {}).get("title") or "Fork: Mock thread",
+                            "harness": (body or {}).get("harness") or "mock",
+                            "mode": "worktree",
+                            "state": "idle",
+                            "parent_thread_id": "thr_1",
+                        },
+                        "copied_events": 3,
+                        "forked_from": "thr_1",
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/threads/thr_1/files":
+                req_path = query.get("path", ["."])[0]
+                self._send_json(
+                    200,
+                    {
+                        "path": req_path,
+                        "entries": [
+                            {"name": "src", "path": "src", "is_dir": True, "size": 0},
+                            {"name": "README.md", "path": "README.md", "is_dir": False, "size": 42},
+                        ],
+                    },
+                )
+                return
+            if method == "GET" and path == "/v1/threads/thr_1/files/content":
+                req_path = query.get("path", [""])[0]
+                self._send_json(
+                    200,
+                    {
+                        "path": req_path,
+                        "content": "# Hello from workspace\n",
+                        "base64": None,
+                        "is_binary": False,
+                        "bytes_len": 23,
                     },
                 )
                 return
@@ -1363,16 +1692,16 @@ class TestPlatformSDKs(unittest.TestCase):
         self.assertTrue(sbx_pdf.startswith(b"%PDF-1.4"))
         self.assertFalse(sbx.browser_stop()["running"])
 
-    def test_mcp_38_tools_listing_and_dispatch(self) -> None:
+    def test_mcp_44_tools_listing_and_dispatch(self) -> None:
         server = Smortbox(self.base_url, "sbk_valid")
         listed = mcp_answer(server, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert listed is not None
         tools = listed["result"]["tools"]
         tool_names = [t["name"] for t in tools]
-        self.assertEqual(len(MCP_TOOLS), 38)
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(MCP_TOOLS), 44)
+        self.assertEqual(len(tools), 44)
 
-        wave3_and_4_tools = [
+        wave3_to_6_tools = [
             "smortbox_cloud_usage",
             "smortbox_cloud_ssh_token",
             "smortbox_cloud_audit_logs",
@@ -1389,8 +1718,14 @@ class TestPlatformSDKs(unittest.TestCase):
             "smortbox_browser_pdf",
             "smortbox_browser_links",
             "smortbox_browser_cdp_token",
+            "smortbox_cloud_templates",
+            "smortbox_cloud_create_template",
+            "smortbox_sandbox_stats",
+            "smortbox_runner_browse",
+            "smortbox_runner_checkpoint",
+            "smortbox_runner_fork_thread",
         ]
-        for name in wave3_and_4_tools:
+        for name in wave3_to_6_tools:
             self.assertIn(name, tool_names)
 
         # Without SMORTBOX_CLOUD_URL / SMORTBOX_RUNNER_URL, platform tools return clean MCP errors
@@ -1520,6 +1855,65 @@ class TestPlatformSDKs(unittest.TestCase):
 
             cdp_res = call_tool("smortbox_browser_cdp_token", {"sandbox_id": "sbx_sched_1", "ttl_seconds": 300})
             self.assertEqual(cdp_res["token"], "sbcdp_v1.payload.sig")
+
+            # All 6 Wave 6 MCP tools
+            tpl_list = call_tool("smortbox_cloud_templates", {})
+            self.assertEqual(tpl_list[0]["id"], "tpl_1")
+            tpl_one = call_tool("smortbox_cloud_templates", {"template_id": "tpl_1"})
+            self.assertEqual(tpl_one["name"], "python-ci")
+
+            tpl_created = call_tool(
+                "smortbox_cloud_create_template",
+                {
+                    "name": "agent-web",
+                    "image": "agent-browser",
+                    "cpus": 4,
+                    "memory_mb": 4096,
+                    "blood_browser": True,
+                    "default_ports": [3000],
+                },
+            )
+            self.assertEqual(tpl_created["id"], "tpl_2")
+            self.assertTrue(tpl_created["blood_browser"])
+
+            stats_cloud = call_tool("smortbox_sandbox_stats", {"sandbox_id": "sbx_gw_1"})
+            self.assertEqual(stats_cloud["processes_count"], 2)
+            self.assertTrue(stats_cloud["guest"]["reachable"])
+
+            browse_res = call_tool(
+                "smortbox_runner_browse",
+                {"thread_id": "thr_1", "op": "markdown", "url": "https://example.com", "selector": "main"},
+            )
+            self.assertTrue(browse_res["ok"])
+            self.assertEqual(browse_res["op"], "markdown")
+
+            cp_created = call_tool("smortbox_runner_checkpoint", {"thread_id": "thr_1", "action": "create", "label": "mcp-cp"})
+            self.assertEqual(cp_created["id"], "chk_new")
+            self.assertEqual(cp_created["label"], "mcp-cp")
+
+            cp_listed = call_tool("smortbox_runner_checkpoint", {"thread_id": "thr_1", "action": "list", "limit": 1})
+            self.assertEqual(len(cp_listed), 1)
+            self.assertEqual(cp_listed[0]["id"], "chk_1")
+
+            cp_restored = call_tool(
+                "smortbox_runner_checkpoint",
+                {"thread_id": "thr_1", "action": "restore", "checkpoint_id": "chk_1"},
+            )
+            self.assertTrue(cp_restored["restored"])
+            self.assertEqual(cp_restored["files_restored"], 4)
+
+            forked = call_tool(
+                "smortbox_runner_fork_thread",
+                {"thread_id": "thr_1", "title": "Branch B", "harness": "codex", "up_to_event_id": 5},
+            )
+            self.assertEqual(forked["thread"]["id"], "thr_fork_1")
+            self.assertEqual(forked["forked_from"], "thr_1")
+
+        # smortbox_sandbox_stats also works directly against Smortbox node when SMORTBOX_CLOUD_URL is unset
+        with mock.patch.dict(os.environ, {"SMORTBOX_CLOUD_URL": ""}, clear=False):
+            stats_direct = call_tool("smortbox_sandbox_stats", {"sandbox_id": "sbx_gw_1"})
+            self.assertEqual(stats_direct["id"], "sbx_gw_1")
+            self.assertEqual(stats_direct["ports_count"], 1)
 
     def test_wave5_cloud_and_runner_extensions(self) -> None:
         self.assertIs(SmortboxCloud, CloudClient)
@@ -1667,6 +2061,173 @@ class TestPlatformSDKs(unittest.TestCase):
         self.assertEqual(runs[0]["id"], "arun_1")
         self.assertEqual(self.recorded[-1].path, "/v1/automations/auto_1/runs")
         self.assertEqual(self.recorded[-1].query["limit"], ["1"])
+
+    def test_wave6_sandbox_cloud_and_runner_methods(self) -> None:
+        # --- Sandbox Wave 6: stats, archive_upload (tar & json), archive_download (tar & json) ---
+        sbx = Smortbox(self.base_url, "sbk_valid").get("sbx_gw_1")
+
+        stats = sbx.stats()
+        self.assertEqual(stats["id"], "sbx_gw_1")
+        self.assertEqual(stats["processes_count"], 2)
+        self.assertEqual(stats["ports_count"], 1)
+        self.assertEqual((self.recorded[-1].method, self.recorded[-1].path), ("GET", "/v1/sandboxes/sbx_gw_1/stats"))
+
+        tar_payload = b"USTAR_BYTES" + b"\x00" * 501
+        up_tar = sbx.archive_upload(tar_payload, path="/work/app")
+        self.assertEqual(up_tar["path"], "/work/app")
+        self.assertEqual(up_tar["bytes_written"], len(tar_payload))
+        last_tar = self.recorded[-1]
+        self.assertEqual((last_tar.method, last_tar.path), ("POST", "/v1/sandboxes/sbx_gw_1/archive"))
+        self.assertEqual(last_tar.query["path"], ["/work/app"])
+        self.assertEqual(last_tar.headers.get("content-type"), "application/x-tar")
+
+        up_list = sbx.archive_upload([{"path": "hello.txt", "content_base64": "aGVsbG8="}], path="/workspace")
+        self.assertEqual(up_list["files_written"], 1)
+        last_list = self.recorded[-1]
+        self.assertEqual(last_list.headers.get("content-type"), "application/json")
+        self.assertEqual(last_list.body, {"files": [{"path": "hello.txt", "content_base64": "aGVsbG8="}]})
+
+        up_dict = sbx.archive_upload({"a.txt": "hi"})
+        self.assertEqual(up_dict["files_written"], 1)
+        self.assertEqual(self.recorded[-1].body, {"files": [{"path": "a.txt", "content_base64": "aGk="}]})
+
+        dl_tar = sbx.archive_download(path="/workspace", format="tar")
+        self.assertIsInstance(dl_tar, bytes)
+        assert isinstance(dl_tar, bytes)
+        self.assertTrue(dl_tar.startswith(b"USTAR_MOCK"))
+        self.assertEqual(self.recorded[-1].query, {"path": ["/workspace"], "format": ["tar"]})
+
+        dl_json = sbx.archive_download(path="/workspace", format="json")
+        self.assertIsInstance(dl_json, dict)
+        assert isinstance(dl_json, dict)
+        self.assertEqual(dl_json["files"][0]["path"], "hello.txt")
+        self.assertEqual(self.recorded[-1].query, {"path": ["/workspace"], "format": ["json"]})
+
+        # --- CloudClient Wave 6: templates CRUD, update_node, rotate_key, usage_export, sandbox stats/archive ---
+        cloud = CloudClient(self.base_url, "sbk_valid", node_token="node_tok_valid")
+
+        self.assertEqual(cloud.templates()[0]["id"], "tpl_1")
+        created_tpl = cloud.create_template(
+            name="gpu-dev",
+            image="default",
+            cpus=4,
+            memory_mb=8192,
+            blood_browser=True,
+            default_ports=[8080],
+        )
+        self.assertEqual(created_tpl["id"], "tpl_2")
+        self.assertEqual(created_tpl["name"], "gpu-dev")
+        self.assertEqual(self.recorded[-1].method, "POST")
+
+        self.assertEqual(cloud.get_template("tpl_1")["name"], "python-ci")
+        patched_tpl = cloud.update_template("tpl_1", cpus=8, image=None)
+        self.assertEqual(patched_tpl["cpus"], 8)
+        self.assertIsNone(patched_tpl["image"])
+        self.assertEqual((self.recorded[-1].method, self.recorded[-1].path), ("PATCH", "/v1/templates/tpl_1"))
+        self.assertIn("image", self.recorded[-1].body)
+        self.assertIsNone(self.recorded[-1].body["image"])
+        self.assertTrue(cloud.delete_template("tpl_1")["deleted"])
+
+        drained = cloud.update_node(
+            "node-us-1",
+            status="draining",
+            region="us-west-2",
+            gpu_available=True,
+            tags=["canary", "nvme"],
+        )
+        self.assertEqual(drained["status"], "draining")
+        self.assertEqual(drained["region"], "us-west-2")
+        self.assertTrue(drained["gpu_available"])
+        self.assertEqual((self.recorded[-1].method, self.recorded[-1].path), ("PATCH", "/v1/nodes/node-us-1"))
+
+        anon = CloudClient(self.base_url, "")
+        drained_tok = anon.update_node("node-us-1", status="healthy", node_token="node_tok_valid")
+        self.assertEqual(drained_tok["status"], "healthy")
+        self.assertEqual(self.recorded[-1].headers.get("x-node-token"), "node_tok_valid")
+        self.assertIsNone(self.recorded[-1].headers.get("x-api-key"))
+
+        rotated = cloud.rotate_key("key_1")
+        self.assertEqual(rotated["rotated_from"], "key_1")
+        self.assertEqual(rotated["api_key"], "sbk_rotated_fresh_999")
+        self.assertEqual((self.recorded[-1].method, self.recorded[-1].path), ("POST", "/v1/keys/key_1/rotate"))
+
+        usage_csv = cloud.usage_export(format="csv")
+        self.assertIsInstance(usage_csv, str)
+        assert isinstance(usage_csv, str)
+        self.assertIn("id,sandbox_id,metric", usage_csv)
+        self.assertEqual(self.recorded[-1].query["format"], ["csv"])
+
+        usage_json = cloud.usage_export(format="json")
+        self.assertIsInstance(usage_json, dict)
+        assert isinstance(usage_json, dict)
+        self.assertEqual(usage_json["count"], 1)
+        self.assertEqual(usage_json["total_cost_microdollars"], 1800)
+
+        gw_stats = cloud.sandbox_stats("sbx_gw_1")
+        self.assertEqual(gw_stats["cpus"], 2)
+        gw_up_tar = cloud.sandbox_archive_upload("sbx_gw_1", bytearray(tar_payload), path="/workspace")
+        self.assertEqual(gw_up_tar["bytes_written"], len(tar_payload))
+        self.assertEqual(self.recorded[-1].headers.get("content-type"), "application/x-tar")
+        gw_up_json = cloud.sandbox_archive_upload(
+            "sbx_gw_1",
+            {"files": [{"path": "note.txt", "content": "hello"}]},
+            path="/workspace",
+        )
+        self.assertEqual(gw_up_json["files_written"], 1)
+        self.assertEqual(self.recorded[-1].headers.get("content-type"), "application/json")
+        gw_dl_tar = cloud.sandbox_archive_download("sbx_gw_1", path="/workspace", format="tar")
+        self.assertIsInstance(gw_dl_tar, bytes)
+        gw_dl_json = cloud.sandbox_archive_download("sbx_gw_1", path="/workspace", format="json")
+        self.assertIsInstance(gw_dl_json, dict)
+        assert isinstance(gw_dl_json, dict)
+        self.assertEqual(gw_dl_json["files"][0]["path"], "hello.txt")
+
+        # --- RunnerClient Wave 6: checkpoints, restore, fork_thread, files, file_content, metrics ---
+        runner = RunnerClient(self.base_url, "sbk_valid")
+
+        cps = runner.checkpoints("thr_1", limit=1)
+        self.assertEqual(len(cps), 1)
+        self.assertEqual(cps[0]["id"], "chk_1")
+        self.assertEqual(self.recorded[-1].query["limit"], ["1"])
+
+        cp_new = runner.create_checkpoint("thr_1", label="pre-migration")
+        self.assertEqual(cp_new["id"], "chk_new")
+        self.assertEqual(cp_new["label"], "pre-migration")
+        self.assertEqual((self.recorded[-1].method, self.recorded[-1].path), ("POST", "/v1/threads/thr_1/checkpoints"))
+
+        restored = runner.restore_checkpoint("thr_1", "chk_1")
+        self.assertTrue(restored["restored"])
+        self.assertEqual(restored["files_restored"], 4)
+        self.assertEqual(
+            (self.recorded[-1].method, self.recorded[-1].path),
+            ("POST", "/v1/threads/thr_1/checkpoints/chk_1/restore"),
+        )
+
+        forked = runner.fork_thread("thr_1", title="Alt Plan", harness="claude_code", up_to_event_id=3)
+        self.assertEqual(forked["thread"]["id"], "thr_fork_1")
+        self.assertEqual(forked["forked_from"], "thr_1")
+        self.assertEqual(
+            self.recorded[-1].body,
+            {"title": "Alt Plan", "harness": "claude_code", "up_to_event_id": 3},
+        )
+
+        listed_files = runner.files("thr_1", path="src")
+        self.assertEqual(listed_files["path"], "src")
+        self.assertEqual(len(listed_files["entries"]), 2)
+        self.assertEqual(self.recorded[-1].query["path"], ["src"])
+
+        content = runner.file_content("thr_1", "README.md")
+        self.assertEqual(content["path"], "README.md")
+        self.assertIn("Hello from workspace", content["content"])
+        self.assertFalse(content["is_binary"])
+
+        runner_metrics = runner.metrics(token="run_tok_valid")
+        self.assertIn("smortbox_runner_checkpoints_total 5", runner_metrics)
+        self.assertEqual(self.recorded[-1].headers.get("x-runner-token"), "run_tok_valid")
+        self.assertEqual(self.recorded[-1].headers.get("authorization"), "Bearer run_tok_valid")
+
+        runner_metrics_default = runner.metrics()
+        self.assertIn("smortbox_cloud_orgs_total 3", runner_metrics_default)
 
 
 if __name__ == "__main__":

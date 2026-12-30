@@ -3097,7 +3097,11 @@ fn merge_template_defaults(
     if is_unset(&merged, "internet") {
         merged.insert("internet".into(), Value::Bool(tpl.internet));
     }
-    if is_unset(&merged, "allow_hosts") && !tpl.allow_hosts.is_empty() {
+    let internet_enabled = merged
+        .get("internet")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_unset(&merged, "allow_hosts") && !internet_enabled && !tpl.allow_hosts.is_empty() {
         merged.insert("allow_hosts".into(), json!(tpl.allow_hosts));
     }
     if is_unset(&merged, "blood_browser") {
@@ -3246,11 +3250,18 @@ async fn create_sandbox(
     )?;
     state.store.index_sandbox(&idx)?;
     enrich_sandbox_json(&mut response_json, &decision.node_id, &decision.region, &auth.org_id);
-    if let Some(tpl) = template.as_ref()
-        && let Some(obj) = response_json.as_object_mut()
-    {
-        obj.entry("template_id".to_owned())
-            .or_insert_with(|| Value::String(tpl.id.clone()));
+    if let Some(obj) = response_json.as_object_mut() {
+        if let Some(tpl) = template.as_ref() {
+            obj.entry("template_id".to_owned())
+                .or_insert_with(|| Value::String(tpl.id.clone()));
+        }
+        for key in ["disk_mb", "auto_suspend_seconds", "blood_browser", "env"] {
+            if let Some(val) = effective_obj.get(key)
+                && !val.is_null()
+            {
+                obj.entry(key.to_owned()).or_insert_with(|| val.clone());
+            }
+        }
     }
 
     let created_meta = json!({

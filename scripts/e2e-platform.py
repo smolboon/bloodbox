@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import shutil
@@ -19,7 +21,9 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -256,6 +260,196 @@ class RawWebSocket:
                 pass
 
 
+class RawSseClient:
+    """Zero-dependency pure-stdlib HTTP/1.1 Server-Sent Events reader over TCP (supports chunked framing)."""
+
+    def __init__(self, host: str, port: int, path: str, *, headers: dict[str, str] | None = None) -> None:
+        self._host = host
+        self._port = port
+        self._path = path
+        self._headers = headers or {}
+        self._sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._connected = threading.Event()
+        self._event_arrived = threading.Event()
+        self._lock = threading.Lock()
+        self.status: int = 0
+        self.resp_headers: dict[str, str] = {}
+        self.comments: list[str] = []
+        self.events: list[tuple[str | None, str]] = []
+        self.error: Exception | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self, *, timeout: float = 5.0) -> None:
+        sock = socket.create_connection((self._host, self._port), timeout=timeout)
+        sock.settimeout(timeout)
+        req_lines = [
+            f"GET {self._path} HTTP/1.1",
+            f"Host: {self._host}:{self._port}",
+            "Accept: text/event-stream",
+            "Connection: close",
+        ]
+        for k, v in self._headers.items():
+            req_lines.append(f"{k}: {v}")
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8"))
+
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise RuntimeError("EOF before SSE response headers completed")
+            raw.extend(chunk)
+        sep = raw.index(b"\r\n\r\n")
+        head = bytes(raw[:sep]).decode("latin-1")
+        leftover = bytes(raw[sep + 4 :])
+        lines = head.split("\r\n")
+        self.status = int(lines[0].split(" ", 2)[1])
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                self.resp_headers[k.strip().lower()] = v.strip()
+        if self.status != 200:
+            sock.close()
+            raise RuntimeError(f"SSE endpoint {self._path} returned HTTP {self.status}: {leftover!r}")
+
+        self._sock = sock
+        self._sock.settimeout(0.2)
+        chunked = "chunked" in self.resp_headers.get("transfer-encoding", "").lower()
+        self._thread = threading.Thread(
+            target=self._read_loop,
+            args=(leftover, chunked),
+            daemon=True,
+        )
+        self._thread.start()
+        if not self._connected.wait(timeout=timeout):
+            self.close()
+            raise RuntimeError(
+                f"timed out waiting for ': connected' frame on {self._path} (err={self.error!r})"
+            )
+
+    def _emit_sse_text(self, text_buf: bytearray, current_event: list[str | None], data_lines: list[str]) -> None:
+        while b"\n" in text_buf:
+            idx = text_buf.index(b"\n")
+            line = bytes(text_buf[:idx]).rstrip(b"\r").decode("utf-8", errors="replace")
+            del text_buf[: idx + 1]
+            if line == "":
+                if data_lines:
+                    payload = "\n".join(data_lines)
+                    ev_name = current_event[0]
+                    with self._lock:
+                        self.events.append((ev_name, payload))
+                    self._event_arrived.set()
+                    data_lines.clear()
+                current_event[0] = None
+            elif line.startswith(":"):
+                comment = line[1:].strip()
+                with self._lock:
+                    self.comments.append(comment)
+                if "connected" in comment:
+                    self._connected.set()
+            elif line.startswith("event:"):
+                current_event[0] = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].lstrip(" "))
+
+    def _read_loop(self, leftover: bytes, chunked: bool) -> None:
+        assert self._sock is not None
+        raw_buf = bytearray(leftover)
+        text_buf = bytearray()
+        current_event: list[str | None] = [None]
+        data_lines: list[str] = []
+        chunk_remaining: int | None = None
+
+        def drain_raw() -> bool:
+            nonlocal chunk_remaining
+            if not chunked:
+                if raw_buf:
+                    text_buf.extend(raw_buf)
+                    raw_buf.clear()
+                return True
+            while True:
+                if chunk_remaining is None:
+                    crlf = raw_buf.find(b"\r\n")
+                    if crlf < 0:
+                        return True
+                    size_line = bytes(raw_buf[:crlf]).split(b";", 1)[0].strip()
+                    del raw_buf[: crlf + 2]
+                    if not size_line:
+                        continue
+                    size = int(size_line, 16)
+                    if size == 0:
+                        return False
+                    chunk_remaining = size
+                if len(raw_buf) < chunk_remaining + 2:
+                    if chunk_remaining > 0 and raw_buf:
+                        take = min(len(raw_buf), chunk_remaining)
+                        text_buf.extend(raw_buf[:take])
+                        del raw_buf[:take]
+                        chunk_remaining -= take
+                    return True
+                if chunk_remaining > 0:
+                    text_buf.extend(raw_buf[:chunk_remaining])
+                    del raw_buf[:chunk_remaining]
+                    chunk_remaining = 0
+                if raw_buf[:2] == b"\r\n":
+                    del raw_buf[:2]
+                    chunk_remaining = None
+
+        try:
+            keep_going = drain_raw()
+            self._emit_sse_text(text_buf, current_event, data_lines)
+            while keep_going and not self._stop.is_set():
+                try:
+                    data = self._sock.recv(4096)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                raw_buf.extend(data)
+                keep_going = drain_raw()
+                self._emit_sse_text(text_buf, current_event, data_lines)
+        except OSError as exc:
+            if not self._stop.is_set():
+                self.error = exc
+        except Exception as exc:
+            self.error = exc
+
+    def wait_for_events(self, predicate: object, *, timeout: float = 5.0) -> list[tuple[str | None, str]]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                snap = list(self.events)
+            if callable(predicate) and predicate(snap):
+                return snap
+            self._event_arrived.clear()
+            self._event_arrived.wait(timeout=min(0.25, max(0.01, deadline - time.monotonic())))
+        with self._lock:
+            return list(self.events)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def build_ustar_archive(files: dict[str, bytes]) -> bytes:
+    """Builds an in-memory POSIX USTAR .tar archive using Python stdlib tarfile."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for rel_path, content in files.items():
+            info = tarfile.TarInfo(name=rel_path)
+            info.size = len(content)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
 def main() -> None:
     cloud_bin = Path(os.environ.get("SMORTBOX_CLOUD_BIN", "/tmp/smortbox-cloud-target/debug/smortbox-cloud"))
     node_bin = Path(os.environ.get("SMORTBOX_NODE_BIN", str(ROOT / "rust/target/debug/smortbox")))
@@ -337,7 +531,7 @@ def main() -> None:
             "SMORTBOX_DB": str(work / "node.db"),
             "SMORTBOX_BACKEND": "fake",
             "SMORTBOX_MIN_FREE_MEMORY_MB": "0",
-            "SMORTBOX_MAX_SANDBOXES": "20",
+            "SMORTBOX_MAX_SANDBOXES": "32",
             "SMORTBOX_CLOUD_URL": f"http://127.0.0.1:{CLOUD_PORT}",
             "SMORTBOX_NODE_TOKEN": NODE_TOKEN,
             "SMORTBOX_NODE_ID": "node-local-e2e",
@@ -650,6 +844,288 @@ def main() -> None:
         assert usage["org_id"] == org_id, usage
         print("ok  agent self-signup claim flow + scoped sbk_ key verified")
 
+        # Wave 6A: Pure-Rust USTAR .tar + JSON Workspace Archive & Live Sandbox /stats (cloud -> node)
+        w6_files = {
+            "src/app.py": b"def greet() -> str:\n    return 'hello-from-wave6-ustar'\n",
+            "README.md": b"# Wave 6 Workspace\nSynced via pure-Rust USTAR archive.\n",
+        }
+        w6_tar_bytes = build_ustar_archive(w6_files)
+        arc_up_status, _, arc_up_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/archive?path=/workspace",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/x-tar",
+            },
+            body=w6_tar_bytes,
+        )
+        assert arc_up_status == 200, (arc_up_status, arc_up_body)
+        arc_up = json.loads(arc_up_body.decode("utf-8"))
+        assert arc_up.get("files_written", 0) >= 2, arc_up
+        assert arc_up.get("bytes_written") == sum(len(v) for v in w6_files.values()), arc_up
+
+        # Download back as application/x-tar and verify exact byte parity
+        arc_tar_status, arc_tar_hdrs, arc_tar_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/archive?path=/workspace",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/x-tar",
+            },
+        )
+        assert arc_tar_status == 200, (arc_tar_status, arc_tar_body[:200])
+        assert "application/x-tar" in arc_tar_hdrs.get("content-type", ""), arc_tar_hdrs
+        downloaded_tar_files: dict[str, bytes] = {}
+        with tarfile.open(fileobj=io.BytesIO(arc_tar_body), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.isfile():
+                    extracted = tf.extractfile(member)
+                    assert extracted is not None
+                    downloaded_tar_files[member.name.lstrip("./")] = extracted.read()
+        for rel_path, expected_bytes in w6_files.items():
+            assert downloaded_tar_files.get(rel_path) == expected_bytes, (
+                rel_path,
+                downloaded_tar_files,
+            )
+
+        # Download back as ?format=json and verify exact byte parity
+        arc_json_status, _, arc_json_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/archive?path=/workspace&format=json",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert arc_json_status == 200, (arc_json_status, arc_json_body)
+        arc_json = json.loads(arc_json_body.decode("utf-8"))
+        assert arc_json.get("path") == "/workspace", arc_json
+        downloaded_json_files = {
+            f["path"].lstrip("./"): base64.b64decode(f["content_base64"])
+            for f in arc_json.get("files", [])
+        }
+        for rel_path, expected_bytes in w6_files.items():
+            assert downloaded_json_files.get(rel_path) == expected_bytes, (
+                rel_path,
+                downloaded_json_files,
+            )
+
+        # Live sandbox /stats through smortbox-cloud -> smortbox-node
+        stats_status, _, stats_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{sb_id}/stats",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert stats_status == 200, (stats_status, stats_body)
+        sb_stats = json.loads(stats_body.decode("utf-8"))
+        assert sb_stats.get("id") == sb_id, sb_stats
+        assert sb_stats.get("cpus") == 2 and sb_stats.get("memory_mb") == 512, sb_stats
+        assert sb_stats.get("state") == "running", sb_stats
+        assert isinstance(sb_stats.get("uptime_seconds"), int) and sb_stats["uptime_seconds"] >= 0, sb_stats
+        assert isinstance(sb_stats.get("ports_count"), int) and sb_stats["ports_count"] >= 0, sb_stats
+        print("ok  Wave 6 pure-Rust USTAR .tar + JSON workspace archive & live sandbox /stats verified")
+
+        # Wave 6B: Org Templates, Live SSE /v1/events (Cloud + Node), Fleet PATCH /v1/nodes/{id}, Key Rotation & Usage CSV/JSON Export
+        node_sse = RawSseClient("127.0.0.1", NODE_PORT, "/v1/events", headers={"X-API-Key": NODE_API_KEY})
+        try:
+            node_sse.start(timeout=5.0)
+            assert "text/event-stream" in node_sse.resp_headers.get("content-type", ""), node_sse.resp_headers
+            assert any("connected" in c for c in node_sse.comments), node_sse.comments
+        finally:
+            node_sse.close()
+
+        cloud_sse = RawSseClient(
+            "127.0.0.1",
+            CLOUD_PORT,
+            "/v1/events",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        try:
+            cloud_sse.start(timeout=5.0)
+            assert "text/event-stream" in cloud_sse.resp_headers.get("content-type", ""), cloud_sse.resp_headers
+
+            # 1. Org template create -> launch sandbox inheriting template -> delete sandbox + template
+            tpl_status, _, tpl_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/templates",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({
+                    "name": "browser-dev",
+                    "description": "Wave 6 E2E browser-dev template",
+                    "cpus": 2,
+                    "memory_mb": 512,
+                    "blood_browser": True,
+                }).encode("utf-8"),
+            )
+            assert tpl_status == 201, (tpl_status, tpl_body)
+            tpl = json.loads(tpl_body.decode("utf-8"))
+            tpl_id = tpl["id"]
+            assert tpl["name"] == "browser-dev" and tpl["cpus"] == 2 and tpl["memory_mb"] == 512, tpl
+            assert tpl["blood_browser"] is True, tpl
+
+            tpl_sb_status, _, tpl_sb_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({
+                    "name": "from-tpl-e2e",
+                    "template_id": tpl_id,
+                    "region": "us-east",
+                }).encode("utf-8"),
+            )
+            assert tpl_sb_status == 201, (tpl_sb_status, tpl_sb_body)
+            tpl_sb = json.loads(tpl_sb_body.decode("utf-8"))
+            assert tpl_sb.get("cpus") == 2 and tpl_sb.get("memory_mb") == 512, tpl_sb
+            assert tpl_sb.get("template_id") == tpl_id, tpl_sb
+
+            tpl_sb_id = tpl_sb["id"]
+            del_sb_status, _, del_sb_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/sandboxes/{tpl_sb_id}",
+                method="DELETE",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "X-Confirm-Delete": tpl_sb_id,
+                },
+            )
+            assert del_sb_status in (200, 204), (del_sb_status, del_sb_body)
+
+            del_tpl_status, _, del_tpl_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/templates/{tpl_id}",
+                method="DELETE",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            assert del_tpl_status == 200, (del_tpl_status, del_tpl_body)
+            assert json.loads(del_tpl_body.decode("utf-8")).get("deleted") is True
+
+            # 2. Fleet PATCH /v1/nodes/{id} (drain -> verify -> restore online)
+            drain_status, _, drain_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/nodes/node-local-e2e",
+                method="PATCH",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"status": "draining", "tags": ["wave6-e2e"]}).encode("utf-8"),
+            )
+            assert drain_status == 200, (drain_status, drain_body)
+            drained_node = json.loads(drain_body.decode("utf-8"))
+            assert drained_node.get("status") == "draining" and drained_node.get("effective_status") == "draining", drained_node
+
+            undrain_status, _, undrain_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/nodes/node-local-e2e",
+                method="PATCH",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"status": "online"}).encode("utf-8"),
+            )
+            assert undrain_status == 200, (undrain_status, undrain_body)
+            online_node = json.loads(undrain_body.decode("utf-8"))
+            assert online_node.get("status") == "online" and online_node.get("effective_status") == "healthy", online_node
+
+            # 3. Mint secondary key -> rotate -> old plaintext gets 401, new plaintext gets 200 on /v1/usage
+            mk_status, _, mk_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/keys",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({
+                    "name": "wave6-rotatable-key",
+                    "scopes": ["billing:read", "machines:read"],
+                }).encode("utf-8"),
+            )
+            assert mk_status == 201, (mk_status, mk_body)
+            sec_created = json.loads(mk_body.decode("utf-8"))
+            sec_key_id = sec_created["key"]["id"]
+            old_plaintext = sec_created["api_key"]
+
+            pre_rot_status, _, _ = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/usage",
+                headers={"Authorization": f"Bearer {old_plaintext}"},
+            )
+            assert pre_rot_status == 200, pre_rot_status
+
+            rot_status, _, rot_body = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/keys/{sec_key_id}/rotate",
+                method="POST",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            assert rot_status == 200, (rot_status, rot_body)
+            rotated = json.loads(rot_body.decode("utf-8"))
+            new_plaintext = rotated["plaintext"]
+            assert rotated.get("rotated_from") == sec_key_id and new_plaintext != old_plaintext, rotated
+
+            old_after_status, _, _ = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/usage",
+                headers={"Authorization": f"Bearer {old_plaintext}"},
+            )
+            assert old_after_status == 401, f"expected 401 for rotated-out key, got {old_after_status}"
+
+            new_after_status, _, _ = http_request(
+                opener,
+                f"http://127.0.0.1:{CLOUD_PORT}/v1/usage",
+                headers={"Authorization": f"Bearer {new_plaintext}"},
+            )
+            assert new_after_status == 200, f"expected 200 for newly rotated key, got {new_after_status}"
+
+            # 4. Assert real-time org-scoped SSE data: frames arrived on Cloud /v1/events
+            def _has_w6_events(ev_list: list[tuple[str | None, str]]) -> bool:
+                names = {name for name, _ in ev_list}
+                return "template.created" in names and "api_key.rotated" in names
+
+            received_sse = cloud_sse.wait_for_events(_has_w6_events, timeout=5.0)
+            received_names = {name for name, _ in received_sse}
+            assert "template.created" in received_names and "api_key.rotated" in received_names, received_sse
+            for _, data_str in received_sse:
+                parsed_ev = json.loads(data_str)
+                assert parsed_ev.get("org_id") == org_id, parsed_ev
+        finally:
+            cloud_sse.close()
+
+        # 5. Usage CSV & JSON export parity (GET /v1/usage/export?format=csv & ?format=json)
+        csv_status, csv_hdrs, csv_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/usage/export?format=csv",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert csv_status == 200, (csv_status, csv_body)
+        assert "text/csv" in csv_hdrs.get("content-type", ""), csv_hdrs
+        csv_text = csv_body.decode("utf-8")
+        csv_lines = [ln.rstrip("\r") for ln in csv_text.splitlines() if ln.strip()]
+        assert csv_lines[0] == "id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at", csv_lines[:2]
+        csv_rows = list(csv.DictReader(io.StringIO(csv_text)))
+
+        ujson_status, _, ujson_body = http_request(
+            opener,
+            f"http://127.0.0.1:{CLOUD_PORT}/v1/usage/export?format=json",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert ujson_status == 200, (ujson_status, ujson_body)
+        ujson = json.loads(ujson_body.decode("utf-8"))
+        assert ujson.get("org_id") == org_id and ujson.get("count") == len(ujson.get("entries", [])), ujson
+        assert len(csv_rows) == len(ujson["entries"]) and len(csv_rows) >= 1, (csv_rows, ujson)
+        for row, entry in zip(csv_rows, ujson["entries"]):
+            assert row["id"] == entry["id"] and row["metric"] == entry["metric"], (row, entry)
+            assert int(row["cost_microdollars"]) == entry["cost_microdollars"], (row, entry)
+        print("ok  Wave 6 Cloud templates, fleet PATCH drain/restore, live SSE /v1/events (cloud+node), key rotation & usage CSV/JSON export verified")
+
         # 5. Exercise smortbox-runner wired live to smortbox-node
         runner = RunnerClient(url=f"http://127.0.0.1:{RUNNER_PORT}")
         thread = runner.create_thread(title="Live Cloud Agent", harness="mock", mode="cloud")
@@ -839,6 +1315,171 @@ def main() -> None:
         assert latest_run.get("status") in ("ok", "succeeded"), latest_run
         assert latest_run.get("error") is None and latest_run.get("thread_id"), latest_run
         print("ok  smortbox-runner Wave 5 live browse (runner->cloud->node), patch/archive, search, export & automation runs verified")
+
+        # Wave 6C: Runner Local+Cloud Checkpoints & Restore, First-Class Cloud Thread Fork, Unified File Browser & /metrics
+        # 1. Local thread checkpoint + instant rollback
+        ckpt_ws = work / "wave6-local-ckpt-ws"
+        ckpt_ws.mkdir()
+        (ckpt_ws / "src").mkdir()
+        (ckpt_ws / "keep.txt").write_text("v1-original-content\n", encoding="utf-8")
+        (ckpt_ws / "src" / "config.json").write_text('{"version": 1}\n', encoding="utf-8")
+
+        lc_status, _, lc_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({
+                "title": "Wave6 Local Checkpoints",
+                "harness": "mock",
+                "mode": "local",
+                "workspace_path": str(ckpt_ws),
+            }).encode("utf-8"),
+        )
+        assert lc_status == 201, (lc_status, lc_body)
+        lc_tid = json.loads(lc_body.decode("utf-8"))["id"]
+
+        lckpt_status, _, lckpt_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{lc_tid}/checkpoints",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"label": "local-v1"}).encode("utf-8"),
+        )
+        assert lckpt_status == 201, (lckpt_status, lckpt_body)
+        lckpt = json.loads(lckpt_body.decode("utf-8"))
+        assert lckpt.get("kind") == "workspace_bundle" and lckpt.get("files_count", 0) >= 2, lckpt
+
+        # Mutate existing file and add an extra file, then restore
+        (ckpt_ws / "keep.txt").write_text("v2-mutated-content\n", encoding="utf-8")
+        (ckpt_ws / "extra_untracked.txt").write_text("should-be-removed\n", encoding="utf-8")
+
+        lrest_status, _, lrest_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{lc_tid}/checkpoints/{lckpt['id']}/restore",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+        )
+        assert lrest_status == 200, (lrest_status, lrest_body)
+        lrest = json.loads(lrest_body.decode("utf-8"))
+        assert lrest.get("restored") is True and lrest.get("files_restored", 0) >= 2, lrest
+        assert (ckpt_ws / "keep.txt").read_text(encoding="utf-8") == "v1-original-content\n"
+        assert (ckpt_ws / "src" / "config.json").read_text(encoding="utf-8") == '{"version": 1}\n'
+        assert not (ckpt_ws / "extra_untracked.txt").exists(), "extra file must be removed on checkpoint rollback"
+
+        # 2. Cloud-backed thread vm_snapshot checkpoint, list, restore & first-class thread fork (runner -> cloud -> node)
+        w5_sb_id = w5_thread["sandbox_id"]
+        gw_w5_sb = gw_sdk.get(w5_sb_id)
+        gw_w5_sb.write("/work/cloud-state.txt", "cloud-v1-snapshot\n")
+
+        cckpt_status, _, cckpt_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/checkpoints",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"label": "cloud-vm-snap-1"}).encode("utf-8"),
+        )
+        assert cckpt_status == 201, (cckpt_status, cckpt_body)
+        cckpt = json.loads(cckpt_body.decode("utf-8"))
+        assert cckpt.get("kind") == "vm_snapshot" and cckpt.get("ref_value"), cckpt
+
+        clist_status, _, clist_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/checkpoints",
+        )
+        assert clist_status == 200, (clist_status, clist_body)
+        cckpts = json.loads(clist_body.decode("utf-8")).get("checkpoints", [])
+        assert any(c.get("id") == cckpt["id"] for c in cckpts), cckpts
+
+        # Mutate file inside cloud sandbox, then restore vm_snapshot checkpoint and verify rollback
+        gw_w5_sb.write("/work/cloud-state.txt", "cloud-v2-dirty\n")
+        crest_status, _, crest_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/checkpoints/{cckpt['id']}/restore",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+        )
+        assert crest_status == 200, (crest_status, crest_body)
+        crest = json.loads(crest_body.decode("utf-8"))
+        assert crest.get("restored") is True and crest.get("checkpoint", {}).get("id") == cckpt["id"], crest
+
+        # First-class cloud thread fork (bound to brand-new forked sandbox)
+        fork_status, _, fork_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/fork",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"title": "Wave6 Cloud Forked Thread"}).encode("utf-8"),
+        )
+        assert fork_status == 201, (fork_status, fork_body)
+        fork_res = json.loads(fork_body.decode("utf-8"))
+        forked_thr = fork_res.get("thread", {})
+        assert forked_thr.get("id") and forked_thr["id"] != w5_tid, fork_res
+        assert forked_thr.get("is_side_chat") is False, fork_res
+        assert forked_thr.get("parent_thread_id") == w5_tid, fork_res
+        assert fork_res.get("copied_events", 0) > 0, fork_res
+        assert forked_thr.get("sandbox_id") and forked_thr["sandbox_id"] != w5_sb_id, fork_res
+        fork_exec = runner.exec(forked_thr["id"], "echo wave6-forked-cloud-sandbox-ok")
+        assert fork_exec.get("ok") is True and "wave6-forked-cloud-sandbox-ok" in fork_exec.get("stdout", ""), fork_exec
+
+        # 3. Unified workspace file browser (local + cloud) + traversal guards
+        lf_status, _, lf_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{lc_tid}/files",
+        )
+        assert lf_status == 200, (lf_status, lf_body)
+        lf_entries = json.loads(lf_body.decode("utf-8")).get("entries", [])
+        assert any(e.get("name") == "keep.txt" for e in lf_entries), lf_entries
+
+        lfc_status, _, lfc_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{lc_tid}/files/content?path=keep.txt",
+        )
+        assert lfc_status == 200, (lfc_status, lfc_body)
+        lfc = json.loads(lfc_body.decode("utf-8"))
+        assert lfc.get("content") == "v1-original-content\n" and lfc.get("is_binary") is False, lfc
+
+        ltrav_status, _, _ = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{lc_tid}/files/content?path=../../etc/passwd",
+        )
+        assert ltrav_status in (400, 403), f"expected 400/403 traversal guard on local thread, got {ltrav_status}"
+
+        cf_status, _, cf_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/files?path=/work",
+        )
+        assert cf_status == 200, (cf_status, cf_body)
+        cf_entries = json.loads(cf_body.decode("utf-8")).get("entries", [])
+        assert any(e.get("name") == "cloud-state.txt" for e in cf_entries), cf_entries
+
+        cfc_status, _, cfc_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/files/content?path=/work/cloud-state.txt",
+        )
+        assert cfc_status == 200, (cfc_status, cfc_body)
+        cfc = json.loads(cfc_body.decode("utf-8"))
+        assert cfc.get("content") == "cloud-v1-snapshot\n" and cfc.get("is_binary") is False, cfc
+
+        ctrav_status, _, _ = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/v1/threads/{w5_tid}/files/content?path=/work/../../etc/passwd",
+        )
+        assert ctrav_status in (400, 403), f"expected 400/403 traversal guard on cloud thread, got {ctrav_status}"
+
+        # 4. Runner Prometheus /metrics
+        rm_status, rm_hdrs, rm_body = http_request(
+            opener,
+            f"http://127.0.0.1:{RUNNER_PORT}/metrics",
+        )
+        rm_text = rm_body.decode("utf-8")
+        assert rm_status == 200, (rm_status, rm_text)
+        assert "text/plain; version=0.0.4" in rm_hdrs.get("content-type", ""), rm_hdrs
+        assert "smortbox_runner_threads_total" in rm_text, rm_text
+        assert "smortbox_runner_checkpoints_total" in rm_text, rm_text
+        print("ok  Wave 6 Runner checkpoints/restore (local+cloud), first-class cloud thread fork, unified file browser (+ traversal guard) & /metrics verified")
 
         # Direct Smortbox SDK check against live node
         node_client = Smortbox(url=f"http://127.0.0.1:{NODE_PORT}", api_key=NODE_API_KEY)

@@ -1,6 +1,6 @@
 # Blood Browser Integration (`docs/BROWSER.md`)
 
-Smortbox integrates **[Blood Browser](https://github.com/context-dot-dev/blood-browser)** — a standalone **26 MB** browser engine written from scratch in Blood with **zero Chromium** and **zero Playwright browser downloads** — across the Cloud gateway, Firecracker microVMs, Python & TypeScript SDKs, `npx smortbox browser` CLI, and the **38-tool unified MCP server**.
+Smortbox integrates **[Blood Browser](https://github.com/context-dot-dev/blood-browser)** — a standalone **26 MB** browser engine written from scratch in Blood with **zero Chromium** and **zero Playwright browser downloads** — across the Cloud gateway, Firecracker microVMs, Org Templates (`blood_browser: true`), Python & TypeScript SDKs, `npx smortbox browser` CLI, BloodUI Computer tab, and the **44-tool unified MCP server**.
 
 ---
 
@@ -27,7 +27,7 @@ Because Blood Browser uses ~16–32 MB PSS instead of gigabytes, you can pack br
 Smortbox supports two complementary execution paths behind one unified API:
 
 ```
-CLI (`smortbox browser`) / Python & TS SDKs / 38-Tool MCP (`smortbox-mcp`)
+CLI (`smortbox browser`) / Python & TS SDKs / 44-Tool MCP (`smortbox-mcp`)
                                    │
                                    ▼
                      ┌───────────────────────────┐
@@ -156,7 +156,7 @@ await browser.close();
 
 ---
 
-## SDK, CLI & 38-Tool Unified MCP Usage
+## SDK, CLI & 44-Tool Unified MCP Usage
 
 ### CLI (`npx smortbox@latest browser`)
 
@@ -218,9 +218,9 @@ const extracted = await cloud.browserExtract({ title: "h1" }, { url: "https://ex
 const token = await cloud.sandboxCdpToken("sbx_12345", { ttl_seconds: 300 });
 ```
 
-### Unified 38-Tool Stdio MCP (`smortbox-mcp`)
+### Unified 44-Tool Stdio MCP (`smortbox-mcp`)
 
-`smortbox-mcp` exposes **38 tools** (22 Sandbox + 3 Cloud + 5 Runner + **8 Blood Browser**):
+`smortbox-mcp` exposes **44 tools** (23 Sandbox + 5 Cloud + 8 Runner + **8 Blood Browser** — plus `smortbox_runner_browse` for agent-thread browsing and `smortbox_cloud_create_template` for reusable `blood_browser: true` templates):
 
 1. `smortbox_browser_render` — multi-output render (`markdown`, `html`, `text`, `screenshot`, `data`)
 2. `smortbox_browser_markdown` — rendered page to clean LLM-ready Markdown

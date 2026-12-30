@@ -71,6 +71,7 @@ describe("smortbox CLI --help and --version", () => {
       assert.match(res.stdout, /mcp init/);
       assert.match(res.stdout, /status \[options\]/);
       assert.match(res.stdout, /cloud <subcmd>/);
+      assert.match(res.stdout, /template <subcmd>/);
       assert.match(res.stdout, /browser <op>/);
       assert.match(res.stdout, /runner <subcmd>/);
       assert.match(res.stdout, /ssh <sandbox-id>/);
@@ -93,6 +94,7 @@ describe("smortbox CLI --help and --version", () => {
       ["login", "--help"],
       ["status", "--help"],
       ["cloud", "--help"],
+      ["template", "--help"],
       ["browser", "--help"],
       ["runner", "--help"],
       ["ssh", "--help"],
@@ -1195,6 +1197,8 @@ describe("Wave 5 unified CLI commands (status, cloud, browser cdp-discovery/cdp-
       assert.equal(parsed.services.node.status, "offline");
       assert.equal(parsed.services.runner.reachable, true);
       assert.equal(parsed.services.runner.harnesses.length, 3);
+      assert.equal(parsed.services.runner.metrics.available, true);
+      assert.equal(parsed.services.runner.metrics.sample_count, 2);
       assert.deepEqual(parsed.summary, { reachable: 2, offline: 1, total: 3 });
     } finally {
       server.close();
@@ -1673,5 +1677,365 @@ describe("Wave 5 unified CLI commands (status, cloud, browser cdp-discovery/cdp-
     const insecureStatus = runCli(["status", "--cloud-url", "http://api.smortbox.dev"]);
     assert.notEqual(insecureStatus.status, 0);
     assert.match(insecureStatus.stderr, /https:\/\//);
+  });
+});
+
+describe("Wave 6 unified CLI commands (template, cloud rotate-key/usage-export/drain-node, runner checkpoints/fork/files/metrics)", () => {
+  it("supports template CRUD and cloud rotate-key, usage-export, and drain-node", async () => {
+    const seen = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsedUrl = new URL(req.url, "http://127.0.0.1");
+        const jsonBody = body ? JSON.parse(body) : null;
+        seen.push({
+          method: req.method,
+          pathname: parsedUrl.pathname,
+          query: Object.fromEntries(parsedUrl.searchParams.entries()),
+          headers: req.headers,
+          body: jsonBody,
+        });
+        const sendJson = (status, payload) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/templates") {
+          return sendJson(200, {
+            templates: [
+              { id: "tpl_cli_1", name: "web-agent", image: "agent-browser", cpus: 2, memory_mb: 2048, blood_browser: true },
+            ],
+          });
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/templates") {
+          return sendJson(201, {
+            id: "tpl_cli_2",
+            name: jsonBody.name,
+            image: jsonBody.image,
+            cpus: jsonBody.cpus ?? 1,
+            memory_mb: jsonBody.memory_mb ?? 512,
+            blood_browser: Boolean(jsonBody.blood_browser),
+          });
+        }
+        if (req.method === "DELETE" && parsedUrl.pathname === "/v1/templates/tpl_cli_2") {
+          return sendJson(200, { id: "tpl_cli_2", deleted: true });
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/keys/key_old/rotate") {
+          return sendJson(200, {
+            rotated_from: "key_old",
+            key: { id: "key_new", name: "prod-bot", scopes: ["machines:write"] },
+            plaintext: "sbk_cli_rotated_secret",
+            api_key: "sbk_cli_rotated_secret",
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/usage/export") {
+          const fmt = parsedUrl.searchParams.get("format") ?? "csv";
+          if (fmt === "json") {
+            return sendJson(200, {
+              org_id: "org_acme",
+              count: 1,
+              total_cost_microdollars: 4200,
+              entries: [{ id: "u1", sandbox_id: "sbx_1", metric: "compute_seconds", quantity: 100, unit_microdollars: 42, cost_microdollars: 4200, created_at: "2026-12-29T00:00:00Z" }],
+            });
+          }
+          res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8" });
+          res.end("id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at\r\nu1,sbx_1,compute_seconds,100,42,4200,2026-12-29T00:00:00Z\r\n");
+          return;
+        }
+        if (req.method === "PATCH" && parsedUrl.pathname === "/v1/nodes/node-1") {
+          const hasAuth = req.headers["x-node-token"] === "ntok_ops" || req.headers["x-api-key"] === "sbk_cli_valid";
+          if (!hasAuth) return sendJson(401, { error: { code: "unauthorized", message: "denied" } });
+          return sendJson(200, {
+            id: "node-1",
+            region: jsonBody.region ?? "us-east-1",
+            status: jsonBody.status,
+            effective_status: jsonBody.status,
+          });
+        }
+        return sendJson(404, { error: { code: "not_found", message: `unhandled ${req.method} ${parsedUrl.pathname}` } });
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const env = { SMORTBOX_API_KEY: "sbk_cli_valid" };
+    const tmpDir = makeTmpDir("smortbox-wave6-cli-");
+
+    try {
+      // 1. template list / create / delete
+      const tplList = await runCliAsync(["template", "list", "--cloud-url", baseUrl], { env });
+      assert.equal(tplList.status, 0, tplList.stderr);
+      assert.match(tplList.stdout, /Templates: 1/);
+      assert.match(tplList.stdout, /web-agent/);
+      assert.match(tplList.stdout, /\[blood-browser\]/);
+
+      const tplCreate = await runCliAsync(
+        [
+          "template",
+          "create",
+          "--name",
+          "ci-runner",
+          "--image",
+          "ci",
+          "--cpus",
+          "4",
+          "--memory-mb",
+          "4096",
+          "--blood-browser",
+          "--json",
+          "--cloud-url",
+          baseUrl,
+        ],
+        { env },
+      );
+      assert.equal(tplCreate.status, 0, tplCreate.stderr);
+      const createdTpl = JSON.parse(tplCreate.stdout);
+      assert.equal(createdTpl.id, "tpl_cli_2");
+      assert.equal(createdTpl.blood_browser, true);
+      assert.deepEqual(seen.at(-1).body, {
+        name: "ci-runner",
+        image: "ci",
+        cpus: 4,
+        memory_mb: 4096,
+        blood_browser: true,
+      });
+
+      const tplDelete = await runCliAsync(["template", "delete", "tpl_cli_2", "--cloud-url", baseUrl], { env });
+      assert.equal(tplDelete.status, 0, tplDelete.stderr);
+      assert.match(tplDelete.stdout, /Deleted template tpl_cli_2/);
+
+      // 2. cloud rotate-key
+      const rotated = await runCliAsync(["cloud", "rotate-key", "key_old", "--cloud-url", baseUrl], { env });
+      assert.equal(rotated.status, 0, rotated.stderr);
+      assert.match(rotated.stdout, /Rotated Key: key_old -> key_new/);
+      assert.match(rotated.stdout, /sbk_cli_rotated_secret/);
+
+      // 3. cloud usage-export (csv to -o file, json to stdout)
+      const csvFile = path.join(tmpDir, "usage.csv");
+      const exportCsv = await runCliAsync(
+        ["cloud", "usage-export", "--format", "csv", "-o", csvFile, "--cloud-url", baseUrl],
+        { env },
+      );
+      assert.equal(exportCsv.status, 0, exportCsv.stderr);
+      assert.match(exportCsv.stdout, /Wrote \d+ bytes/);
+      assert.match(fs.readFileSync(csvFile, "utf8"), /id,sandbox_id,metric/);
+
+      const exportJson = await runCliAsync(
+        ["cloud", "usage-export", "--format", "json", "--cloud-url", baseUrl],
+        { env },
+      );
+      assert.equal(exportJson.status, 0, exportJson.stderr);
+      assert.equal(JSON.parse(exportJson.stdout).total_cost_microdollars, 4200);
+
+      // 4. cloud drain-node (default draining with API key + healthy with --node-token)
+      const drained = await runCliAsync(["cloud", "drain-node", "node-1", "--cloud-url", baseUrl], { env });
+      assert.equal(drained.status, 0, drained.stderr);
+      assert.match(drained.stdout, /Node node-1: status=draining/);
+      assert.equal(seen.at(-1).method, "PATCH");
+      assert.deepEqual(seen.at(-1).body, { status: "draining" });
+
+      const healthy = await runCliAsync(
+        ["cloud", "drain-node", "node-1", "--status", "healthy", "--node-token", "ntok_ops", "--cloud-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "" } },
+      );
+      assert.equal(healthy.status, 0, healthy.stderr);
+      assert.match(healthy.stdout, /status=healthy/);
+      assert.equal(seen.at(-1).headers["x-node-token"], "ntok_ops");
+      assert.equal(seen.at(-1).headers["x-api-key"], undefined);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports runner checkpoint, checkpoints, restore, fork, files, file, and metrics", async () => {
+    const seen = [];
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsedUrl = new URL(req.url, "http://127.0.0.1");
+        const jsonBody = body ? JSON.parse(body) : null;
+        seen.push({
+          method: req.method,
+          pathname: parsedUrl.pathname,
+          query: Object.fromEntries(parsedUrl.searchParams.entries()),
+          headers: req.headers,
+          body: jsonBody,
+        });
+        const sendJson = (status, payload) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/checkpoints") {
+          return sendJson(201, {
+            id: "chk_cli_1",
+            thread_id: "thr_1",
+            label: jsonBody?.label ?? "auto",
+            kind: "workspace_bundle",
+            files_count: 6,
+            created_at: "2026-12-29T00:00:00Z",
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_1/checkpoints") {
+          return sendJson(200, {
+            checkpoints: [
+              { id: "chk_cli_1", thread_id: "thr_1", label: "before-fix", kind: "workspace_bundle", files_count: 6, created_at: "2026-12-29T00:00:00Z" },
+            ],
+          });
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/checkpoints/chk_cli_1/restore") {
+          return sendJson(200, {
+            restored: true,
+            checkpoint: { id: "chk_cli_1", thread_id: "thr_1", label: "before-fix", kind: "workspace_bundle", files_count: 6 },
+            files_restored: 6,
+          });
+        }
+        if (req.method === "POST" && parsedUrl.pathname === "/v1/threads/thr_1/fork") {
+          return sendJson(201, {
+            thread: {
+              id: "thr_fork_cli",
+              title: jsonBody?.title ?? "Fork",
+              harness: jsonBody?.harness ?? "codex",
+              mode: "worktree",
+              state: "idle",
+            },
+            copied_events: 5,
+            forked_from: "thr_1",
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_1/files") {
+          return sendJson(200, {
+            path: parsedUrl.searchParams.get("path") ?? ".",
+            entries: [
+              { name: "src", path: "src", is_dir: true, size: 0 },
+              { name: "main.rs", path: "src/main.rs", is_dir: false, size: 120 },
+            ],
+          });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/v1/threads/thr_1/files/content") {
+          const p = parsedUrl.searchParams.get("path") ?? "";
+          if (p.endsWith(".bin")) {
+            return sendJson(200, { path: p, content: null, base64: Buffer.from([1, 2, 3, 4]).toString("base64"), is_binary: true, bytes_len: 4 });
+          }
+          return sendJson(200, { path: p, content: "fn main() {}\n", base64: null, is_binary: false, bytes_len: 13 });
+        }
+        if (req.method === "GET" && parsedUrl.pathname === "/metrics") {
+          res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+          res.end('# TYPE smortbox_runner_checkpoints_total gauge\nsmortbox_runner_checkpoints_total 11\nsmortbox_runner_http_requests_total 77\n');
+          return;
+        }
+        return sendJson(404, { error: `unhandled ${req.method} ${parsedUrl.pathname}` });
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const env = { SMORTBOX_API_KEY: "sbk_cli_valid" };
+    const tmpDir = makeTmpDir("smortbox-wave6-runner-");
+
+    try {
+      const cpCreate = await runCliAsync(
+        ["runner", "checkpoint", "thr_1", "--label", "before-fix", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(cpCreate.status, 0, cpCreate.stderr);
+      assert.match(cpCreate.stdout, /Checkpoint:\s+chk_cli_1/);
+      assert.match(cpCreate.stdout, /Label:\s+before-fix/);
+      assert.deepEqual(seen.at(-1).body, { label: "before-fix" });
+
+      const cpList = await runCliAsync(
+        ["runner", "checkpoints", "thr_1", "--limit", "10", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(cpList.status, 0, cpList.stderr);
+      assert.match(cpList.stdout, /Checkpoints \(thr_1\): 1/);
+      assert.match(cpList.stdout, /chk_cli_1/);
+      assert.equal(seen.at(-1).query.limit, "10");
+
+      const cpRestore = await runCliAsync(
+        ["runner", "restore", "thr_1", "chk_cli_1", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(cpRestore.status, 0, cpRestore.stderr);
+      assert.match(cpRestore.stdout, /Restored checkpoint chk_cli_1 on thread thr_1 \(files_restored=6\)/);
+
+      const forkRes = await runCliAsync(
+        ["runner", "fork", "thr_1", "--title", "Try Rust", "--harness", "codex", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(forkRes.status, 0, forkRes.stderr);
+      assert.match(forkRes.stdout, /Forked Thread: thr_fork_cli \(from thr_1\)/);
+      assert.match(forkRes.stdout, /Harness:\s+codex/);
+      assert.deepEqual(seen.at(-1).body, { title: "Try Rust", harness: "codex" });
+
+      const filesRes = await runCliAsync(
+        ["runner", "files", "thr_1", "--path", "src", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(filesRes.status, 0, filesRes.stderr);
+      assert.match(filesRes.stdout, /Files \(thr_1:src\): 2/);
+      assert.match(filesRes.stdout, /main\.rs/);
+      assert.equal(seen.at(-1).query.path, "src");
+
+      const fileText = await runCliAsync(
+        ["runner", "file", "thr_1", "src/main.rs", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(fileText.status, 0, fileText.stderr);
+      assert.equal(fileText.stdout, "fn main() {}\n");
+
+      const binPath = path.join(tmpDir, "blob.bin");
+      const fileBin = await runCliAsync(
+        ["runner", "file", "thr_1", "blob.bin", "-o", binPath, "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(fileBin.status, 0, fileBin.stderr);
+      assert.deepEqual(fs.readFileSync(binPath), Buffer.from([1, 2, 3, 4]));
+
+      const metricsRaw = await runCliAsync(
+        ["runner", "metrics", "--token", "rtok_cli", "--runner-url", baseUrl],
+        { env: { SMORTBOX_API_KEY: "" } },
+      );
+      assert.equal(metricsRaw.status, 0, metricsRaw.stderr);
+      assert.match(metricsRaw.stdout, /smortbox_runner_checkpoints_total 11/);
+      assert.equal(seen.at(-1).headers["x-runner-token"], "rtok_cli");
+
+      const metricsJson = await runCliAsync(
+        ["runner", "metrics", "--json", "--runner-url", baseUrl],
+        { env },
+      );
+      assert.equal(metricsJson.status, 0, metricsJson.stderr);
+      const parsedMetrics = JSON.parse(metricsJson.stdout);
+      assert.equal(parsedMetrics.samples.length, 2);
+      assert.equal(parsedMetrics.samples[0].value, 11);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates Wave 6 CLI flags and rejects invalid inputs", () => {
+    const badStatus = runCli(["cloud", "drain-node", "node-1", "--status", "exploding"]);
+    assert.notEqual(badStatus.status, 0);
+    assert.match(badStatus.stderr, /invalid --status/);
+
+    const badUsageFmt = runCli(["cloud", "usage-export", "--format", "xml"]);
+    assert.notEqual(badUsageFmt.status, 0);
+    assert.match(badUsageFmt.stderr, /invalid --format/);
+
+    const missingTplName = runCli(["template", "create"], { env: { SMORTBOX_API_KEY: "sbk_test" } });
+    assert.notEqual(missingTplName.status, 0);
+    assert.match(missingTplName.stderr, /requires --name/);
+
+    const badTplSub = runCli(["template", "unknown"]);
+    assert.notEqual(badTplSub.status, 0);
+    assert.match(badTplSub.stderr, /unknown template subcommand/);
   });
 });

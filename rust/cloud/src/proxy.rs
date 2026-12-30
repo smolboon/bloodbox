@@ -16,17 +16,23 @@ pub const MAX_PROXY_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 /// Default global HTTP timeout for proxied requests to `smortbox-node`.
 const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 30;
 
-/// Cloud-only scheduling fields stripped before forwarding `POST /v1/sandboxes` to `smortbox-node`.
+/// Cloud-only scheduling and template metadata fields stripped before forwarding
+/// `POST /v1/sandboxes` to `smortbox-node` (whose `NewSandbox` uses `deny_unknown_fields`).
 const CLOUD_ONLY_CREATE_FIELDS: &[&str] = &[
     "region",
     "strict_region",
     "disk_gb",
+    "disk_mb",
     "gpu_type",
     "gpu_count",
     "fork_from_sandbox_id",
     "snapshot_id",
     "template_id",
     "template",
+    "auto_suspend_seconds",
+    "blood_browser",
+    "env",
+    "default_ports",
 ];
 
 /// Supported HTTP methods for proxied node requests.

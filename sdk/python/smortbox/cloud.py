@@ -12,6 +12,7 @@ optional `SMORTBOX_CLOUD_NODE_TOKEN`.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import urllib.error
@@ -20,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, urlencode, urlsplit
 
-from . import SmortboxError
+from . import SmortboxError, _encode_archive_upload
 
 __all__ = ["CloudClient", "CloudError", "SmortboxCloud"]
 
@@ -229,11 +230,12 @@ class CloudClient:
         auth: bool = True,
         use_node_token: bool = False,
         accept: str = "application/json",
+        content_type: str = "application/json",
     ) -> tuple[bytes, str]:
         req = urllib.request.Request(f"{self._url}{path}", data=body, method=method)
         req.add_header("Accept", accept)
         if body is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", content_type)
         if auth:
             if use_node_token and self._node_token:
                 req.add_header("X-Node-Token", self._node_token)
@@ -444,6 +446,51 @@ class CloudClient:
         """Immediately revokes an organization API key."""
         return self._json("DELETE", f"/v1/keys/{quote(key_id, safe='')}")
 
+    def rotate_key(self, key_id: str) -> dict[str, Any]:
+        """Atomically revokes an active API key and mints a fresh replacement inheriting scopes."""
+        return self._json("POST", f"/v1/keys/{quote(key_id, safe='')}/rotate")
+
+    # ---------- Reusable Sandbox Templates ----------
+
+    def templates(self) -> list[dict[str, Any]]:
+        """Lists reusable sandbox templates for the authenticated organization."""
+        data = self._json("GET", "/v1/templates")
+        return list(data["templates"]) if isinstance(data, dict) and "templates" in data else list(data)
+
+    def create_template(self, **payload: Any) -> dict[str, Any]:
+        """Creates a reusable per-organization sandbox template (`POST /v1/templates`)."""
+        body: dict[str, Any] = {}
+        for key, value in payload.items():
+            if value is None:
+                continue
+            if isinstance(value, Mapping):
+                body[key] = dict(value)
+            elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                body[key] = list(value)
+            else:
+                body[key] = value
+        return self._json("POST", "/v1/templates", body, strip_none=False)
+
+    def get_template(self, template_id: str) -> dict[str, Any]:
+        """Fetches a single organization sandbox template by ID."""
+        return self._json("GET", f"/v1/templates/{quote(template_id, safe='')}")
+
+    def update_template(self, template_id: str, **patch: Any) -> dict[str, Any]:
+        """Partially updates a reusable organization sandbox template (`PATCH /v1/templates/{id}`)."""
+        body: dict[str, Any] = {}
+        for key, value in patch.items():
+            if isinstance(value, Mapping):
+                body[key] = dict(value)
+            elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                body[key] = list(value)
+            else:
+                body[key] = value
+        return self._json("PATCH", f"/v1/templates/{quote(template_id, safe='')}", body, strip_none=False)
+
+    def delete_template(self, template_id: str) -> dict[str, Any]:
+        """Deletes a reusable organization sandbox template by ID."""
+        return self._json("DELETE", f"/v1/templates/{quote(template_id, safe='')}")
+
     # ---------- Agent Self-Signup Claim Flow ----------
 
     def agent_register(self, agent_name: str, requested_scopes: Sequence[str]) -> dict[str, Any]:
@@ -603,6 +650,39 @@ class CloudClient:
         data = self._json("GET", f"/v1/nodes{suffix}", use_node_token=True)
         return list(data["nodes"]) if isinstance(data, dict) and "nodes" in data else list(data)
 
+    def update_node(
+        self,
+        node_id: str,
+        *,
+        status: str | None = None,
+        region: str | None = None,
+        gpu_available: bool | None = None,
+        tags: Any = None,
+        node_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Applies operator controls (`PATCH /v1/nodes/{node_id}`): status, region, gpu_available, tags."""
+        normalized_tags = (
+            list(tags)
+            if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray))
+            else (dict(tags) if isinstance(tags, Mapping) else tags)
+        )
+        body = {
+            "status": status,
+            "region": region,
+            "gpu_available": gpu_available,
+            "tags": normalized_tags,
+        }
+        path = f"/v1/nodes/{quote(node_id, safe='')}"
+        if node_token:
+            return self._json(
+                "PATCH",
+                path,
+                body,
+                headers={"X-Node-Token": node_token},
+                auth=False,
+            )
+        return self._json("PATCH", path, body, use_node_token=True)
+
     def schedule(
         self,
         *,
@@ -660,6 +740,8 @@ class CloudClient:
         allow_hosts: Sequence[str] | None = None,
         secrets: Sequence[Mapping[str, Any]] | None = None,
         snapshot: str | None = None,
+        template_id: str | None = None,
+        template: str | None = None,
         gpu_type: str | None = None,
         gpu_count: int | None = None,
         idempotency_key: str | None = None,
@@ -683,6 +765,8 @@ class CloudClient:
                 "allow_hosts": None if allow_hosts is None else list(allow_hosts),
                 "secrets": None if secrets is None else [dict(s) for s in secrets],
                 "snapshot": snapshot,
+                "template_id": template_id,
+                "template": template,
                 "gpu_type": gpu_type,
                 "gpu_count": gpu_count,
             },
@@ -692,6 +776,51 @@ class CloudClient:
     def get_sandbox(self, sandbox_id: str) -> dict[str, Any]:
         """Fetches live sandbox state through the Cloud gateway."""
         return self._json("GET", f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
+
+    def sandbox_stats(self, sandbox_id: str) -> dict[str, Any]:
+        """Fetches live resource, process, and port stats for a sandbox via the Cloud gateway."""
+        return self._json("GET", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/stats")
+
+    def sandbox_archive_upload(
+        self,
+        sandbox_id: str,
+        tar_or_files: bytes | bytearray | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        path: str = "/workspace",
+    ) -> dict[str, Any]:
+        """Uploads a POSIX tar archive or JSON file batch into a sandbox via the Cloud gateway."""
+        payload, content_type = _encode_archive_upload(tar_or_files)
+        query = urlencode({"path": path})
+        raw, _ = self._send(
+            "POST",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/archive?{query}",
+            payload,
+            content_type=content_type,
+            accept="application/json",
+        )
+        return json.loads(raw) if raw else {}
+
+    def sandbox_archive_download(
+        self,
+        sandbox_id: str,
+        *,
+        path: str = "/workspace",
+        format: str = "tar",
+    ) -> bytes | dict[str, Any]:
+        """Downloads a sandbox directory archive as POSIX tar `bytes` or parsed JSON `dict` via the Cloud gateway."""
+        fmt = format.strip().lower()
+        if fmt not in ("tar", "json"):
+            raise ValueError(f"format must be 'tar' or 'json', got {format!r}")
+        query = urlencode({"path": path, "format": fmt})
+        accept = "application/json" if fmt == "json" else "application/x-tar"
+        raw, _ = self._send(
+            "GET",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/archive?{query}",
+            accept=accept,
+        )
+        if fmt == "json":
+            return json.loads(raw) if raw else {}
+        return raw
 
     def delete_sandbox(self, sandbox_id: str, *, confirm: str | None = None) -> dict[str, Any]:
         """Deletes a sandbox through the Cloud gateway (sends `X-Confirm-Delete`)."""
@@ -791,6 +920,21 @@ class CloudClient:
     def usage(self) -> dict[str, Any]:
         """Returns the authenticated org's plan limits, credit balance, and metered usage."""
         return self._json("GET", "/v1/usage")
+
+    def usage_export(self, *, format: str = "csv") -> str | dict[str, Any]:
+        """Exports organization metered usage as RFC 4180 CSV (`str`) or JSON (`dict`)."""
+        fmt = format.strip().lower()
+        if fmt not in ("csv", "json"):
+            raise ValueError(f"format must be 'csv' or 'json', got {format!r}")
+        accept = "application/json" if fmt == "json" else "text/csv, text/plain, */*"
+        raw, _ = self._send(
+            "GET",
+            f"/v1/usage/export?{urlencode({'format': fmt})}",
+            accept=accept,
+        )
+        if fmt == "json":
+            return json.loads(raw) if raw else {}
+        return raw.decode("utf-8", errors="replace")
 
     def add_credits(
         self,

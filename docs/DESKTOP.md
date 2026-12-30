@@ -19,13 +19,13 @@
 
 | Tab | Element ID | Purpose |
 |---|---|---|
-| **Chat** | `tab-chat` | Multi-harness thread timeline, real keyboard prompt composer, Side-Chat split pane, Streamer Mode secret redaction, 1-click Local ↔ Cloud Teleport, **Export Markdown** (`export-thread-btn` + `export-preview-bar`), and 3x Zerg Swarm launch |
+| **Chat** | `tab-chat` | Multi-harness thread timeline, real keyboard prompt composer, Side-Chat split pane, **Checkpoints & Fork Bar** (`checkpoint-fork-bar`: `checkpoint-save-btn`, `checkpoint-restore-btn`, `thread-fork-btn`), sidebar **Thread Search & Archive** (`thread-search-input`, `archive-thread-btn`, `toggle-archived-btn`), Streamer Mode secret redaction, 1-click Local ↔ Cloud Teleport, **Export Markdown** (`export-thread-btn` + `export-preview-bar`), and 3x Zerg Swarm launch |
 | **Terminal** | `tab-terminal` | Interactive command runner for the active thread/sandbox with inline Command Guard `Block` and `Ask` (Approve / Dismiss) banners |
-| **Diffs** | `tab-diffs` | Working-tree changed file list with **selective per-file staging checkboxes** (`diff-file-{i}` `[x]`/`[ ]`), unified diff inspection, and 1-click host-only Ed25519 **Sign & Commit** (`diff-commit`, committing only staged paths) |
-| **Computer** | `tab-computer` | Live graphical desktop, Android (`scrcpy`), and **Blood Browser** card (`blood-browser-card`): Start Desktop, Screenshot capture, **Take Control** toggle, live **Blood Browser daemon Start/Stop toggle** (`browser-daemon-toggle`), URL render, and `sbcdp_v1` CDP token minter |
-| **Fleet** | `tab-fleet` | Live Firecracker microVM inventory with ~100 ms **Pause / Resume**, ~1.5 s XFS **Live CoW Fork**, and resource telemetry |
+| **Diffs** | `tab-diffs` | Working-tree changed file list with **selective per-file staging checkboxes** (`diff-file-{i}` `[x]`/`[ ]`), **Checkpoints & Fork Bar**, unified diff inspection, keyboard-editable `commit-msg-input`, and 1-click host-only Ed25519 **Sign & Commit** (`diff-commit`, committing only staged paths) |
+| **Computer** | `tab-computer` | Live graphical desktop, Android (`scrcpy`), and **Blood Browser** card (`blood-browser-card`): Start Desktop, Screenshot capture, **Take Control** toggle, live **Blood Browser daemon Start/Stop toggle** (`browser-daemon-toggle`), keyboard-editable `browser-url-input`, URL render, and `sbcdp_v1` CDP token minter |
+| **Fleet** | `tab-fleet` | Live Firecracker microVM inventory with ~100 ms **Pause / Resume**, ~1.5 s XFS **Live CoW Fork**, **Live 3-Service Metrics Strip** (`cluster-metrics-strip` scraping Node, Cloud & Runner `/metrics`), and **Org Templates Launch Panel** (`cloud-templates-panel`, `template-launch-{idx}`) |
 | **Loops** | `tab-loops` | Scheduled Automation loops list, cadence/harness metadata, run counts, and immediate **Run Now** trigger |
-| **Cloud** | `tab-cloud` | Smortbox Cloud control plane dashboard: org plan & microdollar credit balance, scoped API keys, pending autonomous agent claim approvals, **BYOS Credential Vault UI** (`byos-vault-panel` — list/store/revoke provider keys via `/v1/credentials` without exposing plaintext secrets), fleet nodes, and immutable audit logs |
+| **Cloud** | `tab-cloud` | Smortbox Cloud control plane dashboard: org plan & microdollar credit balance, **Org Templates Launch Panel**, scoped API keys, keyboard-editable `claim-code-input` for autonomous agent claim approvals, **BYOS Credential Vault UI** (`byos-vault-panel` — list/store/revoke provider keys via `/v1/credentials` without exposing plaintext secrets), fleet nodes, and immutable audit logs |
 
 ---
 
@@ -52,12 +52,22 @@ Active whenever no text input or the Command Palette is focused (`key_context("C
 | `h` | `CycleHarness` | Cycle the active thread's coding agent harness (`Claude Code → Codex → OpenCode → Pi → Gemini → Cursor → Hermes`) |
 | `z` | `SpawnZergSwarm` | Spawn a 3x parallel multi-harness Zerg Swarm |
 
-### Composer & Terminal Text Input Controls
+### Keyboard-Editable Input Controls (8 FocusHandles)
 
-Click `composer-input` (Chat tab) or `terminal-input` (Terminal tab) to focus keyboard entry:
+`smortbox-desktop` supports full native keyboard entry across all **8** editable inputs without triggering single-key global shortcuts while focused:
+- `composer-input` (Chat prompt composer)
+- `terminal-input` (Terminal shell runner)
+- `side-chat-input` (Advisory Side-Chat composer)
+- `commit-msg-input` (Diffs host-signed commit message)
+- `claim-code-input` (Cloud agent self-signup claim code)
+- `browser-url-input` (Computer Blood Browser URL bar)
+- `palette-input` (Fuzzy Command Palette `Cmd/Ctrl+K`)
+- `thread-search-input` (Sidebar live thread filter & search)
+
+Click any input to focus keyboard entry:
 - Printable characters and `Space` append directly to the active draft.
 - `Backspace` deletes the last character.
-- `Enter` / `Return` submits the prompt or terminal command (running Command Guard evaluation first in Terminal mode).
+- `Enter` / `Return` submits the active input (running Command Guard evaluation first in Terminal mode).
 - `Escape` follows a progressive unwind:
   1. If a Command Guard banner is visible, dismisses it.
   2. Otherwise, if the current draft is non-empty, clears the draft.
@@ -96,7 +106,7 @@ cargo run --manifest-path rust/Cargo.toml -p smortbox-desktop
   ```sh
   cargo run --manifest-path rust/Cargo.toml -p smortbox-desktop -- --headless
   ```
-  Boots the cockpit in deterministic mode, verifies scene batch/quad counts, clicks through every tab, types real keystrokes (`fix auth` + `Backspace` + `2` + `Enter`) into the composer, tests Command Guard `Block` (`rm -rf ~`) and `Ask` + Approve (`git push --force`), runs Local → Cloud → Local Teleport, triggers Ed25519 Diffs Sign & Commit, spawns a 3x Zerg swarm, toggles Computer Start/Screenshot/Take Control, tests Fleet Pause/Resume/Fork, and runs an Automation Loop.
+  Boots the cockpit in deterministic mode, verifies scene batch/quad counts, clicks through every tab, tests all **8** keyboard-editable inputs (`composer`, `terminal`, `side-chat`, `commit-msg`, `claim-code`, `browser-url`, `palette`, `thread-search`), tests Command Guard `Block` (`rm -rf ~`) and `Ask` + Approve (`git push --force`), runs Local → Cloud → Local Teleport, triggers selective Diffs Sign & Commit, saves & restores Checkpoints and forks a thread, exercises Thread Search + Archive/Unarchive, spawns a 3x Zerg swarm, toggles Computer Start/Screenshot/Take Control & Blood Browser daemon, tests Fleet Pause/Resume/Fork, launches an Org Template, inspects the Live 3-Service Metrics Strip, and runs an Automation Loop.
 
 - **Live-Synced Headless E2E (`--headless-live`)**:
   ```sh
