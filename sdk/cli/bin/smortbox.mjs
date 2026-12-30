@@ -21,6 +21,7 @@ import {
   runStatusCommand,
   runSwarmCommand,
   runTeleportCommand,
+  runTemplateCommand,
 } from "../src/platform-cli.mjs";
 import { installSkills, runSkillsCommand } from "../src/skills.mjs";
 
@@ -45,9 +46,10 @@ Onboarding & Agent Setup (built-in, zero dependencies):
 
 Cloud Control Plane & Multi-Harness Runner (built-in, zero dependencies):
   status [options]             Show live reachability & telemetry for Cloud, Node, & Runner
-  cloud <subcmd> [options]     Cloud control plane ops (metrics, health)
+  cloud <subcmd> [options]     Cloud ops (metrics, health, rotate-key, usage-export, drain-node)
+  template <subcmd> [options]  Manage reusable org sandbox templates (list, create, get, delete)
   browser <op> [url] [opts]    Drive Blood Browser (render, markdown, screenshot, pdf, extract, eval, cdp, cdp-discovery, cdp-url)
-  runner <subcmd> [options]    Drive runner (exec, approvals, credentials, browse, update, search, export, runs, threads)
+  runner <subcmd> [options]    Drive runner (exec, approvals, credentials, browse, update, search, export, runs, threads, checkpoint, checkpoints, restore, fork, files, file, metrics)
   ssh <sandbox-id> [options]   Mint ephemeral Ed25519 SSH token & ssh command
   claim <code> [options]       Approve or deny an agent self-signup claim code
   org <subcmd> [options]       Manage org usage, credits, audit, keys, & members
@@ -556,7 +558,7 @@ function forwardToNative(args, io) {
       `smortbox: native \`smortbox\` binary not found on PATH for \`smortbox ${cmd}\`.\n`
       + "Install the native binary from https://github.com/smolboon/smortbox/releases\n"
       + "or set SMORTBOX_BIN=/path/to/smortbox.\n"
-      + "Built-in wrapper commands available now: sh, login, skills install, mcp init, status, cloud, browser, runner, ssh, claim, org, teleport, swarm, doctor.\n",
+      + "Built-in wrapper commands available now: sh, login, skills install, mcp init, status, cloud, template, browser, runner, ssh, claim, org, teleport, swarm, doctor.\n",
     );
     return 127;
   }
@@ -610,6 +612,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         return await runStatusCommand(rest, resolvedIo);
       case "cloud":
         return await runCloudCommand(rest, resolvedIo);
+      case "template":
+        return await runTemplateCommand(rest, resolvedIo);
       case "browser":
         return await runBrowserCommand(rest, resolvedIo);
       case "runner":

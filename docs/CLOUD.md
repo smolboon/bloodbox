@@ -46,7 +46,11 @@ Key environment variables:
 
 ### Cloud Console (`/app`)
 
-`smortbox-cloud` serves a built-in server-rendered Cloud Console at `/app` for inspecting organizations, plan limits, live credit balance, fleet nodes, scoped `sbk_...` API keys, org secrets metadata, webhooks, and immutable audit logs without any external frontend build pipeline.
+`smortbox-cloud` serves a built-in server-rendered Cloud Console at `/app` with zero external frontend build pipeline:
+- **In-Browser WebSocket Terminal Drawer**: click **Terminal** on any running sandbox to open a live interactive PTY WebSocket session (`/v1/sandboxes/{id}/terminal`).
+- **Reusable Org Templates Panel**: create, inspect, delete, and launch sandboxes from per-org templates (`/v1/templates`).
+- **Live Activity Stream Ticker**: subscribes to real-time org-scoped Server-Sent Events on `GET /v1/events` with optional kind prefix filtering (`sandbox.`, `template.`, `api_key.`, `node.`).
+- **Operations & Governance**: inspect organizations, plan limits, live microdollar credit balance, Blood Browser Playground, fleet nodes, scoped `sbk_...` API keys (with rotation), org secrets metadata, webhooks, and immutable audit logs.
 
 ### Zero-CDN Interactive OpenAPI Explorer (`/docs`)
 
@@ -72,7 +76,16 @@ Autonomous coding agents can self-register without pre-shared human credentials:
 
 - **Signup & Orgs**: `POST /v1/auth/signup` provisions a user, personal org, initial plan credits, and admin `sbk_...` key. Manage orgs via `GET/POST /v1/orgs`.
 - **Team Memberships & RBAC**: `GET/POST /v1/orgs/{org}/members` manages `owner`, `admin`, and `member` roles. Only `owner` and `admin` may add/update members; only `owner` may assign `owner`.
-- **Scoped API Keys (`sbk_...`)**: `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` (CLI: `smortbox org keys [list|create|revoke]`). Accepts either `Authorization: Bearer sbk_...` or `X-API-Key: sbk_...`.
+- **Scoped API Keys (`sbk_...`) & Atomic Key Rotation**:
+  - `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` (CLI: `smortbox org keys [list|create|revoke]`). Accepts either `Authorization: Bearer sbk_...` or `X-API-Key: sbk_...`.
+  - **`POST /v1/keys/{id}/rotate`** (`keys:write` or `orgs:write`): atomically revokes the existing key and mints a replacement with matching name and scopes (`{rotated_from, key, plaintext, api_key}`), recording an `api_key.rotated` audit log & SSE event. The old plaintext key returns `401` immediately.
+- **Per-Org Reusable Sandbox Templates (`/v1/templates`)**:
+  - `GET /v1/templates`, `POST /v1/templates`, `GET /v1/templates/{id}`, `PATCH /v1/templates/{id}`, `DELETE /v1/templates/{id}`.
+  - Stores reusable defaults (`name`, `description`, `image`, `cpus`, `memory_mb`, `disk_mb`, `timeout_minutes`, `auto_suspend_seconds`, `internet`, `allow_hosts`, `blood_browser`, `env`, `default_ports`).
+  - Pass `template_id` (or `template`) to `POST /v1/sandboxes` to inherit template specs automatically while allowing per-launch overrides.
+- **Live Org-Scoped Cloud SSE Event Stream (`GET /v1/events`)**:
+  - Authenticates via `Authorization: Bearer sbk_...`, `X-API-Key`, or `?token=sbk_...` (`machines:read` or `orgs:read`) with optional `?kind=<prefix>` filter.
+  - Immediately emits `: connected\n\n`, streams org-isolated `event: <kind>\ndata: <json>\n\n` frames (`sandbox.*`, `template.*`, `api_key.rotated`, `node.updated`), and sends `: keepalive\n\n` heartbeats every 15 seconds. Compute nodes expose matching lifecycle SSE on `GET /v1/events[?sandbox_id=...]`.
 - **Encrypted Org Secrets (`sbsec_...`)**:
   - `POST/GET/DELETE /v1/orgs/{org}/secrets` stores values encrypted with AES-256-GCM bound to `allowed_hosts` and returns opaque `sbsec_...` placeholders.
   - Nodes call `POST /v1/orgs/{org}/secrets/resolve` (`X-Node-Token`) so the host outbound proxy substitutes placeholders on egress TLS/HTTP requests without ever exposing raw values inside a microVM.
@@ -83,10 +96,15 @@ Autonomous coding agents can self-register without pre-shared human credentials:
 
 Fleet `smortbox` nodes join via `POST /v1/nodes/register` and report capacity, cached snapshots, GPU inventory, and status (`online`, `draining`, `offline`) on `POST /v1/nodes/{id}/heartbeat`.
 
+- **Fleet Drain, Tagging & Stale-Node Failover**:
+  - **`PATCH /v1/nodes/{id}`** (`X-Node-Token` or `orgs:write` / `fleet:write`): transitions a node between `online`, `draining`, and `offline`, or updates `region`, `gpu_available`, and `tags` (emitting `node.updated`). Draining nodes stop receiving new placements while existing sandboxes remain reachable.
+  - `GET /v1/nodes` reports `last_heartbeat_at`, `stale`, and `effective_status` (`healthy`, `degraded`, `draining`, `offline`). Stale nodes whose heartbeat exceeds the liveness TTL are automatically skipped by the scheduler for seamless failover.
 - **Smart Placement (`POST /v1/schedule`)**: Quota-checks the org plan and credit balance, then scores eligible nodes using region preference (`region` / `strict_region`), cached `snapshot_id` locality, same-host `fork_from_sandbox_id` CoW affinity, and free headroom.
 - **Direct Gateway Proxy**: Clients talk to `smortbox-cloud` using standard sandbox paths and are transparently routed to the sandbox's owning node:
   - `GET/POST /v1/sandboxes`, `GET/DELETE /v1/sandboxes/{id}` (validates `X-Confirm-Delete`)
-  - `POST /v1/sandboxes/{id}/{exec,pause,resume,fork,snapshot,resize,restore,extend}`
+  - **`GET /v1/sandboxes/{id}/stats`** — live sandbox telemetry (`state`, `cpus`, `memory_mb`, `disk_mb`, `uptime_seconds`, `expires_in_seconds`, `ports_count`, `processes_count`, optional `guest` telemetry)
+  - **`POST/GET /v1/sandboxes/{id}/archive?path=/workspace[&format=tar|json]`** — pure-Rust POSIX USTAR `.tar` (`application/x-tar`) and JSON base64 batch workspace sync up to 32 MiB (max 1,000 files, traversal-safe)
+  - `POST /v1/sandboxes/{id}/{exec,pause,resume,fork,snapshot,resize,restore,extend,auto-suspend}`
   - `GET/POST /v1/sandboxes/{id}/ports`, `DELETE /v1/sandboxes/{id}/ports/{port}`
   - `GET/POST/DELETE /v1/sandboxes/{id}/desktop/{*rest}`
   - `GET /v1/sandboxes/{id}/terminal?cols=80&rows=24` *(RFC 6455 WebSocket upgrade)* — live zero-re-encoding bidirectional PTY tunnel to the owning `smortbox-node` (`machines:write`; returns `426 Upgrade Required` on non-upgrade requests, strips `?token` before upstream forwarding, and logs `sandbox.terminal_connected`).
@@ -174,9 +192,10 @@ Active per-second metering rates:
 
 Endpoints:
 - `GET /v1/usage` — plan limits, credit balance, machine counts, totals, recent usage & ledger (`smortbox org usage`).
+- **`GET /v1/usage/export?format=csv|json`** (`billing:read` or `orgs:read`) — exports itemized compute and Blood Browser usage in RFC 4180 CSV (`text/csv; charset=utf-8` with header `id,sandbox_id,metric,quantity,unit_microdollars,cost_microdollars,created_at`) or structured JSON (`{org_id, count, total_cost_microdollars, entries}`).
 - `POST /v1/billing/credits` — add prepaid credits (`smortbox org credits --amount-usd 25`).
 - `POST /v1/billing/meter` — node usage metering (`X-Node-Token`); hard spend caps halt new scheduling with HTTP `402 insufficient_credits`.
-- **Stripe Webhook Billing**: `POST /v1/billing/stripe/webhook` verifies `Stripe-Signature` HMAC-SHA256 signatures, deduplicates events by Stripe event ID, and automatically credits prepaid top-ups (`checkout.session.completed` / `invoice.paid`) or syncs subscription plan tiers (`customer.subscription.updated` / `deleted`).
+- **Stripe Webhook Billing**: `POST /v1/billing/webhook/stripe` verifies `Stripe-Signature` HMAC-SHA256 signatures, deduplicates events by Stripe event ID, and automatically credits prepaid top-ups (`checkout.session.completed` / `invoice.paid`) or syncs subscription plan tiers (`customer.subscription.updated` / `deleted`).
 
 ---
 
@@ -197,4 +216,4 @@ Configure any coding agent client in one command:
 ```sh
 npx smortbox@latest mcp init claude --hosted
 ```
-Or use the local 38-tool stdio MCP server (`smortbox-mcp`) with `SMORTBOX_CLOUD_URL` set (22 Sandbox + 3 Cloud + 5 Runner + 8 Blood Browser tools). See [docs/BROWSER.md](BROWSER.md), `CloudClient` in [sdk/python/smortbox/cloud.py](../sdk/python/smortbox/cloud.py), and [sdk/typescript/src/platform.ts](../sdk/typescript/src/platform.ts).
+Or use the local 44-tool stdio MCP server (`smortbox-mcp`) with `SMORTBOX_CLOUD_URL` set (23 Sandbox + 5 Cloud + 8 Runner + 8 Blood Browser tools). See [docs/BROWSER.md](BROWSER.md), `CloudClient` in [sdk/python/smortbox/cloud.py](../sdk/python/smortbox/cloud.py), and [sdk/typescript/src/platform.ts](../sdk/typescript/src/platform.ts).

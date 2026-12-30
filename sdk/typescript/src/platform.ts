@@ -11,6 +11,14 @@ import https from "node:https";
 
 import { SmortboxError } from "./errors.js";
 import type {
+  ArchiveDownloadJson,
+  ArchiveDownloadOptions,
+  ArchiveFileEntry,
+  ArchiveFormat,
+  ArchiveUploadFile,
+  ArchiveUploadInput,
+  ArchiveUploadOptions,
+  ArchiveUploadResult,
   BrowserAction,
   BrowserFormat,
   BrowserJobOptions,
@@ -18,9 +26,19 @@ import type {
   BrowserStartOptions,
   BrowserStatus,
   BrowserWaitUntil,
+  GuestTelemetry,
+  SandboxStats,
 } from "./index.js";
 
 export type {
+  ArchiveDownloadJson,
+  ArchiveDownloadOptions,
+  ArchiveFileEntry,
+  ArchiveFormat,
+  ArchiveUploadFile,
+  ArchiveUploadInput,
+  ArchiveUploadOptions,
+  ArchiveUploadResult,
   BrowserAction,
   BrowserFormat,
   BrowserJobOptions,
@@ -28,6 +46,8 @@ export type {
   BrowserStartOptions,
   BrowserStatus,
   BrowserWaitUntil,
+  GuestTelemetry,
+  SandboxStats,
 };
 
 const CLOUD_TIMEOUT_MS = 60_000;
@@ -36,7 +56,7 @@ const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export type AuthHeaderMode = "both" | "bearer" | "x-api-key";
 export type Plan = "free" | "pro" | "builder" | "team" | "enterprise";
-export type NodeStatus = "online" | "draining" | "offline";
+export type NodeStatus = "online" | "healthy" | "draining" | "offline";
 export type ClaimStatus = "pending" | "approved" | "denied";
 export type ClaimDecision = "approve" | "deny";
 export type MemberRole = "owner" | "admin" | "member";
@@ -202,6 +222,71 @@ export interface RevokedApiKey {
   key: ApiKeyInfo;
 }
 
+export interface RotatedApiKey {
+  rotated_from: string;
+  key: ApiKeyInfo;
+  plaintext: string;
+  api_key: string;
+}
+
+export interface SandboxTemplate {
+  id: string;
+  org_id: string;
+  name: string;
+  description: string;
+  image: string | null;
+  cpus: number;
+  memory_mb: number;
+  disk_mb: number;
+  timeout_minutes: number | null;
+  auto_suspend_seconds: number | null;
+  internet: boolean;
+  allow_hosts: string[];
+  blood_browser: boolean;
+  env: Record<string, string>;
+  default_ports: number[];
+  created_at: string;
+  updated_at: string;
+  [key: string]: unknown;
+}
+
+export interface CreateTemplateOptions {
+  name: string;
+  description?: string | undefined;
+  image?: string | null | undefined;
+  cpus?: number | undefined;
+  memory_mb?: number | undefined;
+  disk_mb?: number | undefined;
+  timeout_minutes?: number | null | undefined;
+  auto_suspend_seconds?: number | null | undefined;
+  internet?: boolean | undefined;
+  allow_hosts?: string[] | undefined;
+  blood_browser?: boolean | undefined;
+  env?: Record<string, string> | undefined;
+  default_ports?: number[] | undefined;
+}
+
+export interface UpdateTemplateOptions {
+  name?: string | undefined;
+  description?: string | undefined;
+  image?: string | null | undefined;
+  cpus?: number | undefined;
+  memory_mb?: number | undefined;
+  disk_mb?: number | undefined;
+  timeout_minutes?: number | null | undefined;
+  auto_suspend_seconds?: number | null | undefined;
+  internet?: boolean | undefined;
+  allow_hosts?: string[] | undefined;
+  blood_browser?: boolean | undefined;
+  env?: Record<string, string> | undefined;
+  default_ports?: number[] | undefined;
+}
+
+export interface DeleteTemplateResult {
+  id: string;
+  deleted: boolean;
+}
+
 export interface RegisteredAgentClaim {
   claim_id: string;
   code: string;
@@ -294,9 +379,23 @@ export interface FleetNode {
   gpu_type?: string | null;
   gpu_count?: number;
   used_gpus?: number;
+  gpu_available?: boolean;
+  tags?: unknown;
   snapshots?: string[];
   status: NodeStatus;
+  effective_status?: string;
+  stale?: boolean;
   last_heartbeat?: number;
+  last_heartbeat_at?: string;
+}
+
+export interface UpdateNodeOptions {
+  status?: NodeStatus | undefined;
+  region?: string | undefined;
+  gpu_available?: boolean | undefined;
+  tags?: unknown;
+  nodeToken?: string | undefined;
+  node_token?: string | undefined;
 }
 
 export interface ScheduleSandboxOptions {
@@ -374,6 +473,25 @@ export interface OrgUsageSummary {
   totals?: UsageTotals;
   recent_usage_events?: UsageEvent[];
   recent_ledger?: CreditLedgerEntry[];
+}
+
+export type UsageExportFormat = "csv" | "json";
+
+export interface UsageExportEntry {
+  id: string;
+  sandbox_id: string | null;
+  metric: string;
+  quantity: number;
+  unit_microdollars: number;
+  cost_microdollars: number;
+  created_at: string;
+}
+
+export interface UsageExportJson {
+  org_id: string;
+  count: number;
+  total_cost_microdollars: number;
+  entries: UsageExportEntry[];
 }
 
 export interface AddCreditsOptions {
@@ -493,6 +611,8 @@ export interface CreateCloudSandboxOptions {
   allow_hosts?: string[] | undefined;
   secrets?: { host: string; header: string; value: string }[] | undefined;
   snapshot?: string | undefined;
+  template_id?: string | undefined;
+  template?: string | undefined;
   gpu_type?: string | undefined;
   gpu_count?: number | undefined;
   idempotencyKey?: string | undefined;
@@ -760,6 +880,82 @@ export interface ThreadBrowseResponse {
   content_type: string;
   content: unknown;
   base64: string | null;
+  bytes_len: number;
+}
+
+export type CheckpointKind = "git_ref" | "workspace_bundle" | "vm_snapshot";
+
+export interface CheckpointRecord {
+  id: string;
+  thread_id: string;
+  label: string;
+  kind: CheckpointKind | string;
+  ref_value: string;
+  files_count: number;
+  created_at: string;
+}
+
+export interface CreateCheckpointOptions {
+  label?: string | undefined;
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+}
+
+export interface RestoreCheckpointOptions {
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+}
+
+export interface RestoreCheckpointResponse {
+  restored: boolean;
+  checkpoint: CheckpointRecord;
+  files_restored: number;
+}
+
+export interface ForkThreadOptions {
+  title?: string | undefined;
+  harness?: HarnessKind | undefined;
+  model?: string | undefined;
+  effort?: EffortLevel | undefined;
+  up_to_event_id?: number | undefined;
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+}
+
+export interface ForkThreadResponse {
+  thread: ThreadRecord;
+  copied_events: number;
+  forked_from: string;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface ThreadFilesOptions {
+  path?: string | undefined;
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+}
+
+export interface ThreadFilesResponse {
+  path: string;
+  entries: WorkspaceFileEntry[];
+}
+
+export interface ThreadFileContentOptions {
+  smortbox_url?: string | undefined;
+  smortbox_api_key?: string | undefined;
+}
+
+export interface ThreadFileContentResponse {
+  path: string;
+  content: string | null;
+  base64: string | null;
+  is_binary: boolean;
   bytes_len: number;
 }
 
@@ -1183,6 +1379,49 @@ function isBrowserOptionsEnvelope(obj: Record<string, unknown>): boolean {
   return keys.length > 0 && keys.every((k) => BROWSER_JOB_KEYS.has(k));
 }
 
+function encodeArchiveUpload(
+  input: ArchiveUploadInput,
+): { body: Uint8Array | string; contentType: string } {
+  if (input instanceof Uint8Array) {
+    return { body: input, contentType: "application/x-tar" };
+  }
+  let entries: ArchiveUploadFile[];
+  if (Array.isArray(input)) {
+    entries = input;
+  } else if (
+    typeof input === "object" &&
+    input !== null &&
+    "files" in input &&
+    Array.isArray((input as { files: unknown }).files) &&
+    Object.keys(input).length === 1
+  ) {
+    entries = (input as { files: ArchiveUploadFile[] }).files;
+  } else if (typeof input === "object" && input !== null) {
+    const files = Object.entries(input as Record<string, string | Uint8Array>).map(([filePath, val]) => ({
+      path: filePath,
+      content_base64:
+        typeof val === "string" ? Buffer.from(val, "utf8").toString("base64") : Buffer.from(val).toString("base64"),
+    }));
+    return { body: JSON.stringify({ files }), contentType: "application/json" };
+  } else {
+    throw new TypeError("tarOrFiles must be a Uint8Array, array of file entries, or record");
+  }
+  const normalized = entries.map((entry) => {
+    if (typeof entry.content_base64 === "string") {
+      return { path: entry.path, content_base64: entry.content_base64 };
+    }
+    if (entry.content !== undefined) {
+      const b64 =
+        typeof entry.content === "string"
+          ? Buffer.from(entry.content, "utf8").toString("base64")
+          : Buffer.from(entry.content).toString("base64");
+      return { path: entry.path, content_base64: b64 };
+    }
+    throw new Error(`archive file entry for "${entry.path}" must provide content_base64 or content`);
+  });
+  return { body: JSON.stringify({ files: normalized }), contentType: "application/json" };
+}
+
 function sendHttp(
   baseUrl: string,
   method: string,
@@ -1475,6 +1714,33 @@ export class CloudClient {
     return this.json("DELETE", `/v1/keys/${encodeURIComponent(keyId)}`);
   }
 
+  rotateKey(keyId: string): Promise<RotatedApiKey> {
+    return this.json("POST", `/v1/keys/${encodeURIComponent(keyId)}/rotate`);
+  }
+
+  // ---------- Reusable Sandbox Templates ----------
+
+  async templates(): Promise<SandboxTemplate[]> {
+    const res = await this.json<{ templates?: SandboxTemplate[] } | SandboxTemplate[]>("GET", "/v1/templates");
+    return Array.isArray(res) ? res : (res.templates ?? []);
+  }
+
+  createTemplate(options: CreateTemplateOptions): Promise<SandboxTemplate> {
+    return this.json("POST", "/v1/templates", { ...options });
+  }
+
+  getTemplate(templateId: string): Promise<SandboxTemplate> {
+    return this.json("GET", `/v1/templates/${encodeURIComponent(templateId)}`);
+  }
+
+  updateTemplate(templateId: string, patch: UpdateTemplateOptions): Promise<SandboxTemplate> {
+    return this.json("PATCH", `/v1/templates/${encodeURIComponent(templateId)}`, { ...patch });
+  }
+
+  deleteTemplate(templateId: string): Promise<DeleteTemplateResult> {
+    return this.json("DELETE", `/v1/templates/${encodeURIComponent(templateId)}`);
+  }
+
   agentRegister(agentName: string, requestedScopes: string[]): Promise<RegisteredAgentClaim> {
     return this.json(
       "POST",
@@ -1545,6 +1811,19 @@ export class CloudClient {
     return Array.isArray(res) ? res : (res.nodes ?? []);
   }
 
+  updateNode(nodeId: string, options: UpdateNodeOptions = {}): Promise<FleetNode> {
+    const { nodeToken, node_token, ...body } = options;
+    const effectiveToken = nodeToken ?? node_token;
+    const path = `/v1/nodes/${encodeURIComponent(nodeId)}`;
+    if (effectiveToken) {
+      return this.json("PATCH", path, { ...body }, {
+        auth: false,
+        headers: { "X-Node-Token": effectiveToken },
+      });
+    }
+    return this.json("PATCH", path, { ...body }, { useNodeToken: true });
+  }
+
   schedule(options: ScheduleSandboxOptions = {}): Promise<ScheduledSandbox> {
     return this.json("POST", "/v1/schedule", { ...options });
   }
@@ -1562,6 +1841,63 @@ export class CloudClient {
 
   getSandbox(sandboxId: string): Promise<CloudSandbox> {
     return this.json("GET", `/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+  }
+
+  sandboxStats(sandboxId: string): Promise<SandboxStats> {
+    return this.json("GET", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/stats`);
+  }
+
+  async sandboxArchiveUpload(
+    sandboxId: string,
+    tarOrFiles: ArchiveUploadInput,
+    options: ArchiveUploadOptions = {},
+  ): Promise<ArchiveUploadResult> {
+    const targetPath = options.path ?? "/workspace";
+    const { body, contentType } = encodeArchiveUpload(tarOrFiles);
+    const query = new URLSearchParams({ path: targetPath }).toString();
+    const { content } = await this.#requestWithMeta(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/archive?${query}`,
+      body,
+      { headers: { "Content-Type": contentType, Accept: "application/json" } },
+    );
+    if (content.byteLength === 0) return {} as ArchiveUploadResult;
+    return JSON.parse(new TextDecoder().decode(content)) as ArchiveUploadResult;
+  }
+
+  sandboxArchiveDownload(
+    sandboxId: string,
+    options: ArchiveDownloadOptions & { format: "json" },
+  ): Promise<ArchiveDownloadJson>;
+  sandboxArchiveDownload(
+    sandboxId: string,
+    options?: ArchiveDownloadOptions & { format?: "tar" | undefined },
+  ): Promise<Uint8Array>;
+  sandboxArchiveDownload(
+    sandboxId: string,
+    options?: ArchiveDownloadOptions,
+  ): Promise<Uint8Array | ArchiveDownloadJson>;
+  async sandboxArchiveDownload(
+    sandboxId: string,
+    options: ArchiveDownloadOptions = {},
+  ): Promise<Uint8Array | ArchiveDownloadJson> {
+    const targetPath = options.path ?? "/workspace";
+    const format = (options.format ?? "tar").trim().toLowerCase();
+    if (format !== "tar" && format !== "json") {
+      throw new Error(`format must be 'tar' or 'json', got "${options.format}"`);
+    }
+    const query = new URLSearchParams({ path: targetPath, format }).toString();
+    const accept = format === "json" ? "application/json" : "application/x-tar";
+    const { content } = await this.#requestWithMeta(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/archive?${query}`,
+      undefined,
+      { headers: { Accept: accept } },
+    );
+    if (format === "json") {
+      return (content.byteLength === 0 ? {} : JSON.parse(new TextDecoder().decode(content))) as ArchiveDownloadJson;
+    }
+    return content;
   }
 
   deleteSandbox(
@@ -1621,6 +1957,26 @@ export class CloudClient {
 
   usage(): Promise<OrgUsageSummary> {
     return this.json("GET", "/v1/usage");
+  }
+
+  usageExport(format: "json"): Promise<UsageExportJson>;
+  usageExport(format?: "csv"): Promise<string>;
+  usageExport(format?: UsageExportFormat): Promise<string | UsageExportJson>;
+  async usageExport(format: UsageExportFormat = "csv"): Promise<string | UsageExportJson> {
+    const fmt = format.trim().toLowerCase();
+    if (fmt !== "csv" && fmt !== "json") {
+      throw new Error(`format must be 'csv' or 'json', got "${format}"`);
+    }
+    const query = new URLSearchParams({ format: fmt }).toString();
+    const accept = fmt === "json" ? "application/json" : "text/csv, text/plain, */*";
+    const { content } = await this.#requestWithMeta("GET", `/v1/usage/export?${query}`, undefined, {
+      headers: { Accept: accept },
+    });
+    const text = new TextDecoder().decode(content);
+    if (fmt === "json") {
+      return (text.trim() ? JSON.parse(text) : {}) as UsageExportJson;
+    }
+    return text;
   }
 
   addCredits(options: AddCreditsOptions): Promise<CreditGrantResult> {
@@ -1960,9 +2316,11 @@ export class RunnerClient {
     path: string,
     body?: string | Uint8Array,
     extraHeaders?: Record<string, string>,
+    options: { auth?: boolean } = {},
   ): Promise<Uint8Array> {
     const headers: Record<string, string | number> = {};
-    if (this.#key) {
+    const auth = options.auth ?? true;
+    if (auth && this.#key) {
       if (this.#authHeader === "both" || this.#authHeader === "x-api-key") {
         headers["X-API-Key"] = this.#key;
       }
@@ -1985,6 +2343,20 @@ export class RunnerClient {
 
   healthz(): Promise<{ status: string; service: string; version?: string }> {
     return this.json("GET", "/healthz");
+  }
+
+  async metrics(token?: string): Promise<string> {
+    const accept = "text/plain; version=0.0.4, text/plain, */*";
+    const raw = token
+      ? await this.request(
+          "GET",
+          "/metrics",
+          undefined,
+          { Authorization: `Bearer ${token}`, "X-Runner-Token": token, Accept: accept },
+          { auth: false },
+        )
+      : await this.request("GET", "/metrics", undefined, { Accept: accept });
+    return new TextDecoder().decode(raw);
   }
 
   harnesses(): Promise<HarnessDescriptor[]> {
@@ -2055,6 +2427,53 @@ export class RunnerClient {
 
   browse(threadId: string, req: ThreadBrowseRequest): Promise<ThreadBrowseResponse> {
     return this.json("POST", `/v1/threads/${encodeURIComponent(threadId)}/browse`, { ...req });
+  }
+
+  async checkpoints(threadId: string, limit = 50): Promise<CheckpointRecord[]> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    const res = await this.json<{ checkpoints?: CheckpointRecord[] } | CheckpointRecord[]>(
+      "GET",
+      `/v1/threads/${encodeURIComponent(threadId)}/checkpoints?${params.toString()}`,
+    );
+    return Array.isArray(res) ? res : (res.checkpoints ?? []);
+  }
+
+  createCheckpoint(threadId: string, options: CreateCheckpointOptions = {}): Promise<CheckpointRecord> {
+    return this.json("POST", `/v1/threads/${encodeURIComponent(threadId)}/checkpoints`, { ...options });
+  }
+
+  restoreCheckpoint(
+    threadId: string,
+    checkpointId: string,
+    options: RestoreCheckpointOptions = {},
+  ): Promise<RestoreCheckpointResponse> {
+    return this.json(
+      "POST",
+      `/v1/threads/${encodeURIComponent(threadId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+      { ...options },
+    );
+  }
+
+  forkThread(threadId: string, options: ForkThreadOptions = {}): Promise<ForkThreadResponse> {
+    return this.json("POST", `/v1/threads/${encodeURIComponent(threadId)}/fork`, { ...options });
+  }
+
+  files(threadId: string, options: ThreadFilesOptions = {}): Promise<ThreadFilesResponse> {
+    const params = new URLSearchParams({ path: options.path ?? "." });
+    if (options.smortbox_url) params.set("smortbox_url", options.smortbox_url);
+    if (options.smortbox_api_key) params.set("smortbox_api_key", options.smortbox_api_key);
+    return this.json("GET", `/v1/threads/${encodeURIComponent(threadId)}/files?${params.toString()}`);
+  }
+
+  fileContent(
+    threadId: string,
+    path: string,
+    options: ThreadFileContentOptions = {},
+  ): Promise<ThreadFileContentResponse> {
+    const params = new URLSearchParams({ path });
+    if (options.smortbox_url) params.set("smortbox_url", options.smortbox_url);
+    if (options.smortbox_api_key) params.set("smortbox_api_key", options.smortbox_api_key);
+    return this.json("GET", `/v1/threads/${encodeURIComponent(threadId)}/files/content?${params.toString()}`);
   }
 
   deleteThread(threadId: string): Promise<{ deleted: boolean; id: string }> {

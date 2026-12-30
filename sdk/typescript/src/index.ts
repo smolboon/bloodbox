@@ -90,6 +90,78 @@ export interface FileEntry {
   bytes: number;
 }
 
+export interface GuestTelemetry {
+  reachable: boolean;
+  load_1m?: number | undefined;
+  load_5m?: number | undefined;
+  load_15m?: number | undefined;
+  mem_total_mb?: number | undefined;
+  mem_available_mb?: number | undefined;
+}
+
+export interface SandboxStats {
+  id: string;
+  name: string;
+  state: SandboxData["state"] | string;
+  image: string;
+  cpus: number;
+  memory_mb: number;
+  disk_mb: number;
+  internet: boolean;
+  uptime_seconds: number;
+  expires_in_seconds: number | null;
+  auto_suspend_seconds: number;
+  ports_count: number;
+  allow_hosts_count: number;
+  secrets_count: number;
+  created_at: string;
+  expires_at: string;
+  processes_count?: number | undefined;
+  guest?: GuestTelemetry | undefined;
+  [key: string]: unknown;
+}
+
+export interface ArchiveUploadFile {
+  path: string;
+  content_base64?: string | undefined;
+  content?: string | Uint8Array | undefined;
+}
+
+export type ArchiveUploadInput =
+  | Uint8Array
+  | ArchiveUploadFile[]
+  | { files: ArchiveUploadFile[] }
+  | Record<string, string | Uint8Array>;
+
+export interface ArchiveUploadOptions {
+  path?: string | undefined;
+}
+
+export interface ArchiveUploadResult {
+  path: string;
+  files_written: number;
+  bytes_written: number;
+  paths: string[];
+}
+
+export type ArchiveFormat = "tar" | "json";
+
+export interface ArchiveDownloadOptions {
+  path?: string | undefined;
+  format?: ArchiveFormat | undefined;
+}
+
+export interface ArchiveFileEntry {
+  path: string;
+  size: number;
+  content_base64: string;
+}
+
+export interface ArchiveDownloadJson {
+  path: string;
+  files: ArchiveFileEntry[];
+}
+
 export interface Snapshot {
   id: string;
   name: string;
@@ -239,6 +311,49 @@ function isBrowserOptionsEnvelope(obj: Record<string, unknown>): boolean {
   if ("url" in obj || "html" in obj || "sandbox_id" in obj || "session" in obj) return true;
   const keys = Object.keys(obj);
   return keys.length > 0 && keys.every((k) => BROWSER_JOB_KEYS.has(k));
+}
+
+function encodeArchiveUpload(
+  input: ArchiveUploadInput,
+): { body: Uint8Array | string; contentType: string } {
+  if (input instanceof Uint8Array) {
+    return { body: input, contentType: "application/x-tar" };
+  }
+  let entries: ArchiveUploadFile[];
+  if (Array.isArray(input)) {
+    entries = input;
+  } else if (
+    typeof input === "object" &&
+    input !== null &&
+    "files" in input &&
+    Array.isArray((input as { files: unknown }).files) &&
+    Object.keys(input).length === 1
+  ) {
+    entries = (input as { files: ArchiveUploadFile[] }).files;
+  } else if (typeof input === "object" && input !== null) {
+    const files = Object.entries(input as Record<string, string | Uint8Array>).map(([filePath, val]) => ({
+      path: filePath,
+      content_base64:
+        typeof val === "string" ? Buffer.from(val, "utf8").toString("base64") : Buffer.from(val).toString("base64"),
+    }));
+    return { body: JSON.stringify({ files }), contentType: "application/json" };
+  } else {
+    throw new TypeError("tarOrFiles must be a Uint8Array, array of file entries, or record");
+  }
+  const normalized = entries.map((entry) => {
+    if (typeof entry.content_base64 === "string") {
+      return { path: entry.path, content_base64: entry.content_base64 };
+    }
+    if (entry.content !== undefined) {
+      const b64 =
+        typeof entry.content === "string"
+          ? Buffer.from(entry.content, "utf8").toString("base64")
+          : Buffer.from(entry.content).toString("base64");
+      return { path: entry.path, content_base64: b64 };
+    }
+    throw new Error(`archive file entry for "${entry.path}" must provide content_base64 or content`);
+  });
+  return { body: JSON.stringify({ files: normalized }), contentType: "application/json" };
 }
 
 /** A connection to a smortbox server. */
@@ -449,6 +564,50 @@ export class Sandbox {
 
   listFiles(path: string): Promise<FileEntry[]> {
     return this.#server.json("GET", `${this.#path}/files/list?path=${encodeURIComponent(path)}`);
+  }
+
+  /** Returns live resource allocation, lifecycle timing, process count, and guest telemetry. */
+  stats(): Promise<SandboxStats> {
+    return this.#server.json("GET", `${this.#path}/stats`);
+  }
+
+  /** Uploads a POSIX tar archive (`Uint8Array`) or JSON file batch (`Array` / object) into the sandbox. */
+  async archiveUpload(
+    tarOrFiles: ArchiveUploadInput,
+    options: ArchiveUploadOptions = {},
+  ): Promise<ArchiveUploadResult> {
+    const targetPath = options.path ?? "/workspace";
+    const { body, contentType } = encodeArchiveUpload(tarOrFiles);
+    const query = new URLSearchParams({ path: targetPath }).toString();
+    const { content } = await this.#server.requestWithMeta("POST", `${this.#path}/archive?${query}`, body, {
+      contentType,
+      accept: "application/json",
+    });
+    if (content.byteLength === 0) return {} as ArchiveUploadResult;
+    return JSON.parse(new TextDecoder().decode(content)) as ArchiveUploadResult;
+  }
+
+  /** Downloads a directory archive as raw POSIX tar bytes (`format: "tar"`) or structured JSON (`format: "json"`). */
+  archiveDownload(options: ArchiveDownloadOptions & { format: "json" }): Promise<ArchiveDownloadJson>;
+  archiveDownload(options?: ArchiveDownloadOptions & { format?: "tar" | undefined }): Promise<Uint8Array>;
+  archiveDownload(options?: ArchiveDownloadOptions): Promise<Uint8Array | ArchiveDownloadJson>;
+  async archiveDownload(
+    options: ArchiveDownloadOptions = {},
+  ): Promise<Uint8Array | ArchiveDownloadJson> {
+    const targetPath = options.path ?? "/workspace";
+    const format = (options.format ?? "tar").trim().toLowerCase();
+    if (format !== "tar" && format !== "json") {
+      throw new Error(`format must be 'tar' or 'json', got "${options.format}"`);
+    }
+    const query = new URLSearchParams({ path: targetPath, format }).toString();
+    const accept = format === "json" ? "application/json" : "application/x-tar";
+    const { content } = await this.#server.requestWithMeta("GET", `${this.#path}/archive?${query}`, undefined, {
+      accept,
+    });
+    if (format === "json") {
+      return (content.byteLength === 0 ? {} : JSON.parse(new TextDecoder().decode(content))) as ArchiveDownloadJson;
+    }
+    return content;
   }
 
   /** Starts a program that keeps running in the background. */
@@ -694,6 +853,8 @@ export {
   type CdpTokenVerifyResult,
   type CdpVersionInfo,
   type CdpWsUrlOptions,
+  type CheckpointKind,
+  type CheckpointRecord,
   type ClaimDecision,
   type ClaimStatus,
   type CloudConnection,
@@ -705,16 +866,19 @@ export {
   type CommitOptions,
   type ComputerAccess,
   type CreateAutomationOptions,
+  type CreateCheckpointOptions,
   type CreateCloudSandboxOptions,
   type CreatedApiKey,
   type CreatedWebhook,
   type CreateKeyOptions,
   type CreateOrgOptions,
   type CreateOrgResult,
+  type CreateTemplateOptions,
   type CreateThreadOptions,
   type CredentialMeta,
   type CreditGrantResult,
   type CreditLedgerEntry,
+  type DeleteTemplateResult,
   type DiffFileEntry,
   type EffortLevel,
   type EnvironmentRecord,
@@ -723,6 +887,8 @@ export {
   type ExecutionMode,
   type FleetNode,
   type ForkCloudSandboxOptions,
+  type ForkThreadOptions,
+  type ForkThreadResponse,
   type GitVerifyResponse,
   type GuardDecision,
   type GuardVerdict,
@@ -749,8 +915,12 @@ export {
   type RegisterNodeOptions,
   type ResolvedAgentClaim,
   type ResolvedOrgSecret,
+  type RestoreCheckpointOptions,
+  type RestoreCheckpointResponse,
   type RevokedApiKey,
+  type RotatedApiKey,
   type RunnerConnection,
+  type SandboxTemplate,
   type ScheduledSandbox,
   type ScheduleSandboxOptions,
   type SearchThreadsOptions,
@@ -780,18 +950,28 @@ export {
   type ThreadExecResult,
   type ThreadExportFormat,
   type ThreadExportJson,
+  type ThreadFileContentOptions,
+  type ThreadFileContentResponse,
+  type ThreadFilesOptions,
+  type ThreadFilesResponse,
   type ThreadRecord,
   type ThreadSearchHit,
   type ThreadState,
   type UntrackedFile,
+  type UpdateNodeOptions,
+  type UpdateTemplateOptions,
   type UpdateThreadOptions,
   type UpsertEnvironmentOptions,
   type UpsertMemberOptions,
   type UsageCostBreakdown,
   type UsageEvent,
+  type UsageExportEntry,
+  type UsageExportFormat,
+  type UsageExportJson,
   type UsageTotals,
   type VerifyCdpTokenOptions,
   type WebhookDelivery,
   type WebhookInfo,
+  type WorkspaceFileEntry,
   type WorkspacePatch,
 } from "./platform.js";

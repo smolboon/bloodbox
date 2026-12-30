@@ -10,6 +10,7 @@ It only needs Python's standard library. Settings come from SMORTBOX_URL and SMO
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import urllib.error
@@ -17,7 +18,7 @@ import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 __all__ = [
     "Smortbox", "SmortboxError", "FileEntry", "Output", "Program", "Result", "Sandbox", "Secret", "Snapshot",
@@ -97,6 +98,49 @@ class Secret:
 def _build(kind: Any, data: Mapping[str, Any]) -> Any:
     """Ignores fields that a newer server may send."""
     return kind(**{field.name: data[field.name] for field in fields(kind)})
+
+
+def _encode_archive_upload(tar_bytes_or_files: Any) -> tuple[bytes, str]:
+    """Encodes a tar archive (`bytes`/`bytearray`) or JSON file batch for `/archive` upload."""
+    if isinstance(tar_bytes_or_files, (bytes, bytearray, memoryview)):
+        return bytes(tar_bytes_or_files), "application/x-tar"
+    if isinstance(tar_bytes_or_files, Mapping):
+        if (
+            "files" in tar_bytes_or_files
+            and len(tar_bytes_or_files) == 1
+            and isinstance(tar_bytes_or_files["files"], Sequence)
+            and not isinstance(tar_bytes_or_files["files"], (str, bytes, bytearray))
+        ):
+            entries: Sequence[Any] = tar_bytes_or_files["files"]
+        else:
+            files_list = []
+            for file_path, content in tar_bytes_or_files.items():
+                raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+                files_list.append({
+                    "path": str(file_path),
+                    "content_base64": base64.b64encode(raw).decode("ascii"),
+                })
+            return json.dumps({"files": files_list}).encode("utf-8"), "application/json"
+    elif isinstance(tar_bytes_or_files, Sequence) and not isinstance(tar_bytes_or_files, str):
+        entries = tar_bytes_or_files
+    else:
+        raise TypeError("tar_bytes_or_files must be bytes, bytearray, a list of file dicts, or a dict")
+
+    normalized: list[dict[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise TypeError("each file entry must be a mapping with 'path' and 'content_base64' or 'content'")
+        item_path = str(entry["path"])
+        if "content_base64" in entry and entry["content_base64"] is not None:
+            b64 = str(entry["content_base64"])
+        elif "content" in entry and entry["content"] is not None:
+            raw_val = entry["content"]
+            raw_bytes = raw_val.encode("utf-8") if isinstance(raw_val, str) else bytes(raw_val)
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+        else:
+            raise ValueError(f"file entry for {item_path!r} must include 'content_base64' or 'content'")
+        normalized.append({"path": item_path, "content_base64": b64})
+    return json.dumps({"files": normalized}).encode("utf-8"), "application/json"
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -320,6 +364,45 @@ class Sandbox:
     def list_files(self, path: str) -> list[FileEntry]:
         found = self._json("GET", f"/files/list?path={quote(path, safe='')}")
         return [_build(FileEntry, entry) for entry in found]
+
+    def stats(self) -> dict[str, Any]:
+        """Returns live resource allocation, lifecycle timing, process count, and guest telemetry."""
+        return self._json("GET", "/stats")
+
+    def archive_upload(
+        self,
+        tar_bytes_or_files: bytes | bytearray | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        *,
+        path: str = "/workspace",
+    ) -> dict[str, Any]:
+        """Uploads a POSIX tar archive (`bytes`/`bytearray`) or JSON file batch (`list`/`dict`) to `/archive`."""
+        payload, content_type = _encode_archive_upload(tar_bytes_or_files)
+        query = urlencode({"path": path})
+        raw, _ = self._server._send(
+            "POST",
+            f"{self._path}/archive?{query}",
+            payload,
+            content_type=content_type,
+            accept="application/json",
+        )
+        return json.loads(raw) if raw else {}
+
+    def archive_download(
+        self,
+        *,
+        path: str = "/workspace",
+        format: str = "tar",
+    ) -> bytes | dict[str, Any]:
+        """Downloads a directory archive as raw POSIX tar `bytes` (`format='tar'`) or parsed JSON `dict` (`format='json'`)."""
+        fmt = format.strip().lower()
+        if fmt not in ("tar", "json"):
+            raise ValueError(f"format must be 'tar' or 'json', got {format!r}")
+        query = urlencode({"path": path, "format": fmt})
+        accept = "application/json" if fmt == "json" else "application/x-tar"
+        raw, _ = self._server._send("GET", f"{self._path}/archive?{query}", accept=accept)
+        if fmt == "json":
+            return json.loads(raw) if raw else {}
+        return raw
 
     def start(self, command: str, *, env: Mapping[str, str] | None = None, cwd: str | None = None) -> Program:
         """Starts a program that keeps running in the background."""

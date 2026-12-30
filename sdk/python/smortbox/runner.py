@@ -113,13 +113,14 @@ class RunnerClient:
         *,
         headers: Mapping[str, str] | None = None,
         accept: str = "application/json",
+        auth: bool = True,
     ) -> bytes:
         """Sends one HTTP request to `smortbox-runner`. `path` must start with `/`."""
         req = urllib.request.Request(f"{self._url}{path}", data=body, method=method)
         req.add_header("Accept", accept)
         if body is not None:
             req.add_header("Content-Type", "application/json")
-        if self._key:
+        if auth and self._key:
             if self._auth_header in ("both", "x-api-key"):
                 req.add_header("X-API-Key", self._key)
             if self._auth_header in ("both", "bearer"):
@@ -158,6 +159,21 @@ class RunnerClient:
     def healthz(self) -> dict[str, Any]:
         """Checks runner liveness."""
         return self._json("GET", "/healthz")
+
+    def metrics(self, token: str | None = None) -> str:
+        """Fetches raw Prometheus exposition text from `GET /metrics`."""
+        accept = "text/plain; version=0.0.4, text/plain, */*"
+        if token:
+            raw = self.request(
+                "GET",
+                "/metrics",
+                headers={"Authorization": f"Bearer {token}", "X-Runner-Token": token},
+                accept=accept,
+                auth=False,
+            )
+        else:
+            raw = self.request("GET", "/metrics", accept=accept)
+        return raw.decode("utf-8", errors="replace")
 
     def harnesses(self) -> list[dict[str, Any]]:
         """Lists supported coding agent harnesses and local binary availability."""
@@ -294,6 +310,112 @@ class RunnerClient:
             if value is not None:
                 body[key] = value
         return self._json("POST", f"/v1/threads/{quote(thread_id, safe='')}/browse", body)
+
+    def checkpoints(self, thread_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Lists persisted checkpoints for a thread (`GET /v1/threads/{thread_id}/checkpoints`)."""
+        params = urlencode({"limit": limit})
+        data = self._json("GET", f"/v1/threads/{quote(thread_id, safe='')}/checkpoints?{params}")
+        return list(data["checkpoints"]) if isinstance(data, dict) and "checkpoints" in data else list(data)
+
+    def create_checkpoint(
+        self,
+        thread_id: str,
+        *,
+        label: str | None = None,
+        smortbox_url: str | None = None,
+        smortbox_api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Captures a thread workspace bundle or live Cloud VM snapshot checkpoint."""
+        return self._json(
+            "POST",
+            f"/v1/threads/{quote(thread_id, safe='')}/checkpoints",
+            {
+                "label": label,
+                "smortbox_url": smortbox_url,
+                "smortbox_api_key": smortbox_api_key,
+            },
+        )
+
+    def restore_checkpoint(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        *,
+        smortbox_url: str | None = None,
+        smortbox_api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Restores a thread workspace or Cloud VM in place from a saved checkpoint."""
+        return self._json(
+            "POST",
+            f"/v1/threads/{quote(thread_id, safe='')}/checkpoints/{quote(checkpoint_id, safe='')}/restore",
+            {
+                "smortbox_url": smortbox_url,
+                "smortbox_api_key": smortbox_api_key,
+            },
+        )
+
+    def fork_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        harness: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        up_to_event_id: int | None = None,
+        smortbox_url: str | None = None,
+        smortbox_api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Forks a thread into an independent branch (git worktree or live Cloud VM fork)."""
+        return self._json(
+            "POST",
+            f"/v1/threads/{quote(thread_id, safe='')}/fork",
+            {
+                "title": title,
+                "harness": harness,
+                "model": model,
+                "effort": effort,
+                "up_to_event_id": up_to_event_id,
+                "smortbox_url": smortbox_url,
+                "smortbox_api_key": smortbox_api_key,
+            },
+        )
+
+    def files(
+        self,
+        thread_id: str,
+        *,
+        path: str = ".",
+        smortbox_url: str | None = None,
+        smortbox_api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Lists directory entries in a thread's workspace or Cloud sandbox."""
+        params = _clean_dict(
+            {
+                "path": path,
+                "smortbox_url": smortbox_url,
+                "smortbox_api_key": smortbox_api_key,
+            }
+        )
+        return self._json("GET", f"/v1/threads/{quote(thread_id, safe='')}/files?{urlencode(params)}")
+
+    def file_content(
+        self,
+        thread_id: str,
+        path: str,
+        *,
+        smortbox_url: str | None = None,
+        smortbox_api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Reads a file's text or base64 content from a thread's workspace or Cloud sandbox."""
+        params = _clean_dict(
+            {
+                "path": path,
+                "smortbox_url": smortbox_url,
+                "smortbox_api_key": smortbox_api_key,
+            }
+        )
+        return self._json("GET", f"/v1/threads/{quote(thread_id, safe='')}/files/content?{urlencode(params)}")
 
     def delete_thread(self, thread_id: str) -> dict[str, Any]:
         """Deletes a thread and cleans up any isolated worktree."""

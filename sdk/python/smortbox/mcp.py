@@ -23,10 +23,11 @@ VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = (
     "Sandboxes are isolated Linux machines. Create one, run commands in it, and delete it when you're done. "
     "Commands run as a normal user in /work. Start servers with start_program, not with run_command. "
-    "When SMORTBOX_CLOUD_URL or SMORTBOX_RUNNER_URL are configured, you can also inspect Cloud org usage, "
+    "You can also inspect live sandbox stats, manage reusable Cloud org templates, inspect Cloud org usage, "
     "mint ephemeral SSH/CDP tokens, view audit logs, drive the 26 MB Blood Browser (render, markdown, "
-    "screenshot, extract, evaluate, pdf, links), run multi-harness threads, live-teleport sessions, spawn "
-    "parallel Zerg swarms, and create host-signed Git commits."
+    "screenshot, extract, evaluate, pdf, links, or thread-scoped browse), run multi-harness threads, "
+    "create/restore checkpoints, fork threads into independent branches or VMs, live-teleport sessions, "
+    "spawn parallel Zerg swarms, and create host-signed Git commits."
 )
 ID = {"sandbox_id": {"type": "string", "description": "The sandbox's ID"}}
 PATH = {"path": {"type": "string", "description": "An absolute path, such as /work/main.py"}}
@@ -218,6 +219,52 @@ def _browser_cdp_token(server: Smortbox, args: dict[str, Any]) -> Any:
         args["sandbox_id"],
         ttl_seconds=args.get("ttl_seconds"),
     )
+
+
+def _cloud_templates(server: Smortbox, args: dict[str, Any]) -> Any:
+    cloud = _cloud_client(server)
+    template_id = args.get("template_id")
+    if template_id:
+        return cloud.get_template(template_id)
+    return cloud.templates()
+
+
+def _cloud_create_template(server: Smortbox, args: dict[str, Any]) -> Any:
+    return _cloud_client(server).create_template(**args)
+
+
+def _sandbox_stats(server: Smortbox, args: dict[str, Any]) -> Any:
+    sandbox_id = args["sandbox_id"]
+    if os.environ.get("SMORTBOX_CLOUD_URL", "").strip():
+        return _cloud_client(server).sandbox_stats(sandbox_id)
+    return server._json("GET", f"/sandboxes/{quote(sandbox_id, safe='')}/stats")
+
+
+def _runner_browse(server: Smortbox, args: dict[str, Any]) -> Any:
+    thread_id = args.pop("thread_id")
+    op = args.pop("op")
+    return _runner_client(server).browse(thread_id, op, **args)
+
+
+def _runner_checkpoint(server: Smortbox, args: dict[str, Any]) -> Any:
+    runner = _runner_client(server)
+    thread_id = args["thread_id"]
+    action = str(args.get("action") or ("restore" if args.get("checkpoint_id") else "create")).strip().lower()
+    if action == "list":
+        return runner.checkpoints(thread_id, limit=args.get("limit", 50))
+    if action == "create":
+        return runner.create_checkpoint(thread_id, label=args.get("label"))
+    if action == "restore":
+        checkpoint_id = args.get("checkpoint_id")
+        if not checkpoint_id:
+            raise ValueError("smortbox_runner_checkpoint with action='restore' requires checkpoint_id")
+        return runner.restore_checkpoint(thread_id, checkpoint_id)
+    raise ValueError(f"unsupported checkpoint action '{action}'; expected create, list, or restore")
+
+
+def _runner_fork_thread(server: Smortbox, args: dict[str, Any]) -> Any:
+    thread_id = args.pop("thread_id")
+    return _runner_client(server).fork_thread(thread_id, **args)
 
 
 Tool = tuple[str, dict[str, Any], list[str], Callable[[Smortbox, dict[str, Any]], Any]]
@@ -479,6 +526,96 @@ TOOLS: dict[str, Tool] = {
         },
         ["sandbox_id"],
         _browser_cdp_token,
+    ),
+    "smortbox_cloud_templates": (
+        "List reusable organization sandbox templates, or fetch one template when template_id is provided",
+        {
+            "template_id": {"type": "string", "description": "Optional template ID to inspect a single template"},
+        },
+        [],
+        _cloud_templates,
+    ),
+    "smortbox_cloud_create_template": (
+        "Create a reusable organization sandbox template with default image, resources, network policy, and Blood Browser settings",
+        {
+            "name": {"type": "string", "description": "Unique template name within the organization"},
+            "description": {"type": "string", "description": "Optional template description"},
+            "image": {"type": "string", "description": "Default sandbox image (e.g. default, agent-browser, ci)"},
+            "cpus": {"type": "integer", "description": "Default vCPU count"},
+            "memory_mb": {"type": "integer", "description": "Default memory in MiB"},
+            "disk_mb": {"type": "integer", "description": "Default root disk size in MiB"},
+            "timeout_minutes": {"type": "integer", "description": "Default sandbox timeout in minutes"},
+            "auto_suspend_seconds": {"type": "integer", "description": "Idle seconds before auto-pausing"},
+            "internet": {"type": "boolean", "description": "Whether outbound internet access is enabled by default"},
+            "allow_hosts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Allowed outbound host patterns",
+            },
+            "blood_browser": {"type": "boolean", "description": "Enable isolated Blood Browser daemon by default"},
+            "env": {"type": "object", "description": "Default environment variables map"},
+            "default_ports": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Default exposed TCP ports",
+            },
+        },
+        ["name"],
+        _cloud_create_template,
+    ),
+    "smortbox_sandbox_stats": (
+        "Get live resource, process, port, and guest telemetry stats for a sandbox",
+        ID,
+        ["sandbox_id"],
+        _sandbox_stats,
+    ),
+    "smortbox_runner_browse": (
+        "Run a native Blood Browser operation scoped to a runner thread",
+        {
+            "thread_id": {"type": "string", "description": "The runner thread ID"},
+            "op": {
+                "type": "string",
+                "description": "Blood Browser op: markdown, html, text, links, metadata, tables, extract, evaluate, screenshot, pdf, or render",
+            },
+            "url": {"type": "string", "description": "Target HTTP(S) URL to open"},
+            "html": {"type": "string", "description": "Raw HTML document to render instead of fetching a URL"},
+            "selector": {"type": "string", "description": "Optional CSS selector to scope capture or extraction"},
+            "script": {"type": "string", "description": "JavaScript expression or script for evaluate"},
+            "spec": {"type": "object", "description": "CSS selector extraction specification object for extract"},
+            "full_page": {"type": "boolean", "description": "Capture full scrollable page height"},
+            "smortbox_url": {"type": "string", "description": "Optional Smortbox node/cloud URL override"},
+            "smortbox_api_key": {"type": "string", "description": "Optional Smortbox API key override"},
+        },
+        ["thread_id", "op"],
+        _runner_browse,
+    ),
+    "smortbox_runner_checkpoint": (
+        "Create, list, or restore thread checkpoints (local workspace bundle or live Cloud VM snapshot)",
+        {
+            "thread_id": {"type": "string", "description": "The runner thread ID"},
+            "action": {
+                "type": "string",
+                "description": "Checkpoint action: create, list, or restore (defaults to create, or restore when checkpoint_id is set)",
+            },
+            "label": {"type": "string", "description": "Optional label when creating a checkpoint"},
+            "checkpoint_id": {"type": "string", "description": "Checkpoint ID to restore when action is restore"},
+            "limit": {"type": "integer", "description": "Maximum checkpoints to return when action is list (default 50)"},
+        },
+        ["thread_id"],
+        _runner_checkpoint,
+    ),
+    "smortbox_runner_fork_thread": (
+        "Fork a runner thread into a new independent branch (git worktree or live Cloud VM fork)",
+        {
+            "thread_id": {"type": "string", "description": "The source runner thread ID to fork"},
+            "title": {"type": "string", "description": "Optional title for the forked thread"},
+            "harness": {"type": "string", "description": "Optional harness override for the forked thread"},
+            "model": {"type": "string", "description": "Optional model override for the forked thread"},
+            "effort": {"type": "string", "description": "Optional reasoning effort: low, medium, high, or max"},
+            "up_to_event_id": {"type": "integer", "description": "Optional event sequence ID to fork history up to"},
+        },
+        ["thread_id"],
+        _runner_fork_thread,
     ),
 }
 

@@ -16,6 +16,8 @@ const VALID_MEMBER_ROLES = new Set(["owner", "admin", "member"]);
 const VALID_EFFORT_LEVELS = new Set(["low", "medium", "high", "max"]);
 const VALID_COMPUTER_ACCESS = new Set(["off", "read", "ask", "full"]);
 const VALID_EXPORT_FORMATS = new Set(["markdown", "md", "json"]);
+const VALID_USAGE_EXPORT_FORMATS = new Set(["csv", "json"]);
+const VALID_NODE_STATUSES = new Set(["draining", "healthy", "online", "offline"]);
 const BROWSER_OP_MAP = new Map([
   ["render", "render"],
   ["markdown", "markdown"],
@@ -2126,12 +2128,34 @@ export async function runStatusCommand(args, io = {}) {
           error: health.error ?? `HTTP ${health.status}`,
           health: null,
           harnesses: null,
+          metrics: null,
         };
       }
-      const harnessesRes = await fetchWithTimeout(`${cleanRunnerUrl}/v1/harnesses`, {
-        headers: { Accept: "application/json", ...authHeaders(resolvedRunnerKey) },
-      });
+      const runnerMetricsHeaders = {
+        Accept: "text/plain; version=0.0.4, text/plain, */*",
+        ...authHeaders(resolvedRunnerKey),
+      };
+      if (resolvedRunnerKey) {
+        runnerMetricsHeaders["X-Runner-Token"] = resolvedRunnerKey;
+      }
+      const [harnessesRes, metricsRes] = await Promise.all([
+        fetchWithTimeout(`${cleanRunnerUrl}/v1/harnesses`, {
+          headers: { Accept: "application/json", ...authHeaders(resolvedRunnerKey) },
+        }),
+        fetchWithTimeout(`${cleanRunnerUrl}/metrics`, {
+          headers: runnerMetricsHeaders,
+        }),
+      ]);
       const parsedHarnesses = harnessesRes.ok ? tryParseJson(harnessesRes.text) : null;
+      const metrics = metricsRes.ok
+        ? {
+            available: true,
+            sample_count: parsePrometheusSamples(metricsRes.text).length,
+          }
+        : {
+            available: false,
+            http_status: metricsRes.status,
+          };
       return {
         url: cleanRunnerUrl,
         reachable: true,
@@ -2141,6 +2165,7 @@ export async function runStatusCommand(args, io = {}) {
         error: null,
         health: tryParseJson(health.text) ?? health.text.trim(),
         harnesses: Array.isArray(parsedHarnesses) ? parsedHarnesses : null,
+        metrics,
       };
     })(),
   ]);
@@ -2182,9 +2207,14 @@ export async function runStatusCommand(args, io = {}) {
         extras.push(`version=${svc.info.version}`);
       }
     }
-    if (name === "runner" && Array.isArray(svc.harnesses)) {
-      const avail = svc.harnesses.filter((h) => h.available).length;
-      extras.push(`harnesses=${avail}/${svc.harnesses.length} available`);
+    if (name === "runner") {
+      if (Array.isArray(svc.harnesses)) {
+        const avail = svc.harnesses.filter((h) => h.available).length;
+        extras.push(`harnesses=${avail}/${svc.harnesses.length} available`);
+      }
+      if (svc.metrics) {
+        extras.push(svc.metrics.available ? `metrics=${svc.metrics.sample_count} samples` : "metrics=unavailable");
+      }
     }
     stdout.write(`  ${name.padEnd(8)} [REACHABLE] ${svc.url} (${extras.join(", ")})\n`);
   }
@@ -2193,25 +2223,33 @@ export async function runStatusCommand(args, io = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 9. smortbox cloud <metrics|health>
+// 9. smortbox cloud <metrics|health|rotate-key|usage-export|drain-node>
 // ---------------------------------------------------------------------------
 
 export function cloudHelpText() {
   return `Usage: smortbox cloud <subcommand> [options]
 
-Inspect Smortbox Cloud control plane telemetry and health.
+Inspect Smortbox Cloud control plane telemetry, health, keys, usage exports, and fleet nodes.
 
 Subcommands:
-  metrics               Fetch Prometheus exposition text from GET /metrics
-  health                Check Cloud control plane liveness via GET /healthz
+  metrics                         Fetch Prometheus exposition text from GET /metrics
+  health                          Check Cloud control plane liveness via GET /healthz
+  rotate-key <key-id>             Atomically revoke an active API key and mint a fresh replacement
+  usage-export                    Export org metered usage as CSV or JSON
+  drain-node <node-id>            Update a fleet node's operator status (draining, healthy, offline)
 
 Options:
-  --node-token <tok>    Authenticate GET /metrics with X-Node-Token instead of API key
-  --cloud-url <url>     Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
-  --api-key <key>       Override SMORTBOX_API_KEY
-  --home <path>         Override home directory for saved credentials
-  --json                Output structured JSON response
-  -h, --help            Show this help
+  --format <csv|json>             Export format for \`usage-export\` (default: csv)
+  -o, --out <path>                Write \`usage-export\` output to file
+  --status <state>                Target node status for \`drain-node\`: draining, healthy, online, or offline (default: draining)
+  --region <region>               Optional region override for \`drain-node\`
+  --gpu-available <true|false>    Optional GPU availability flag for \`drain-node\`
+  --node-token <tok>              Authenticate with X-Node-Token instead of API key (\`metrics\`, \`drain-node\`)
+  --cloud-url <url>               Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --api-key <key>                 Override SMORTBOX_API_KEY
+  --home <path>                   Override home directory for saved credentials
+  --json                          Output structured JSON response
+  -h, --help                      Show this help
 `;
 }
 
@@ -2236,6 +2274,12 @@ export async function runCloudCommand(args, io = {}) {
   let nodeToken;
   let homeDir = os.homedir();
   let jsonOut = false;
+  let format;
+  let outPath;
+  let nodeStatus;
+  let region;
+  let gpuAvailable;
+  const positional = [];
 
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -2253,12 +2297,42 @@ export async function runCloudCommand(args, io = {}) {
       const parsed = parseFlagValue(rest, i, "--node-token");
       nodeToken = parsed.value;
       i += parsed.consumed;
+    } else if (matchFlag(arg, "--format")) {
+      const parsed = parseFlagValue(rest, i, "--format");
+      const normalized = parsed.value.trim().toLowerCase();
+      if (!VALID_USAGE_EXPORT_FORMATS.has(normalized)) {
+        throw new Error(`invalid --format "${parsed.value}" (expected csv or json)`);
+      }
+      format = normalized;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "-o", "--out", "--output")) {
+      const parsed = parseFlagValue(rest, i, "-o/--out");
+      outPath = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--status")) {
+      const parsed = parseFlagValue(rest, i, "--status");
+      const normalized = parsed.value.trim().toLowerCase();
+      if (!VALID_NODE_STATUSES.has(normalized)) {
+        throw new Error(`invalid --status "${parsed.value}" (expected draining, healthy, online, or offline)`);
+      }
+      nodeStatus = normalized;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--region")) {
+      const parsed = parseFlagValue(rest, i, "--region");
+      region = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--gpu-available")) {
+      const parsed = parseFlagValue(rest, i, "--gpu-available");
+      gpuAvailable = parseBoolFlag(parsed.value, "--gpu-available");
+      i += parsed.consumed;
     } else if (matchFlag(arg, "--home")) {
       const parsed = parseFlagValue(rest, i, "--home");
       homeDir = parsed.value;
       i += parsed.consumed;
-    } else {
+    } else if (arg.startsWith("-")) {
       throw new Error(`unknown option for cloud ${subcommand}: ${arg}`);
+    } else {
+      positional.push(arg);
     }
   }
 
@@ -2300,18 +2374,347 @@ export async function runCloudCommand(args, io = {}) {
     return 0;
   }
 
-  throw new Error(`unknown cloud subcommand: ${subcommand} (expected metrics or health)`);
+  if (subcommand === "rotate-key") {
+    const keyId = positional[0];
+    if (!keyId) {
+      throw new Error("usage: smortbox cloud rotate-key <key-id>");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: `/v1/keys/${encodeURIComponent(keyId)}/rotate`,
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Rotated Key: ${data.rotated_from ?? keyId} -> ${data.key?.id ?? ""}\n`);
+    if (data.key?.name) stdout.write(`Name:        ${data.key.name}\n`);
+    if (Array.isArray(data.key?.scopes)) stdout.write(`Scopes:      ${data.key.scopes.join(",")}\n`);
+    stdout.write(`API Key:     ${data.api_key ?? data.plaintext ?? ""}\n`);
+    return 0;
+  }
+
+  if (subcommand === "usage-export") {
+    const effectiveFormat = format ?? (jsonOut ? "json" : "csv");
+    const params = new URLSearchParams({ format: effectiveFormat });
+    const accept = effectiveFormat === "json" ? "application/json" : "text/csv, text/plain, */*";
+    const { buffer } = await apiRaw({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/usage/export?${params.toString()}`,
+      apiKey: key,
+      requireAuth: true,
+      accept,
+    });
+    const rawText = buffer.toString("utf8");
+    let rendered = rawText;
+    if (effectiveFormat === "json") {
+      try {
+        rendered = `${JSON.stringify(JSON.parse(rawText), null, 2)}\n`;
+      } catch {
+        rendered = rawText.endsWith("\n") ? rawText : `${rawText}\n`;
+      }
+    } else if (rendered && !rendered.endsWith("\n")) {
+      rendered = `${rendered}\n`;
+    }
+    if (outPath) {
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+      fs.writeFileSync(outPath, rendered, "utf8");
+      stdout.write(`Wrote ${Buffer.byteLength(rendered)} bytes to ${outPath}\n`);
+    } else {
+      stdout.write(rendered);
+    }
+    return 0;
+  }
+
+  if (subcommand === "drain-node") {
+    const nodeId = positional[0];
+    if (!nodeId) {
+      throw new Error(
+        "usage: smortbox cloud drain-node <node-id> [--status draining|healthy|offline] [--node-token <tok>]",
+      );
+    }
+    const targetStatus = nodeStatus ?? "draining";
+    const effectiveNodeToken = nodeToken ?? (!key ? env.SMORTBOX_CLOUD_NODE_TOKEN : undefined);
+    const data = await apiJson({
+      baseUrl,
+      method: "PATCH",
+      apiPath: `/v1/nodes/${encodeURIComponent(nodeId)}`,
+      apiKey: effectiveNodeToken ? "" : key,
+      requireAuth: !effectiveNodeToken,
+      headers: effectiveNodeToken ? { "X-Node-Token": effectiveNodeToken } : {},
+      body: {
+        status: targetStatus,
+        region,
+        gpu_available: gpuAvailable,
+      },
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const effective = data.effective_status ? ` (effective=${data.effective_status})` : "";
+    const regionPart = data.region ? ` region=${data.region}` : "";
+    stdout.write(`Node ${data.id ?? nodeId}: status=${data.status ?? targetStatus}${effective}${regionPart}\n`);
+    return 0;
+  }
+
+  throw new Error(
+    `unknown cloud subcommand: ${subcommand} (expected metrics, health, rotate-key, usage-export, or drain-node)`,
+  );
 }
 
 // ---------------------------------------------------------------------------
-// 10. smortbox runner <exec|approvals|credentials|browse|update|search|export|runs|threads>
+// 9b. smortbox template <list|create|delete>
+// ---------------------------------------------------------------------------
+
+export function templateHelpText() {
+  return `Usage: smortbox template <subcommand> [options]
+
+Manage per-organization reusable sandbox templates on smortbox-cloud.
+
+Subcommands:
+  list                  List reusable sandbox templates in your organization
+  create                Create a reusable sandbox template
+  get <template-id>     Inspect a single sandbox template by ID
+  delete <template-id>  Delete a reusable sandbox template
+
+Options:
+  --name <name>         Template name (required for \`create\`)
+  --description <text>  Optional template description
+  --image <image>       Default sandbox image (e.g. default, agent-browser, ci)
+  --cpus <n>            Default vCPU count
+  --memory-mb <mb>      Default memory in MiB
+  --disk-mb <mb>        Default disk size in MiB
+  --timeout-minutes <n> Default sandbox timeout in minutes
+  --blood-browser       Enable isolated Blood Browser daemon by default
+  --no-blood-browser    Disable Blood Browser daemon by default
+  --internet <bool>     Enable/disable outbound internet (true|false)
+  --allow-hosts <a,b>   Comma-separated allowed outbound hosts
+  --cloud-url <url>     Cloud API base URL (default: SMORTBOX_CLOUD_URL or ${DEFAULT_CLOUD_URL})
+  --api-key <key>       Override SMORTBOX_API_KEY
+  --home <path>         Override home directory for saved credentials
+  --json                Output raw JSON response
+  -h, --help            Show this help
+`;
+}
+
+export async function runTemplateCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const env = io.env ?? process.env;
+
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
+    stdout.write(templateHelpText());
+    return 0;
+  }
+
+  const subcommand = args[0];
+  const rest = args.slice(1);
+  if (rest.includes("-h") || rest.includes("--help")) {
+    stdout.write(templateHelpText());
+    return 0;
+  }
+
+  let name;
+  let description;
+  let image;
+  let cpus;
+  let memoryMb;
+  let diskMb;
+  let timeoutMinutes;
+  let bloodBrowser;
+  let internet;
+  let allowHosts;
+  let cloudUrl;
+  let apiKey;
+  let homeDir = os.homedir();
+  let jsonOut = false;
+  const positional = [];
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--json") {
+      jsonOut = true;
+    } else if (arg === "--blood-browser") {
+      bloodBrowser = true;
+    } else if (arg.startsWith("--blood-browser=")) {
+      bloodBrowser = parseBoolFlag(arg.slice("--blood-browser=".length), "--blood-browser");
+    } else if (arg === "--no-blood-browser") {
+      bloodBrowser = false;
+    } else if (matchFlag(arg, "--name")) {
+      const parsed = parseFlagValue(rest, i, "--name");
+      name = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--description")) {
+      const parsed = parseFlagValue(rest, i, "--description");
+      description = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--image")) {
+      const parsed = parseFlagValue(rest, i, "--image");
+      image = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cpus")) {
+      const parsed = parseFlagValue(rest, i, "--cpus");
+      cpus = parsePositiveInt(parsed.value, "--cpus");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--memory-mb", "--memory")) {
+      const parsed = parseFlagValue(rest, i, "--memory-mb");
+      memoryMb = parsePositiveInt(parsed.value, "--memory-mb");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--disk-mb")) {
+      const parsed = parseFlagValue(rest, i, "--disk-mb");
+      diskMb = parsePositiveInt(parsed.value, "--disk-mb");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--timeout-minutes", "--timeout")) {
+      const parsed = parseFlagValue(rest, i, "--timeout-minutes");
+      timeoutMinutes = parsePositiveInt(parsed.value, "--timeout-minutes");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--internet")) {
+      const parsed = parseFlagValue(rest, i, "--internet");
+      internet = parseBoolFlag(parsed.value, "--internet");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--allow-hosts")) {
+      const parsed = parseFlagValue(rest, i, "--allow-hosts");
+      const items = parseCsvList(parsed.value);
+      allowHosts = allowHosts ? [...allowHosts, ...items] : items;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--cloud-url", "--url")) {
+      const parsed = parseFlagValue(rest, i, "--cloud-url");
+      cloudUrl = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--api-key")) {
+      const parsed = parseFlagValue(rest, i, "--api-key");
+      apiKey = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--home")) {
+      const parsed = parseFlagValue(rest, i, "--home");
+      homeDir = parsed.value;
+      i += parsed.consumed;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`unknown option for template ${subcommand}: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const { baseUrl, apiKey: key } = resolveCloudAuth({ apiKey, cloudUrl, homeDir, env });
+
+  if (subcommand === "list" || subcommand === "ls") {
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: "/v1/templates",
+      apiKey: key,
+      requireAuth: true,
+    });
+    const list = Array.isArray(data) ? data : (data.templates ?? []);
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(list, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Templates: ${list.length}\n`);
+    for (const tpl of list) {
+      const img = tpl.image ? ` image=${tpl.image}` : "";
+      const browser = tpl.blood_browser ? " [blood-browser]" : "";
+      stdout.write(`  ${tpl.id}  ${tpl.name}${img}  ${tpl.cpus ?? 1}vCPU/${tpl.memory_mb ?? 512}MB${browser}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "get") {
+    const templateId = positional[0];
+    if (!templateId) {
+      throw new Error("usage: smortbox template get <template-id>");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/templates/${encodeURIComponent(templateId)}`,
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Template:      ${data.id}\n`);
+    stdout.write(`Name:          ${data.name}\n`);
+    if (data.image) stdout.write(`Image:         ${data.image}\n`);
+    stdout.write(`Resources:     ${data.cpus ?? 1} vCPU, ${data.memory_mb ?? 512} MB RAM, ${data.disk_mb ?? 4096} MB disk\n`);
+    stdout.write(`Blood Browser: ${data.blood_browser ? "enabled" : "disabled"}\n`);
+    return 0;
+  }
+
+  if (subcommand === "create") {
+    const templateName = name || positional[0];
+    if (!templateName) {
+      throw new Error("template create requires --name <name>");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: "/v1/templates",
+      apiKey: key,
+      requireAuth: true,
+      body: {
+        name: templateName,
+        description,
+        image,
+        cpus,
+        memory_mb: memoryMb,
+        disk_mb: diskMb,
+        timeout_minutes: timeoutMinutes,
+        blood_browser: bloodBrowser,
+        internet,
+        allow_hosts: allowHosts,
+      },
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Created template ${data.id} (${data.name})\n`);
+    if (data.image) stdout.write(`  Image:         ${data.image}\n`);
+    stdout.write(`  Resources:     ${data.cpus ?? cpus ?? 1} vCPU, ${data.memory_mb ?? memoryMb ?? 512} MB RAM\n`);
+    if (data.blood_browser) stdout.write(`  Blood Browser: enabled\n`);
+    return 0;
+  }
+
+  if (subcommand === "delete" || subcommand === "rm" || subcommand === "del") {
+    const templateId = positional[0];
+    if (!templateId) {
+      throw new Error("usage: smortbox template delete <template-id>");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "DELETE",
+      apiPath: `/v1/templates/${encodeURIComponent(templateId)}`,
+      apiKey: key,
+      requireAuth: true,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Deleted template ${data.id ?? templateId}\n`);
+    return 0;
+  }
+
+  throw new Error(`unknown template subcommand: ${subcommand} (expected list, create, get, or delete)`);
+}
+
+// ---------------------------------------------------------------------------
+// 10. smortbox runner <exec|approvals|credentials|browse|update|search|export|runs|threads|checkpoint|checkpoints|restore|fork|files|file|metrics>
 // ---------------------------------------------------------------------------
 
 export function runnerHelpText() {
   return `Usage: smortbox runner <subcommand> [options]
 
-Drive smortbox-runner threads, Command Guard approvals, BYOS credentials,
-thread-scoped Blood Browser operations, search, export, and automation runs.
+Drive smortbox-runner threads, checkpoints, forks, workspace files, metrics, Command Guard
+approvals, BYOS credentials, thread-scoped Blood Browser operations, search, export, and automation runs.
 
 Subcommands:
   exec <thread-id> <command>       Execute a Command-Guard-checked shell command in a thread
@@ -2328,6 +2731,13 @@ Subcommands:
   export <thread-id>               Export a thread transcript as Markdown or JSON
   runs <automation-id>             List execution history runs for a scheduled automation
   threads                          List runner threads (with --include-side-chats / --include-archived)
+  checkpoint <thread-id>           Capture a workspace bundle or Cloud VM snapshot checkpoint
+  checkpoints <thread-id>          List saved checkpoints for a thread
+  restore <thread-id> <cp-id>      Restore a thread workspace or Cloud VM from a checkpoint
+  fork <thread-id>                 Fork a thread into a new independent branch or Cloud VM
+  files <thread-id>                List files in a thread workspace or Cloud sandbox
+  file <thread-id> <path>          Read a file from a thread workspace or Cloud sandbox
+  metrics                          Fetch Prometheus exposition text from Runner GET /metrics
 
 Common options:
   --runner-url <url>               Runner base URL (default: SMORTBOX_RUNNER_URL or ${DEFAULT_RUNNER_URL})
@@ -2348,6 +2758,14 @@ Subcommand options:
   export:       [--format markdown|json] [-o <path>]
   runs:         [--limit <n>]
   threads:      [--include-side-chats] [--include-archived]
+  checkpoint:   [--label <text>] [--smortbox-url <url>] [--smortbox-api-key <key>]
+  checkpoints:  [--limit <n>]
+  restore:      [--smortbox-url <url>] [--smortbox-api-key <key>]
+  fork:         [--title <text>] [--harness <name>] [--model <m>] [--effort low|medium|high|max]
+                [--up-to-event-id <n>]
+  files:        [--path <dir>]
+  file:         [-o <path>]
+  metrics:      [--token <runner-token>]
 `;
 }
 
@@ -2423,6 +2841,10 @@ export async function runRunnerCommand(args, io = {}) {
   let includeSideChats = false;
   let limit;
   let format;
+  let harness;
+  let upToEventId;
+  let filePath;
+  let runnerToken;
   const positional = [];
   let passthrough = false;
 
@@ -2548,6 +2970,22 @@ export async function runRunnerCommand(args, io = {}) {
         throw new Error(`invalid --format "${parsed.value}" (expected markdown or json)`);
       }
       format = parsed.value.toLowerCase() === "md" ? "markdown" : parsed.value.toLowerCase();
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--harness")) {
+      const parsed = parseFlagValue(rest, i, "--harness");
+      harness = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--up-to-event-id")) {
+      const parsed = parseFlagValue(rest, i, "--up-to-event-id");
+      upToEventId = parsePositiveInt(parsed.value, "--up-to-event-id");
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--path")) {
+      const parsed = parseFlagValue(rest, i, "--path");
+      filePath = parsed.value;
+      i += parsed.consumed;
+    } else if (matchFlag(arg, "--token", "--runner-token")) {
+      const parsed = parseFlagValue(rest, i, "--token");
+      runnerToken = parsed.value;
       i += parsed.consumed;
     } else if (arg.startsWith("-")) {
       throw new Error(`unknown option for runner ${subcommand}: ${arg}`);
@@ -2985,7 +3423,222 @@ export async function runRunnerCommand(args, io = {}) {
     return 0;
   }
 
+  if (subcommand === "checkpoint") {
+    const threadId = positional[0];
+    if (!threadId) {
+      throw new Error("usage: smortbox runner checkpoint <thread-id> [--label <text>]");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/checkpoints`,
+      apiKey: key,
+      body: {
+        label,
+        smortbox_url: smortboxUrl,
+        smortbox_api_key: smortboxApiKey,
+      },
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Checkpoint: ${data.id}\n`);
+    stdout.write(`Thread:     ${data.thread_id ?? threadId}\n`);
+    stdout.write(`Label:      ${data.label ?? ""}\n`);
+    stdout.write(`Kind:       ${data.kind ?? "workspace_bundle"}\n`);
+    stdout.write(`Files:      ${data.files_count ?? 0}\n`);
+    return 0;
+  }
+
+  if (subcommand === "checkpoints") {
+    const threadId = positional[0];
+    if (!threadId) {
+      throw new Error("usage: smortbox runner checkpoints <thread-id> [--limit N]");
+    }
+    const params = new URLSearchParams({ limit: String(limit ?? 50) });
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/checkpoints?${params.toString()}`,
+      apiKey: key,
+    });
+    const cps = Array.isArray(data) ? data : (data.checkpoints ?? []);
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(cps, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`Checkpoints (${threadId}): ${cps.length}\n`);
+    for (const cp of cps) {
+      stdout.write(`  ${cp.id}  [${cp.kind ?? "workspace_bundle"}]  ${cp.label ?? ""}  files=${cp.files_count ?? 0}  ${cp.created_at ?? ""}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "restore") {
+    const threadId = positional[0];
+    const checkpointId = positional[1];
+    if (!threadId || !checkpointId) {
+      throw new Error("usage: smortbox runner restore <thread-id> <checkpoint-id>");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+      apiKey: key,
+      body: {
+        smortbox_url: smortboxUrl,
+        smortbox_api_key: smortboxApiKey,
+      },
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(
+      `Restored checkpoint ${data.checkpoint?.id ?? checkpointId} on thread ${threadId} (files_restored=${data.files_restored ?? 0})\n`,
+    );
+    return 0;
+  }
+
+  if (subcommand === "fork") {
+    const threadId = positional[0];
+    if (!threadId) {
+      throw new Error("usage: smortbox runner fork <thread-id> [--title <text>] [--harness <name>]");
+    }
+    const data = await apiJson({
+      baseUrl,
+      method: "POST",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/fork`,
+      apiKey: key,
+      body: {
+        title,
+        harness,
+        model,
+        effort,
+        up_to_event_id: upToEventId,
+        smortbox_url: smortboxUrl,
+        smortbox_api_key: smortboxApiKey,
+      },
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const t = data.thread ?? {};
+    stdout.write(`Forked Thread: ${t.id ?? ""} (from ${data.forked_from ?? threadId})\n`);
+    if (t.title) stdout.write(`Title:         ${t.title}\n`);
+    if (t.harness) stdout.write(`Harness:       ${t.harness}\n`);
+    if (t.mode) stdout.write(`Mode:          ${t.mode}\n`);
+    if (data.copied_events !== undefined) stdout.write(`Copied Events: ${data.copied_events}\n`);
+    return 0;
+  }
+
+  if (subcommand === "files") {
+    const threadId = positional[0];
+    if (!threadId) {
+      throw new Error("usage: smortbox runner files <thread-id> [--path .]");
+    }
+    const targetPath = filePath ?? positional[1] ?? ".";
+    const params = new URLSearchParams({ path: targetPath });
+    if (smortboxUrl) params.set("smortbox_url", smortboxUrl);
+    if (smortboxApiKey) params.set("smortbox_api_key", smortboxApiKey);
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/files?${params.toString()}`,
+      apiKey: key,
+    });
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      return 0;
+    }
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    stdout.write(`Files (${threadId}:${data.path ?? targetPath}): ${entries.length}\n`);
+    for (const entry of entries) {
+      const kind = entry.is_dir ? "[dir] " : "[file]";
+      const sizePart = entry.is_dir ? "" : ` (${entry.size ?? 0}B)`;
+      stdout.write(`  ${kind}  ${entry.name}${sizePart}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "file") {
+    const threadId = positional[0];
+    const targetPath = positional[1] ?? filePath;
+    if (!threadId || !targetPath) {
+      throw new Error("usage: smortbox runner file <thread-id> <path>");
+    }
+    const params = new URLSearchParams({ path: targetPath });
+    if (smortboxUrl) params.set("smortbox_url", smortboxUrl);
+    if (smortboxApiKey) params.set("smortbox_api_key", smortboxApiKey);
+    const data = await apiJson({
+      baseUrl,
+      method: "GET",
+      apiPath: `/v1/threads/${encodeURIComponent(threadId)}/files/content?${params.toString()}`,
+      apiKey: key,
+    });
+    if (jsonOut) {
+      const rendered = `${JSON.stringify(data, null, 2)}\n`;
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(outPath, rendered, "utf8");
+        stdout.write(`Wrote ${Buffer.byteLength(rendered)} bytes to ${outPath}\n`);
+      } else {
+        stdout.write(rendered);
+      }
+      return 0;
+    }
+    if (data.is_binary && data.base64) {
+      const bytes = Buffer.from(data.base64, "base64");
+      if (outPath) {
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(outPath, bytes);
+        stdout.write(`Wrote ${bytes.byteLength} bytes to ${outPath}\n`);
+      } else {
+        stdout.write(`Binary file ${data.path ?? targetPath} (${data.bytes_len ?? bytes.byteLength} bytes; pass -o <file> or --json)\n`);
+      }
+      return 0;
+    }
+    const text = typeof data.content === "string" ? data.content : "";
+    if (outPath) {
+      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+      fs.writeFileSync(outPath, text, "utf8");
+      stdout.write(`Wrote ${Buffer.byteLength(text)} bytes to ${outPath}\n`);
+    } else {
+      stdout.write(text.endsWith("\n") || !text ? text : `${text}\n`);
+    }
+    return 0;
+  }
+
+  if (subcommand === "metrics") {
+    const headers = {};
+    const effectiveToken = runnerToken || key;
+    if (runnerToken) {
+      headers.Authorization = `Bearer ${runnerToken}`;
+      headers["X-Runner-Token"] = runnerToken;
+    } else if (effectiveToken) {
+      headers["X-Runner-Token"] = effectiveToken;
+    }
+    const { buffer } = await apiRaw({
+      baseUrl,
+      method: "GET",
+      apiPath: "/metrics",
+      apiKey: runnerToken ? "" : key,
+      requireAuth: false,
+      headers,
+      accept: "text/plain; version=0.0.4, text/plain, */*",
+    });
+    const text = buffer.toString("utf8");
+    if (jsonOut) {
+      stdout.write(`${JSON.stringify({ raw: text, samples: parsePrometheusSamples(text) }, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+    return 0;
+  }
+
   throw new Error(
-    `unknown runner subcommand: ${subcommand} (expected exec, approvals, credentials, browse, update, search, export, runs, or threads)`,
+    `unknown runner subcommand: ${subcommand} (expected exec, approvals, credentials, browse, update, search, export, runs, threads, checkpoint, checkpoints, restore, fork, files, file, or metrics)`,
   );
 }

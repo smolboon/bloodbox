@@ -20,6 +20,7 @@ Flags & environment fallbacks:
 - `--smortbox-api-key` / `SMORTBOX_API_KEY` — API key for sandbox operations.
 - `--blood-browser-url` / `SMORTBOX_BLOOD_BROWSER_URL` — optional direct Blood Browser pool URL for local/worktree `/browse` requests.
 - `--blood-browser-token` / `SMORTBOX_BLOOD_BROWSER_TOKEN` — optional bearer token for the Blood Browser pool.
+- `--runner-token` / `SMORTBOX_RUNNER_TOKEN` — optional bearer token (`Authorization: Bearer` or `X-Runner-Token`) protecting all `/v1/*` routes and `GET /metrics` (`/healthz` stays open).
 - `--worktrees-dir` — directory for isolated `git worktree` checkouts.
 - `--signing-key` — path to host-only PKCS#8 Ed25519 Git commit signing key.
 - `--sandbox-auth-dir` — directory containing transient sandbox BYOS auth files wiped by `prepare-sleep`.
@@ -151,6 +152,48 @@ Threads can invoke Blood Browser directly without spawning Chromium or external 
 
 ---
 
+## Checkpoints & Instant Rollback
+
+Every thread supports durable point-in-time checkpoints and instant workspace rollback (`POST/GET /v1/threads/{id}/checkpoints`, `POST /v1/threads/{id}/checkpoints/{checkpoint_id}/restore`):
+
+- **Local & Git Worktree Threads (`kind: "workspace_bundle"`)**: captures a bounded snapshot of all workspace files (`files_count`). Restoring overwrites modified files and removes extra files created after the checkpoint so the workspace matches the exact checkpointed state.
+- **Cloud Sandbox Threads (`kind: "vm_snapshot"`)**: triggers a live Firecracker snapshot (`POST /v1/sandboxes/{sandbox_id}/snapshot`) through the thread's bound `smortbox` / `smortbox-cloud` client and records the snapshot ID (`ref_value`). Restoring invokes in-place VM snapshot restore (`POST /v1/sandboxes/{sandbox_id}/restore`).
+- Every save and restore appends durable `checkpoint.created` / `checkpoint.restored` events to the thread journal.
+
+---
+
+## First-Class Thread Forking (`POST /v1/threads/{id}/fork`)
+
+Unlike read-only Side Chats (`is_side_chat: true`), `POST /v1/threads/{id}/fork` spawns a **full independent child thread** (`is_side_chat: false`, `parent_thread_id: <source_id>`):
+
+- Copies durable journal events from the parent thread (optionally truncated at `up_to_event_id`) and returns `{thread, copied_events, forked_from}`.
+- **Cloud Threads**: live CoW-forks the parent's Firecracker microVM via `POST /v1/sandboxes/{sandbox_id}/fork` so the new thread owns an isolated running sandbox cloned from the exact warm VM state.
+- **Local / Worktree Threads**: creates a brand-new isolated `git worktree` (carrying over staged, unstaged, and untracked edits via `WorkspacePatch`) or clones the directory if not a Git repo.
+- Optional overrides: `title`, `harness`, `model`, `effort`, `up_to_event_id`.
+
+---
+
+## Unified Workspace File Browser & Prometheus `/metrics`
+
+### Unified Workspace File Browser
+
+Inspect files consistently across both Local/Worktree and Cloud Firecracker threads:
+- **`GET /v1/threads/{id}/files[?path=...]`** — lists directory entries (`{path, entries: [{name, path, is_dir, size}]}`), sorted directories-first.
+- **`GET /v1/threads/{id}/files/content?path=...`** — reads UTF-8 text (`content`) or base64-encoded binary (`base64`, `is_binary: true`) with `bytes_len`.
+- **Security Guards**: enforces strict path-jailed traversal and symlink-escape checks (`400 Bad Request` / `403 Forbidden` on `..` escapes or out-of-root symlinks) and caps reads at `MAX_FILE_READ_BYTES`.
+
+### Prometheus Observability (`GET /metrics`)
+
+`GET /metrics` exposes Prometheus 0.0.4 text metrics (`text/plain; version=0.0.4; charset=utf-8`):
+- `smortbox_runner_threads_total{mode="local|worktree|cloud"}`
+- `smortbox_runner_archived_threads_total`
+- `smortbox_runner_checkpoints_total`
+- `smortbox_runner_approvals_pending`
+- `smortbox_runner_automations_total` & `smortbox_runner_automation_runs_total`
+- `smortbox_runner_http_requests_total` & `smortbox_runner_uptime_seconds`
+
+---
+
 ## Thread Organization, Search, Export & Automation History
 
 - **Rename, Reconfigure & Archive (`PATCH /v1/threads/{id}`)**: update `title`, `model`, `effort`, `computer_access`, or `archived` (`true`/`false`). Archived threads are hidden from `GET /v1/threads` by default and shown when `?include_archived=true` is passed.
@@ -160,4 +203,4 @@ Threads can invoke Blood Browser directly without spawning Chromium or external 
 - **Lifecycle Controls**: `POST /v1/threads/{id}/interrupt` cancels an in-flight turn (`state: "paused"`); `POST /v1/threads/{id}/close` closes a thread; `DELETE /v1/threads/{id}` removes it and cleans up any worktree.
 - **Scheduled Automations & Persisted Run History**: `GET/POST /v1/automations`, `DELETE /v1/automations/{id}`, `POST /v1/automations/{id}/run`, and `GET /v1/automations/{id}/runs?limit=50` run recurring or manual agent loops on a configurable `interval_seconds` schedule and persist every execution record (`id`, `automation_id`, `thread_id`, `trigger: "manual"|"scheduled"`, `status: "ok"|"failed"`, `error`, `started_at`, `finished_at`).
 
-See also `RunnerClient` in [sdk/python/smortbox/runner.py](../sdk/python/smortbox/runner.py), [sdk/typescript/src/platform.ts](../sdk/typescript/src/platform.ts), and the 5 Runner MCP tools in [sdk/python/smortbox/mcp.py](../sdk/python/smortbox/mcp.py).
+See also `RunnerClient` in [sdk/python/smortbox/runner.py](../sdk/python/smortbox/runner.py), [sdk/typescript/src/platform.ts](../sdk/typescript/src/platform.ts), and the 8 Runner MCP tools in [sdk/python/smortbox/mcp.py](../sdk/python/smortbox/mcp.py).

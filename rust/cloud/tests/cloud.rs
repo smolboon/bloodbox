@@ -5764,26 +5764,46 @@ async fn assert_sandbox_template_merge_and_overrides(
     assert_eq!(payloads.len(), 2);
 
     let first = &payloads[0];
-    assert!(first.get("template_id").is_none());
-    assert!(first.get("template").is_none());
+    for stripped in [
+        "template_id",
+        "template",
+        "disk_mb",
+        "auto_suspend_seconds",
+        "blood_browser",
+        "env",
+        "default_ports",
+    ] {
+        assert!(
+            first.get(stripped).is_none(),
+            "cloud-only field '{stripped}' must not be forwarded to smortbox-node: {first}"
+        );
+    }
     assert_eq!(first["image"], "python-3.12");
     assert_eq!(first["cpus"], 4);
     assert_eq!(first["memory_mb"], 2048);
-    assert_eq!(first["disk_mb"], 8192);
     assert_eq!(first["timeout_minutes"], 60);
-    assert_eq!(first["auto_suspend_seconds"], 300);
     assert_eq!(first["internet"], true);
-    assert_eq!(first["allow_hosts"], json!(["pypi.org", "files.pythonhosted.org"]));
-    assert_eq!(first["blood_browser"], true);
+    assert!(
+        first.get("allow_hosts").is_none(),
+        "allow_hosts must not be inherited when caller overrides internet=true: {first}"
+    );
+    assert_eq!(sbx1["disk_mb"], 8192);
+    assert_eq!(sbx1["auto_suspend_seconds"], 300);
+    assert_eq!(sbx1["blood_browser"], true);
     assert_eq!(
-        first["env"],
+        sbx1["env"],
         json!({ "PY_ENV": "prod", "SHARED": "from_request", "EXTRA": "yes" })
     );
 
     let second = &payloads[1];
     assert_eq!(second["internet"], false);
     assert_eq!(second["memory_mb"], 1024);
-    assert_eq!(second["env"], json!({ "PY_ENV": "prod", "SHARED": "from_template" }));
+    assert_eq!(
+        second["allow_hosts"],
+        json!(["pypi.org", "files.pythonhosted.org"])
+    );
+    assert!(second.get("env").is_none());
+    assert_eq!(sbx2["env"], json!({ "PY_ENV": "prod", "SHARED": "from_template" }));
     Ok(())
 }
 

@@ -1,15 +1,281 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>smortbox — Cloud computers, Blood Browser &amp; multi-harness AI agents</title><link rel="stylesheet" href="style.css"><meta name="description" content="Cloud computers and multi-harness AI coding agents on Firecracker microVMs. Built-in 26 MB Blood Browser (zero Chromium, 34x less RAM), sub-200ms resume, 1.5s live CoW fork, 38 unified MCP tools, and native 7-tab BloodUI cockpit."><meta property="og:title" content="smortbox — Cloud computers, Blood Browser &amp; multi-harness AI agents"><meta property="og:description" content="Firecracker microVMs + 26 MB Blood Browser (zero Chromium, 34x less RAM) + multi-harness coding agent cockpit. 38 unified MCP tools across sandboxes, Cloud, Runner, and Browser."><meta property="og:type" content="website"><meta property="og:image" content="https://smortbox.dev/og.jpg"><meta name="twitter:card" content="summary_large_image"></head><body><header class="top"><a class="logo" href="/">smortbox</a><nav><a href="https://api.smortbox.dev/app">Cloud Console</a><a href="https://api.smortbox.dev/claim">Claim Agent</a><a href="/pricing.html">Pricing</a><a href="/llms.txt">llms.txt</a><a href="https://github.com/smolboon/smortbox">GitHub</a></nav></header><main><section class="hero"><h1>Cloud computers &amp; multi-harness AI agents</h1><p class="lead">One Firecracker microVM per agent. Built-in <strong>26 MB Blood Browser</strong> (zero Chromium, 34× less RAM), sub-200ms memory resume, 1.5s live CoW fork, zero-secret outbound proxy, <strong>38 unified MCP tools</strong>, and live Local ↔ Cloud Teleport in a native 7-tab BloodUI cockpit.</p><div class="pills"><span class="pill">Blood Browser · 26 MB</span><span class="pill">Zero Chromium · 34× Less RAM</span><span class="pill">38 MCP Tools</span><span class="pill">80ms Resume</span><span class="pill">1.5s Live Fork</span><span class="pill">BYOS · $0 AI Markup</span></div><p class="actions"><a class="button" href="https://api.smortbox.dev/app">Open Cloud Console</a><a class="button quiet" href="https://api.smortbox.dev/claim">Claim Agent Code</a><a class="button quiet" href="/pricing.html">Pricing</a><a class="button quiet" href="/llms.txt">Agent Docs (llms.txt)</a></p></section><section class="numbers"><div><strong>26 MB</strong><p>Blood Browser engine — zero Chromium, 34× less RAM &amp; 20 ms screenshots</p></div><div><strong>0.1 s</strong><p>to wake a paused Firecracker VM with RAM &amp; processes</p></div><div><strong>1.5 s</strong><p>to CoW-fork a warm running computer (XFS)</p></div><div><strong>38</strong><p>unified MCP tools across Sandboxes, Blood Browser, Cloud &amp; Runner</p></div></section><section class="features"><div class="card"><h2>Blood Browser (26 MB · Zero Chromium)</h2><p>Built-in Blood Browser delivers 34× lower RAM vs headless Chromium, 20 ms screenshots, LLM-ready Markdown, CSS JSON extraction, PDF printing, and ephemeral <code>sbcdp_v1</code> CDP tokens — zero Playwright install required.</p></div><div class="card"><h2>Real Firecracker MicroVMs</h2><p>Hardware-isolated Linux VMs with persistent resizable <code>/data</code>, Blood Browser &amp; Android 14 templates, public/private HTTPS ports, and auto-wake on request.</p></div><div class="card"><h2>Any Coding Agent Harness</h2><p>Run Claude Code, Codex, OpenCode, Pi, Gemini CLI, Cursor, and Hermes natively with your own subscriptions (BYOS). Local, Git Worktrees, or Cloud.</p></div><div class="card"><h2>Live Local ↔ Cloud Teleport</h2><p>Freeze any running thread, bundle its native session transcript + uncommitted Git patch, and resume live between your laptop and an isolated cloud microVM.</p></div><div class="card"><h2>Zero-Secret Sandboxes &amp; SSH/CDP CA</h2><p>Transparent <code>sbsec_...</code> placeholder substitution on the host outbound proxy, AES-256-GCM vault, ephemeral Ed25519 SSH &amp; CDP tokens, server-side commit signing, and Command Guard.</p></div><div class="card"><h2>VM-Forked Zerg Swarms &amp; BloodUI</h2><p>Fork a warm sandbox (RAM, dev server, DB, Blood Browser) into N parallel agents in ~1.5 s via <code>npx smortbox swarm</code>, or drive everything in the native 7-tab BloodUI cockpit.</p></div></section><pre><code># Guided onboarding, Blood Browser &amp; diagnostics (zero dependencies)
-npx smortbox@latest sh --agent
-npx smortbox@latest browser markdown https://example.com --main-only
-npx smortbox@latest browser screenshot https://example.com --full-page -o page.png
-npx smortbox@latest browser cdp sbx_12345 --ttl 300 --print-only
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>smortbox — Cloud computers, 26 MB Blood Browser &amp; multi-harness AI agents</title>
+  <link rel="stylesheet" href="style.css">
+  <meta name="description" content="Hardware-isolated Firecracker microVMs, 26 MB Blood Browser (zero Chromium, 34x less RAM), multi-harness AI coding agents, 44 unified MCP tools, Checkpoints &amp; Thread Forking, Pure-Rust USTAR Archive Sync, and the native 7-tab Mail-0/BloodUI desktop cockpit.">
+  <meta property="og:title" content="smortbox — Cloud computers, 26 MB Blood Browser &amp; multi-harness AI agents">
+  <meta property="og:description" content="Firecracker microVMs + 26 MB Blood Browser + Smortbox Cloud + Multi-Harness Runner + 44 Unified MCP Tools + Mail-0/BloodUI Cockpit.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://smortbox.dev/og.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+  <header class="top">
+    <a class="logo" href="/">smortbox</a>
+    <nav aria-label="Primary navigation">
+      <a href="/" class="active">Overview</a>
+      <a href="https://api.smortbox.dev/app">Cloud Console</a>
+      <a href="https://api.smortbox.dev/docs">API Explorer</a>
+      <a href="https://api.smortbox.dev/claim">Claim Agent</a>
+      <a href="/pricing.html">Pricing</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="https://github.com/smolboon/smortbox">GitHub</a>
+    </nav>
+  </header>
 
-# Cloud Control Plane: SSH tokens, agent claims, usage, credits &amp; audit logs
+  <main>
+    <section class="hero">
+      <span class="eyebrow">MIT Open Source · #![forbid(unsafe_code)] Rust + Mail-0/BloodUI</span>
+      <h1>Cloud computers &amp; multi-harness AI agents</h1>
+      <p class="lead">
+        One Firecracker microVM per agent. Built-in <strong>26 MB Blood Browser</strong> (zero Chromium, 34× less RAM),
+        sub-200 ms RAM resume, 1.5 s live XFS CoW fork, <strong>Pure-Rust USTAR workspace archive sync</strong>,
+        <strong>44 unified MCP tools</strong>, Checkpoints &amp; first-class Thread Forking, and a native 7-tab
+        <strong>BloodUI</strong> cockpit.
+      </p>
+      <div class="pills">
+        <span class="pill lime">44 Unified MCP Tools</span>
+        <span class="pill lime">Blood Browser · 26 MB · 34× Less RAM</span>
+        <span class="pill">80–180 ms Resume</span>
+        <span class="pill">1.5 s CoW Fork</span>
+        <span class="pill">USTAR Archive Sync</span>
+        <span class="pill">Checkpoints &amp; Thread Fork</span>
+        <span class="pill">BYOS · $0 AI Markup</span>
+      </div>
+      <p class="actions">
+        <a class="button" href="https://api.smortbox.dev/app">Open Cloud Console</a>
+        <a class="button quiet" href="https://api.smortbox.dev/docs">Interactive /docs Explorer</a>
+        <a class="button quiet" href="https://api.smortbox.dev/claim">Claim Agent Code</a>
+        <a class="button quiet" href="/pricing.html">Pricing</a>
+      </p>
+    </section>
+
+    <section class="numbers" aria-label="Key benchmarks">
+      <div><strong>26 MB</strong><p>Blood Browser engine — zero Chromium, 34× less RAM &amp; 20 ms screenshots</p></div>
+      <div><strong>0.1 s</strong><p>to wake a paused Firecracker microVM with RAM &amp; processes intact</p></div>
+      <div><strong>1.5 s</strong><p>to XFS CoW-fork a warm running microVM or Zerg swarm worker</p></div>
+      <div><strong>44</strong><p>unified MCP tools across Sandboxes, Cloud, Runner &amp; Blood Browser</p></div>
+      <div><strong>$0</strong><p>AI subscription markup (BYOS across 7 harnesses) &amp; $0/s paused RAM</p></div>
+    </section>
+
+    <div class="section-head" id="platform">
+      <h2>One Full-Stack Platform — 4 Zero-Dependency Services</h2>
+      <p>Run everything self-hosted on bare-metal Linux KVM under MIT, or connect directly to Smortbox Cloud with exact per-second microdollar metering and zero external database dependencies.</p>
+    </div>
+
+    <section class="arch-grid" aria-label="Platform architecture">
+      <article class="arch-node">
+        <span class="port">:8080</span>
+        <h3>smortbox-node</h3>
+        <p>Firecracker v1.19 + Jailer microVM engine, XFS CoW fork, 80 ms memory resume, pure-Rust USTAR <code>/archive</code>, live <code>/stats</code>, SSE <code>/v1/events</code>, WebSocket PTY &amp; CDP over vsock, and Prometheus <code>/metrics</code>.</p>
+      </article>
+      <article class="arch-node">
+        <span class="port">:8090</span>
+        <h3>smortbox-cloud</h3>
+        <p>Multi-tenant SQLite WAL control plane, Org Templates, Fleet Drain &amp; stale-node failover, live Org SSE <code>/v1/events</code>, Key Rotation, Usage CSV export, per-org rate limiting, <code>/app</code> Console + WebSocket Terminal, <code>/docs</code> Explorer &amp; Hosted <code>/mcp</code>.</p>
+      </article>
+      <article class="arch-node">
+        <span class="port">:8095</span>
+        <h3>smortbox-runner</h3>
+        <p>Durable multi-harness agent runtime for 7 CLIs (BYOS), Checkpoints &amp; instant rollback, first-class Thread Forking (worktree &amp; Cloud VM), native Blood Browser tool, unified File Browser, Live Teleport, Zerg Swarms &amp; <code>/metrics</code>.</p>
+      </article>
+      <article class="arch-node">
+        <span class="port">BloodUI</span>
+        <h3>smortbox-desktop</h3>
+        <p>GPU-accelerated native cockpit built on Mail-0/BloodUI: 7 tabs, 8 keyboard-editable inputs, fuzzy <code>Cmd/Ctrl+K</code> Command Palette, selective Diff staging, Checkpoints/Fork bar, Thread Search/Archive &amp; Live 3-Service Metrics Strip.</p>
+      </article>
+    </section>
+
+    <div class="section-head" id="capabilities">
+      <h2>Complete Wave 1–6 Capabilities</h2>
+      <p>Every primitive is exposed consistently across REST, WebSocket/SSE, Python &amp; TypeScript SDKs, <code>npx smortbox</code> CLI, Hosted &amp; 44-tool Stdio MCP, and the BloodUI cockpit.</p>
+    </div>
+
+    <section class="features">
+      <article class="card">
+        <span class="card-tag lime">Zero Chromium · 34× Less RAM</span>
+        <h2>26 MB Blood Browser &amp; Live CDP Tunnel</h2>
+        <p>Native Blood Browser runs inside isolated microVMs or a hardened serverless pool — zero Chromium, zero Playwright browser downloads.</p>
+        <ul class="checklist">
+          <li>20 ms screenshots, LLM-ready Markdown, CSS JSON extract, JS eval &amp; PDF</li>
+          <li>Live WebSocket CDP tunnel &amp; <code>/cdp/json/version</code> + <code>/json/list</code> discovery</li>
+          <li>Ephemeral Ed25519 <code>sbcdp_v1</code> tokens for drop-in Playwright/Puppeteer</li>
+          <li>Org-namespaced sessions, SSRF blocking &amp; zero-secret outbound proxy</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <span class="card-tag">Control Plane · Multi-Node</span>
+        <h2>Smortbox Cloud Control Plane</h2>
+        <p>Production multi-tenant orchestration with single-binary SQLite WAL durability and AES-256-GCM envelope encryption.</p>
+        <ul class="checklist">
+          <li>Reusable Org Templates (<code>/v1/templates</code>) inherited on sandbox create</li>
+          <li>Fleet Drain (<code>PATCH /v1/nodes/{id}</code>) &amp; automatic stale-node failover</li>
+          <li>Live org-scoped SSE <code>/v1/events</code>, atomic Key Rotation &amp; Usage CSV export</li>
+          <li>Per-org token-bucket rate limiting, zero-CDN <code>/docs</code> Explorer &amp; <code>/app</code> WebSocket Terminal</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <span class="card-tag lime">7 Harnesses · BYOS $0 Markup</span>
+        <h2>Multi-Harness Agent Runner</h2>
+        <p>Run Claude Code, Codex, OpenCode, Pi, Gemini CLI, Cursor &amp; Hermes across Local, Git Worktrees, or Cloud Firecracker VMs.</p>
+        <ul class="checklist">
+          <li>Checkpoints &amp; instant rollback (<code>workspace_bundle</code> &amp; Cloud <code>vm_snapshot</code>)</li>
+          <li>First-class Thread Forking across isolated Git worktrees &amp; CoW-forked Cloud VMs</li>
+          <li>Native Blood Browser <code>/browse</code> tool, unified File Browser &amp; Prometheus <code>/metrics</code></li>
+          <li>Live Local ↔ Cloud Teleport, VM-forked Zerg Swarms &amp; Ed25519 signed commits</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <span class="card-tag">Mail-0/BloodUI · Native GPU</span>
+        <h2>BloodUI 7-Tab Desktop Cockpit</h2>
+        <p>Fast native macOS/Linux cockpit with zero Electron bloat and full headless CI verification (<code>--headless</code> / <code>--headless-live</code>).</p>
+        <ul class="checklist">
+          <li>7 tabs: Chat, Terminal, Diffs, Computer + Blood Browser, Fleet, Loops, Cloud</li>
+          <li>8 keyboard-editable inputs &amp; fuzzy Command Palette (<code>Cmd/Ctrl+K</code>)</li>
+          <li>Selective per-file Git Diff staging, Thread Search/Archive &amp; Checkpoints/Fork Bar</li>
+          <li>Live 3-Service Metrics Strip (Node + Cloud + Runner) &amp; 1-click Template Launch</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <span class="card-tag lime">Pure Rust · #![forbid(unsafe_code)]</span>
+        <h2>USTAR Workspace Sync &amp; Live Sandbox Stats</h2>
+        <p>Sync entire project trees into or out of any sandbox in a single HTTP roundtrip without shelling out to <code>tar</code>.</p>
+        <ul class="checklist">
+          <li>Pure-Rust POSIX USTAR <code>POST/GET /v1/sandboxes/{id}/archive?path=/workspace</code></li>
+          <li>Dual <code>application/x-tar</code> and <code>?format=json</code> base64 batch modes (32 MiB cap)</li>
+          <li>Live <code>GET /v1/sandboxes/{id}/stats</code> (vCPU, RAM, uptime, ports, guest telemetry)</li>
+          <li>64 MiB chunked file streaming, auto-suspend &amp; 80–180 ms auto-wake</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <span class="card-tag">Agent-Native · Zero-Secret</span>
+        <h2>44 Unified MCP Tools &amp; Zero-Secret Security</h2>
+        <p>Give Claude, Cursor, Codex, OpenCode, or Antigravity full control over microVMs, Cloud orgs, Runner threads, and Blood Browser.</p>
+        <ul class="checklist">
+          <li>44 stdio MCP tools in <code>smortbox-mcp</code> + Hosted Streamable HTTP <code>/mcp</code></li>
+          <li>AES-256-GCM Org Secrets (<code>sbsec_...</code>) substituted only on the host egress proxy</li>
+          <li>Ephemeral Ed25519 SSH CA (<code>sbssh_v1</code>) &amp; host-only Git commit signing</li>
+          <li>Autonomous Agent Self-Signup (<code>/claim</code>) &amp; Command Guard approval workflow</li>
+        </ul>
+      </article>
+    </section>
+
+    <div class="section-head" id="quickstart">
+      <h2>Zero-Dependency CLI &amp; API Quickstart</h2>
+      <p>Switch workflows below — every command runs directly with <code>npx smortbox@latest</code> or standard <code>curl</code>.</p>
+    </div>
+
+    <section class="code-shell" aria-label="Interactive quickstart examples">
+      <div class="code-bar">
+        <div class="code-tabs" role="tablist" aria-label="Quickstart category">
+          <button type="button" class="code-tab" role="tab" aria-selected="true" aria-controls="panel-cli" id="tab-cli">CLI &amp; 44-Tool MCP</button>
+          <button type="button" class="code-tab" role="tab" aria-selected="false" aria-controls="panel-browser" id="tab-browser">26 MB Blood Browser</button>
+          <button type="button" class="code-tab" role="tab" aria-selected="false" aria-controls="panel-cloud" id="tab-cloud">Cloud Templates, SSE &amp; Archive</button>
+          <button type="button" class="code-tab" role="tab" aria-selected="false" aria-controls="panel-runner" id="tab-runner">Checkpoints, Fork &amp; Swarms</button>
+        </div>
+        <button type="button" class="copy-btn" id="copy-snippet">Copy</button>
+      </div>
+
+      <div class="code-panel" id="panel-cli" role="tabpanel" aria-labelledby="tab-cli">
+        <pre><code># Guided onboarding, agent self-signup &amp; 44-tool MCP setup (zero dependencies)
+npx smortbox@latest sh --agent
+npx smortbox@latest skills install -y
+npx smortbox@latest mcp init claude --hosted
+
+# Approve an autonomous agent claim &amp; inspect org usage / SSH tokens
 npx smortbox@latest claim ABCD-EFGH --approve --scopes machines:read,machines:write
 npx smortbox@latest org usage
-npx smortbox@latest ssh sbx_12345 --ttl 900 --print-only
+npx smortbox@latest ssh sbx_12345 --ttl 900 --print-only</code></pre>
+      </div>
 
-# Multi-Harness Runner: Live Local &lt;-&gt; Cloud Teleport, Zerg Swarms &amp; 38-Tool MCP
-npx smortbox@latest teleport thr_12345 --to cloud
-npx smortbox@latest swarm "Fix auth race and add tests" --harnesses claude_code,codex --mode cloud --fork-from sbx_12345
-npx smortbox@latest mcp init claude --hosted</code></pre><p class="small">Open source under MIT. Self-host on any Linux KVM server or run on Smortbox Cloud (<a href="https://api.smortbox.dev/app">/app</a> · <a href="https://api.smortbox.dev/claim">/claim</a> · <a href="/pricing.html">Pricing</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://github.com/smolboon/smortbox">GitHub</a>).</p></main></body></html>
+      <div class="code-panel" id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden>
+        <pre><code># 26 MB Blood Browser: zero Chromium, 20 ms screenshots, Markdown &amp; ephemeral CDP
+npx smortbox@latest browser markdown https://example.com --main-only
+npx smortbox@latest browser screenshot https://example.com --full-page --dark -o page.png
+npx smortbox@latest browser extract https://example.com --spec '{"title":"h1","lead":"p"}'
+npx smortbox@latest browser cdp sbx_12345 --ttl 300 --print-only
+
+# Drop-in Playwright/Puppeteer over live WebSocket CDP tunnel (/v1/sandboxes/{id}/browser/cdp)
+#   const browser = await chromium.connectOverCDP(cdp_url);</code></pre>
+      </div>
+
+      <div class="code-panel" id="panel-cloud" role="tabpanel" aria-labelledby="tab-cloud" hidden>
+        <pre><code># Create reusable Org Template &amp; launch a sandbox inheriting its specs
+curl -fsS -X POST https://api.smortbox.dev/v1/templates -H "Authorization: Bearer $SMORTBOX_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"browser-dev","cpus":2,"memory_mb":512,"blood_browser":true}'
+
+# Pure-Rust USTAR workspace archive upload/download &amp; live sandbox stats
+tar -cf - ./src ./README.md | curl -fsS -X POST \
+  "https://api.smortbox.dev/v1/sandboxes/$SBX/archive?path=/workspace" \
+  -H "Authorization: Bearer $SMORTBOX_API_KEY" -H "Content-Type: application/x-tar" --data-binary @-
+curl -fsS "https://api.smortbox.dev/v1/sandboxes/$SBX/stats" -H "Authorization: Bearer $SMORTBOX_API_KEY"
+
+# Live Org SSE stream, atomic Key Rotation &amp; RFC 4180 Usage CSV Export
+curl -N "https://api.smortbox.dev/v1/events" -H "Authorization: Bearer $SMORTBOX_API_KEY"
+curl -fsS "https://api.smortbox.dev/v1/usage/export?format=csv" -H "Authorization: Bearer $SMORTBOX_API_KEY"</code></pre>
+      </div>
+
+      <div class="code-panel" id="panel-runner" role="tabpanel" aria-labelledby="tab-runner" hidden>
+        <pre><code># Save instant checkpoint (local workspace bundle or Cloud VM snapshot) &amp; restore on demand
+curl -fsS -X POST http://127.0.0.1:8095/v1/threads/$TID/checkpoints -d '{"label":"before-refactor"}'
+curl -fsS -X POST http://127.0.0.1:8095/v1/threads/$TID/checkpoints/$CID/restore -d '{}'
+
+# First-class Thread Fork (independent Git worktree or CoW-forked Cloud microVM)
+curl -fsS -X POST http://127.0.0.1:8095/v1/threads/$TID/fork -d '{"title":"Speculative Fix"}'
+
+# Live Local &lt;-&gt; Cloud Teleport &amp; VM-forked multi-harness Zerg Swarm
+npx smortbox@latest teleport $TID --to cloud
+npx smortbox@latest swarm "Fix auth race and add tests" --harnesses claude_code,codex --mode cloud --fork-from $SBX</code></pre>
+      </div>
+    </section>
+
+    <footer class="site-foot">
+      <p class="small">Open source under MIT. Self-host on any Linux KVM host or run on Smortbox Cloud.</p>
+      <nav aria-label="Footer links">
+        <a href="https://api.smortbox.dev/app">/app Console</a>
+        <a href="https://api.smortbox.dev/docs">/docs API Explorer</a>
+        <a href="https://api.smortbox.dev/claim">/claim Agent</a>
+        <a href="/pricing.html">Pricing</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="https://github.com/smolboon/smortbox">GitHub</a>
+      </nav>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var tabs = document.querySelectorAll('.code-tab');
+      var panels = document.querySelectorAll('.code-panel');
+      var copyBtn = document.getElementById('copy-snippet');
+      function activate(tab) {
+        tabs.forEach(function (t) { t.setAttribute('aria-selected', t === tab ? 'true' : 'false'); });
+        panels.forEach(function (p) { p.hidden = p.id !== tab.getAttribute('aria-controls'); });
+        if (copyBtn) copyBtn.textContent = 'Copy';
+      }
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () { activate(tab); });
+      });
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var active = document.querySelector('.code-panel:not([hidden]) code');
+          if (!active || !navigator.clipboard) return;
+          navigator.clipboard.writeText(active.textContent || '').then(function () {
+            copyBtn.textContent = 'Copied';
+            setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1600);
+          });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
